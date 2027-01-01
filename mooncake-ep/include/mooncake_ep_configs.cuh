@@ -62,3 +62,7 @@
 #else
 #define EP_BF16_SIZE sizeof(nv_bfloat16)
 #endif
+
+namespace mooncake {
+inline constexpr int kEpKernelMaxTopk = 17;
+}

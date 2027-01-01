@@ -259,6 +259,7 @@ WeightRevisionMetadata MakeWeightMetadata(uint64_t metadata_generation) {
         .metadata_generation = metadata_generation,
         .created_at_ms = 100,
         .updated_at_ms = 100 + metadata_generation,
+        .last_accessed_at_ms = 100,
     };
 }
 
@@ -313,6 +314,66 @@ TEST_F(OpLogApplierTest, AppliesWeightMetadataAndRejectsStaleGeneration) {
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
     EXPECT_EQ(generation_two,
               mock_metadata_store_->GetWeightMetadata(generation_one.identity));
+}
+
+TEST_F(OpLogApplierTest, ColdRecoveryOwnerSurvivesOpLogAndSnapshotRestore) {
+    WeightMetadataStore producer;
+    const auto reference = MakeWeightMetadata(1);
+    auto begin = producer.PrepareBeginImport(
+        {.identity = reference.identity,
+         .payload_group_id = reference.manifest.payload_group_id,
+         .expected_payload_count = reference.manifest.payload_count,
+         .expected_logical_bytes = reference.manifest.logical_bytes,
+         .policy = WeightStoragePolicy{.preferred_residency =
+                                           WeightResidencyState::COLD},
+         .affinity_summary = {.affinity_count = reference.affinity_count,
+                              .affinity_digest = reference.affinity_digest}},
+        100);
+    ASSERT_TRUE(begin);
+    ASSERT_TRUE(producer.Publish(*begin));
+    auto commit = producer.PrepareCommitImport(
+        {.identity = reference.identity,
+         .expected_metadata_generation = 1,
+         .manifest = reference.manifest},
+        200,
+        WeightResidencyObservation{.residency = WeightResidencyState::COLD,
+                                   .hot_ratio = 0.0,
+                                   .preferred_placement_satisfied = true});
+    ASSERT_TRUE(commit);
+    ASSERT_FALSE(commit->next->operation_id.has_value());
+    commit->next->committed_cold_replicas.push_back(
+        WeightColdReplicaToken{.key = "tensor-0",
+                               .size = 1024,
+                               .writer = {1, 2},
+                               .original_owner = {3, 4},
+                               .reservation = 9,
+                               .checksum = 17,
+                               .affinity_id = "tensor-0",
+                               .current_owner = {3, 4}});
+    ASSERT_TRUE(producer.Publish(*commit));
+    auto reattach = producer.PrepareReattachColdReplica(reference.identity, 9,
+                                                        {3, 4}, {5, 6}, 300);
+    ASSERT_TRUE(reattach.has_value()) << static_cast<int>(reattach.error());
+    ASSERT_TRUE(producer.Publish(*reattach));
+
+    StandbyMetadataStore standby;
+    OpLogApplier applier(&standby, cluster_id_);
+    const auto key = MakeWeightRevisionMetadataKey(reference.identity);
+    uint64_t sequence = 1;
+    for (const auto* mutation : {&*begin, &*commit, &*reattach}) {
+        ASSERT_TRUE(applier.ApplyOpLogEntry(
+            MakeEntry(sequence++, OpType::WEIGHT_METADATA_UPSERT, key,
+                      SerializeWeightUpsert(*mutation->next))));
+    }
+    WeightMetadataStore restored;
+    ASSERT_TRUE(restored.RestoreSnapshot(standby.SnapshotWeightMetadata()));
+    EXPECT_EQ(producer.ExportSnapshot(), restored.ExportSnapshot());
+    auto retry = restored.PrepareReattachColdReplica(reference.identity, 9,
+                                                     {5, 6}, {5, 6}, 301);
+    ASSERT_TRUE(retry);
+    EXPECT_TRUE(retry->no_op);
+    EXPECT_FALSE(restored.PrepareReattachColdReplica(reference.identity, 9,
+                                                     {3, 4}, {7, 8}, 301));
 }
 
 TEST_F(OpLogApplierTest, AppliesImportingToReadyTransition) {
@@ -739,7 +800,7 @@ TEST_F(OpLogApplierTest, RejectsPr3OperationWireShapesWithoutMutation) {
     }
 }
 
-TEST_F(OpLogApplierTest, AcceptsUnchangedWeightLeaseWireShape) {
+TEST_F(OpLogApplierTest, RejectsLegacyWeightLeaseWireShapeWithoutMutation) {
     StandbyMetadataStore standby;
     OpLogApplier applier(&standby, cluster_id_);
     const auto current = MakeWeightMetadata(1);
@@ -747,6 +808,7 @@ TEST_F(OpLogApplierTest, AcceptsUnchangedWeightLeaseWireShape) {
         MakeEntry(1, OpType::WEIGHT_METADATA_UPSERT,
                   MakeWeightRevisionMetadataKey(current.identity),
                   SerializeWeightUpsert(current))));
+    const auto before = standby.SnapshotWeightMetadata();
     const WeightRevisionLease lease{.lease_id = 1,
                                     .identity = current.identity,
                                     .holder = "old-reader",
@@ -756,11 +818,11 @@ TEST_F(OpLogApplierTest, AcceptsUnchangedWeightLeaseWireShape) {
         struct_pack::serialize<struct_pack::sp_config::ENABLE_TYPE_INFO>(lease);
     ASSERT_EQ(105u, lease_bytes.size());
     ASSERT_EQ(0xddba1156u, XXH32(lease_bytes.data(), lease_bytes.size(), 0));
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
+    EXPECT_FALSE(applier.ApplyOpLogEntry(
         MakeEntry(2, OpType::WEIGHT_LEASE_UPSERT, MakeWeightLeaseMetadataKey(1),
                   std::string(lease_bytes.begin(), lease_bytes.end()))));
-    EXPECT_EQ(3u, applier.GetExpectedSequenceId());
-    EXPECT_EQ(lease, standby.GetWeightLease(1));
+    EXPECT_EQ(2u, applier.GetExpectedSequenceId());
+    EXPECT_EQ(before, standby.SnapshotWeightMetadata());
 }
 
 TEST_F(OpLogApplierTest, PublishesWeightOperationAtomicallyToSnapshotReaders) {
@@ -943,8 +1005,14 @@ TEST_F(OpLogApplierTest, AppliesWeightLeaseAndDeleteTombstones) {
     };
     EXPECT_TRUE(applier_->ApplyOpLogEntry(
         MakeEntry(2, OpType::WEIGHT_LEASE_UPSERT, "weight-lease:42",
-                  SerializePayload(lease))));
+                  SerializePayload(WeightLeaseUpsertOp{
+                      .lease = lease,
+                      .last_accessed_at_ms = 500,
+                  }))));
     EXPECT_EQ(lease, mock_metadata_store_->GetWeightLease(lease.lease_id));
+    auto accessed = mock_metadata_store_->GetWeightMetadata(metadata.identity);
+    ASSERT_TRUE(accessed.has_value());
+    EXPECT_EQ(500, accessed->last_accessed_at_ms);
 
     WeightLeaseDeleteOp lease_delete{
         .lease_id = lease.lease_id,
@@ -1481,6 +1549,155 @@ TEST_F(OpLogApplierTest, TestApplySegmentOperations_Mixed) {
     auto info3 = registry.GetSegment("192.168.1.3:12345");
     ASSERT_TRUE(info3.has_value());
     EXPECT_EQ(8192u, info3->capacity);
+}
+
+WeightLineageMetadata MakeWeightLineage() {
+    const auto base = MakeWeightIdentity();
+    auto target = base;
+    target.weight_generation = 8;
+    return WeightLineageMetadata{
+        .identity = ToWeightLineageIdentity(base),
+        .lineage_metadata_generation = 1,
+        .committed_weight_generation = base.weight_generation,
+        .latest_claim =
+            WeightUpsertClaim{
+                .request_id = "request-1",
+                .base_identity = base,
+                .target_identity = target,
+                .mode = WeightUpsertMode::PUT_FIRST,
+                .phase = WeightUpsertPhase::PREPARING_TARGET,
+                .expected_base_metadata_generation = 2,
+                .import =
+                    WeightUpsertImportSummary{
+                        .payload_group_id = MakeWeightPayloadGroupId(target),
+                        .expected_payload_count = 1,
+                        .expected_logical_bytes = 1024,
+                        .policy =
+                            WeightStoragePolicy{
+                                .preferred_residency =
+                                    WeightResidencyState::HOT,
+                                .migration_mode = WeightMigrationMode::MANUAL,
+                            },
+                        .affinity_summary =
+                            WeightAffinitySummary{
+                                .affinity_count = 1,
+                                .affinity_digest = std::string(64, 'c'),
+                            },
+                    },
+                .created_at_ms = 100,
+                .updated_at_ms = 100,
+            },
+    };
+}
+
+TEST_F(OpLogApplierTest, RestartsDeletedImportOnlyForMatchingDeleteFirstClaim) {
+    auto lineage = MakeWeightLineage();
+    auto& claim = *lineage.latest_claim;
+    claim.mode = WeightUpsertMode::DELETE_FIRST;
+    claim.phase = WeightUpsertPhase::TARGET_IMPORTING;
+    ASSERT_TRUE(ValidateWeightLineageMetadata(lineage).ok());
+
+    WeightRevisionMetadata deleted{
+        .identity = claim.target_identity,
+        .manifest =
+            WeightManifestReference{
+                .payload_group_id = claim.import.payload_group_id,
+                .payload_count = claim.import.expected_payload_count,
+                .logical_bytes = claim.import.expected_logical_bytes,
+            },
+        .policy = *claim.import.policy,
+        .availability = WeightAvailabilityState::DELETED,
+        .residency = WeightResidencyState::ABSENT,
+        .affinity_count = claim.import.affinity_summary.affinity_count,
+        .affinity_digest = claim.import.affinity_summary.affinity_digest,
+        .metadata_generation = 3,
+        .created_at_ms = 100,
+        .updated_at_ms = 110,
+        .last_accessed_at_ms = 100,
+    };
+    StandbyMetadataStore standby;
+    ASSERT_TRUE(standby.PutWeightMetadata(deleted));
+    OpLogApplier applier(&standby, cluster_id_);
+    auto restart = deleted;
+    ++restart.metadata_generation;
+    restart.availability = WeightAvailabilityState::IMPORTING;
+    restart.residency = WeightResidencyState::UNKNOWN;
+    restart.updated_at_ms = restart.last_accessed_at_ms = 120;
+    auto replay = [&] {
+        return applier.ApplyOpLogEntry(
+            MakeEntry(1, OpType::WEIGHT_METADATA_UPSERT,
+                      MakeWeightRevisionMetadataKey(restart.identity),
+                      SerializeWeightUpsert(restart)));
+    };
+    EXPECT_FALSE(replay());
+    ASSERT_TRUE(standby.PutWeightLineage(lineage));
+    restart.policy.preferred_residency = WeightResidencyState::COLD;
+    EXPECT_FALSE(replay());
+    EXPECT_EQ(deleted, standby.GetWeightMetadata(deleted.identity));
+    EXPECT_EQ(1u, applier.GetExpectedSequenceId());
+    restart.policy = deleted.policy;
+    ASSERT_TRUE(replay());
+    EXPECT_EQ(restart, standby.GetWeightMetadata(deleted.identity));
+    EXPECT_EQ(2u, applier.GetExpectedSequenceId());
+}
+
+TEST_F(OpLogApplierTest, AppliesWeightLineageWithCasOrdering) {
+    const auto lineage = MakeWeightLineage();
+    auto entry =
+        MakeEntry(1, OpType::WEIGHT_LINEAGE_UPSERT,
+                  MakeWeightLineageMetadataKey(lineage.identity),
+                  SerializePayload(WeightLineageUpsertOp{.lineage = lineage}));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(entry));
+    EXPECT_EQ(lineage,
+              mock_metadata_store_->GetWeightLineage(lineage.identity));
+
+    auto stale = lineage;
+    ++stale.latest_claim->updated_at_ms;
+    ASSERT_TRUE(ValidateWeightLineageMetadata(stale).ok());
+    entry =
+        MakeEntry(2, OpType::WEIGHT_LINEAGE_UPSERT,
+                  MakeWeightLineageMetadataKey(lineage.identity),
+                  SerializePayload(WeightLineageUpsertOp{.lineage = stale}));
+    EXPECT_FALSE(applier_->ApplyOpLogEntry(entry));
+
+    auto check_transition = [&](const WeightLineageMetadata& from,
+                                const WeightLineageMetadata& to, bool valid) {
+        StandbyMetadataStore standby;
+        ASSERT_TRUE(standby.PutWeightLineage(from));
+        ASSERT_TRUE(ValidateWeightLineageMetadata(to).ok());
+        OpLogApplier applier(&standby, cluster_id_);
+        EXPECT_EQ(valid, applier.ApplyOpLogEntry(MakeEntry(
+                             1, OpType::WEIGHT_LINEAGE_UPSERT,
+                             MakeWeightLineageMetadataKey(to.identity),
+                             SerializePayload(WeightLineageUpsertOp{to}))));
+        EXPECT_EQ(valid ? to : from, standby.GetWeightLineage(from.identity));
+        EXPECT_EQ(valid ? 2u : 1u, applier.GetExpectedSequenceId());
+    };
+    check_transition(lineage, lineage, true);
+    auto next = lineage;
+    ++next.lineage_metadata_generation;
+    auto aborted = lineage;
+    aborted.latest_claim->phase = WeightUpsertPhase::ABORTED;
+    check_transition(aborted, next, false);
+    next.latest_claim->request_id = "request-2";
+    check_transition(lineage, next, false);
+    check_transition(aborted, next, true);
+    next.latest_claim->request_id = "request-1";
+    --next.latest_claim->created_at_ms;
+    check_transition(lineage, next, false);
+    next.latest_claim->created_at_ms = lineage.latest_claim->created_at_ms;
+    ++next.latest_claim->import.expected_logical_bytes;
+    check_transition(lineage, next, false);
+
+    auto importing = lineage;
+    importing.latest_claim->mode = WeightUpsertMode::DELETE_FIRST;
+    importing.latest_claim->phase = WeightUpsertPhase::TARGET_IMPORTING;
+    auto interrupted = importing;
+    ++interrupted.lineage_metadata_generation;
+    interrupted.latest_claim->error = "target import interrupted";
+    check_transition(importing, interrupted, true);
+    interrupted.latest_claim->phase = WeightUpsertPhase::ABORTED;
+    check_transition(importing, interrupted, false);
 }
 
 }  // namespace mooncake::test

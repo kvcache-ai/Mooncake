@@ -17,6 +17,7 @@ struct WeightGroupMemberSnapshot {
     bool readable{false};
     bool has_memory{false};
     bool has_cold{false};
+    std::vector<WeightColdReplicaToken> cold_replicas;
 };
 
 class WeightStoreBackend {
@@ -27,6 +28,7 @@ class WeightStoreBackend {
     using DurableFinalize = std::function<void(const DurableResult&)>;
     virtual ~WeightStoreBackend() = default;
     virtual bool CanPublishWeightMutations() const = 0;
+    virtual bool CanPublishWeightLineageMutations() const = 0;
     virtual PromotionQueueResult PromoteWeightObject(
         const TenantId& tenant_id, const std::string& key) = 0;
     virtual std::vector<std::string> GetGroupMemberKeys(
@@ -55,6 +57,7 @@ class MasterStoreBackend final : public WeightStoreBackend {
    public:
     explicit MasterStoreBackend(MasterService& master) : master_(master) {}
     bool CanPublishWeightMutations() const override;
+    bool CanPublishWeightLineageMutations() const override;
     PromotionQueueResult PromoteWeightObject(const TenantId& tenant_id,
                                              const std::string& key) override;
     std::vector<std::string> GetGroupMemberKeys(

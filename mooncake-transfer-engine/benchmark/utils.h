@@ -24,6 +24,7 @@
 #include <iomanip>
 #include <glog/logging.h>
 #include <vector>
+#include <functional>
 #include <algorithm>
 #include <numeric>
 #include <stdexcept>
@@ -59,10 +60,23 @@
 
 namespace mooncake {
 namespace tent {
+// Selection logic behind XferBenchConfig::resolveDramNumaNodes(), with the
+// libnuma queries passed in so tests can model sparse or memory-less nodes.
+// `usable(n)` reports whether node n is allowed for this process and has
+// memory.
+bool selectDramNumaNodes(int local_numa_id, bool numa_ok, int max_node,
+                         const std::function<bool(int)>& usable,
+                         std::vector<int>& nodes, std::string& error);
+
 struct XferBenchConfig {
     static void loadFromFlags();
     static bool validateLocalNuma(std::string& error);
-    static bool resolveDramNumaRange(int& start_idx, int& num_buffers,
+    // NUMA nodes to place DRAM buffers on, in ascending order. With
+    // --local_numa_id=-1: every node this process may allocate from that has
+    // memory (Grace exposes memory-less GPU nodes, and node IDs can be
+    // sparse), or node 0 when libnuma is unavailable. Otherwise exactly
+    // --local_numa_id. Returns false and sets `error` when nothing qualifies.
+    static bool resolveDramNumaNodes(std::vector<int>& nodes,
                                      std::string& error);
 
     static std::string seg_name;
@@ -81,12 +95,17 @@ struct XferBenchConfig {
     static size_t max_batch_size;
     static int duration;
     static int warmup_ms;
+    static bool cold_path;
+    static int cold_connected_targets;
+    static uint64_t cold_start_at_ms;
     static int max_num_threads;
     static int start_num_threads;
     static size_t target_offset;
     static size_t target_range_size;
     static std::string target_access;
     static size_t target_window_size;
+    static std::string addr_layout;
+    static std::string write_layout;
     static std::string qos_classes;
     static std::string qos_classes_json;
     static std::string workload_classes_json;
@@ -115,6 +134,32 @@ struct XferBenchConfig {
     // TENT DRAM allocation: -1 retains all configured nodes, >=0 selects one.
     static int local_numa_id;
     static int target_gpu_id;
+};
+
+struct WriteRange {
+    uint64_t source_offset;
+    uint64_t target_offset;
+    uint64_t length;
+};
+
+struct WriteLayout {
+    std::vector<WriteRange> ranges;
+    uint64_t source_span = 0;
+    uint64_t target_span = 0;
+    uint64_t payload_bytes = 0;
+};
+
+// Non-owning view for one submission. Parallel builders use the original
+// batch index even when the engine asks for a subrange.
+struct BatchLayout {
+    const uint64_t* offsets = nullptr;
+    const WriteRange* ranges = nullptr;
+
+    WriteRange at(size_t i, uint64_t block_size) const {
+        if (ranges) return ranges[i];
+        const uint64_t offset = offsets ? offsets[i] : block_size * i;
+        return {offset, offset, block_size};
+    }
 };
 
 struct XferMetricStats {
@@ -171,6 +216,8 @@ struct XferMetricStats {
 
     size_t count() const { return samples.size(); }
 
+    const std::vector<double>& values() const { return samples; }
+
    private:
     const std::vector<double>& sortedSamples() const;
 
@@ -216,10 +263,17 @@ class XferBenchTimer {
     uint64_t start_ts_;
 };
 
+void recordColdPhase(const std::string& name, double us);
+void recordColdPhaseNs(const std::string& name, uint64_t ns);
+void recordColdCount(const std::string& name, uint64_t count);
+void clearColdPhases();
+std::string coldPhaseLine(const std::string& role);
+
 void printStatsHeader();
 
 void printStats(size_t block_size, size_t batch_size,
-                const XferBenchStats& stats, int num_threads);
+                const XferBenchStats& stats, int num_threads,
+                uint64_t layout_payload = 0);
 
 void printDeadlineGroupStats(const char* group, size_t block_size,
                              size_t batch_size, const XferBenchStats& stats,

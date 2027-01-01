@@ -124,6 +124,19 @@ TEST(RpcClientIoContextPoolTest, RegistrySharesPoolOnlyForIdenticalConfig) {
     EXPECT_NE(first_pool.get(), second.GetOrCreateClientPool(address).get());
 }
 
+TEST(RpcClientIoContextPoolTest, RegistrySplitsPoolWhenReuseLimitDiffers) {
+    const std::string address = "127.0.0.1:59997";
+    RpcClientPool::PoolConfig default_cfg;
+    RpcClientPool::PoolConfig custom_reuse_cfg;
+    custom_reuse_cfg.reuse_limit = 1024;
+
+    RpcClientPool first(GetFirstTestRpcClientIoContextPool(), default_cfg);
+    RpcClientPool second(GetFirstTestRpcClientIoContextPool(),
+                         custom_reuse_cfg);
+    EXPECT_NE(first.GetOrCreateClientPool(address).get(),
+              second.GetOrCreateClientPool(address).get());
+}
+
 TEST(RpcClientIoContextPoolTest, KeepClientPoolsAliveRetainsCollection) {
     using Pools = coro_io::client_pools<coro_rpc::coro_rpc_client>;
     std::weak_ptr<Pools> weak;

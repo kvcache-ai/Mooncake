@@ -85,17 +85,19 @@ attempt, and old SHA results never satisfy checks on a newer head SHA.
 ## Hardware and metadata workflows
 
 Hardware E2E execution lives in the shared reusable workflow
-`.github/workflows/_e2e.yml`. It provides four default platform targets (`all` /
+`.github/workflows/_e2e.yml`. It provides default platform targets (`all` /
 scheduled `main` runs) and additional fine-grained or opt-in targets:
 
 - **Default targets (`all`)**: `cuda` (CUDA 13 wheel + T-One classic and TENT),
-  `rocm` (ROCm wheel + MI350X external PD), `ascend` (Ascend Hixl), and `xpu`
-  (Intel XPU wheel + hardware core).
+  `store-rs` (appends the Store-RS SGLang case into the CUDA 13 combined wheel
+  and T-One jobs), `ascend` (Ascend Hixl), and `xpu` (Intel XPU wheel +
+  hardware core), plus `rocm` (ROCm wheel + MI350X external PD) when repository
+  variable `NIGHTLY_ROCM_INTEGRATION=true` is enabled (matching `nightly.yml`).
 - **Fine-grained & opt-in targets** (explicit selection only; excluded from
-  `all` and scheduled runs): `cuda-classic` (`classic`), `cuda-tent` (`tent`),
-  `store-rs` (CUDA 13 combined wheel + T-One Store-RS lane), `xpu-model` (Intel
-  XPU core + vLLM Store/PD model smoke), and `hygon` (`hcu`, Hygon HCU wheel +
-  cross-node TE/Store tests).
+  `all` and scheduled runs unless enabled above): `cuda-classic` (`classic`),
+  `cuda-tent` (`tent`), `rocm` (when `NIGHTLY_ROCM_INTEGRATION` is unset),
+  `xpu-model` (Intel XPU core + vLLM Store/PD model smoke), and `hygon` (`hcu`,
+  Hygon HCU wheel + cross-node TE/Store tests).
 
 - **Scheduled `main` E2E (`e2e-ci.yml`)**: Runs automatically at 10:00, 14:00,
   and 19:00 UTC+8 when `main`'s current commit has no passing top-level

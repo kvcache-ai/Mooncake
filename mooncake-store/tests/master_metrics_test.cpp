@@ -14,7 +14,8 @@
 #include "common/network.h"
 #include "master_admin_service.h"
 #include "master_service.h"
-#include "segment.h"
+#include "segment/status.h"
+#include "segment/usage.h"
 #include "rpc_service.h"
 #include "types.h"
 #include "master_config.h"
@@ -168,6 +169,7 @@ TEST_F(MasterMetricsTest, BasicRequestTest) {
     service_config.default_kv_lease_ttl = default_kv_lease_ttl;
     service_config.enable_metric_reporting = true;
     WrappedMasterService service_(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_.Start());
 
     constexpr size_t kBufferAddress = 0x300000000;
     constexpr size_t kSegmentSize = 1024 * 1024 * 16;
@@ -402,6 +404,7 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
     service_config.default_kv_lease_ttl = default_kv_lease_ttl;
     service_config.enable_metric_reporting = true;
     WrappedMasterService service_(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_.Start());
 
     constexpr size_t kBufferAddress = 0x300000000;
     constexpr size_t kSegmentSize = 1024 * 1024 * 16;
@@ -1017,6 +1020,7 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
     service_config.enable_offload = true;
     service_config.enable_metric_reporting = true;
     WrappedMasterService service_(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_.Start());
 
     constexpr size_t kBufferAddress = 0x300000000;
     constexpr size_t kSegmentSize = 1024 * 1024 * 16;
@@ -1070,8 +1074,8 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
 
     // Step 2: Mount local disk segment and add LOCAL_DISK replica via
     // NotifyOffloadSuccess.
-    auto mount_disk_result =
-        service_.MountLocalDiskSegment(client_id, /*enable_offloading=*/true);
+    auto mount_disk_result = service_.MountLocalDiskSegment(
+        client_id, /*enable_offloading=*/true, "tcp://127.0.0.1:9999");
     ASSERT_TRUE(mount_disk_result.has_value());
 
     OffloadTaskItem task{.tenant_id = "default",

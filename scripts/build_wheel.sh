@@ -141,6 +141,7 @@ export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${BUILD_DIR_ABS}/mooncake-common:${BUILD
 echo "Cleaning wheel-build directory"
 rm -rf mooncake-wheel/mooncake_transfer_engine*
 rm -rf mooncake-wheel/build/
+rm -rf mooncake-wheel/tent
 rm -f mooncake-wheel/mooncake/*.so
 rm -rf mooncake-wheel/mooncake/_pg_jit
 
@@ -263,12 +264,41 @@ if [ -f ${BUILD_DIR}/mooncake-transfer-engine/src/libtransfer_engine.so ]; then
     cp ${BUILD_DIR}/mooncake-transfer-engine/src/libtransfer_engine.so mooncake-wheel/mooncake/libtransfer_engine.so
 fi
 
-# Copy TENT artifacts when the TENT transport was built (USE_TENT=ON or memfabric).
-if [ -f "${BUILD_DIR}/mooncake-transfer-engine/tent/src/libtent_shared.so" ]; then
-    echo "Copying TENT libraries and Python extension..."
-    cp "${BUILD_DIR}/mooncake-transfer-engine/tent/src/libtent_shared.so" mooncake-wheel/mooncake/
-    cp "${BUILD_DIR}/mooncake-transfer-engine/tent/src/metrics/libtent_metrics.so" mooncake-wheel/mooncake/
-    cp "${BUILD_DIR}"/mooncake-transfer-engine/tent/src/python/tent.cpython-*.so mooncake-wheel/mooncake/
+# Copy TENT artifacts when the TENT transport was built (USE_TENT=ON, the
+# Ascend NPU wheel, or memfabric). libtent_shared.so is the TENT C API, and
+# libtent_metrics.so is the process-wide metrics singleton the TENT modules
+# link against. With USE_TENT the Python extension must exist as well; the
+# wheel installs it as mooncake.tent and re-exports it from the staged
+# top-level tent package.
+TENT_LIB_DIR="${BUILD_DIR}/mooncake-transfer-engine/tent/src"
+if [ -f "${TENT_LIB_DIR}/libtent_shared.so" ]; then
+    TENT_METRICS_SO="${TENT_LIB_DIR}/metrics/libtent_metrics.so"
+    if [ ! -f "${TENT_METRICS_SO}" ]; then
+        echo "Error: TENT was built without libtent_metrics.so"
+        exit 1
+    fi
+    echo "Copying TENT libraries..."
+    cp "${TENT_LIB_DIR}/libtent_shared.so" mooncake-wheel/mooncake/
+    cp "${TENT_METRICS_SO}" mooncake-wheel/mooncake/
+    TENT_BUILD=1
+fi
+
+TENT_PYTHON_SOS=$(compgen -G "${TENT_LIB_DIR}/python/tent.cpython-*.so" || true)
+if [ -z "${TENT_PYTHON_SOS}" ] && [ "${USE_TENT:-false}" = "true" ]; then
+    echo "Error: USE_TENT is enabled but the build produced no TENT Python extension; initialize the pybind11 submodule and rebuild"
+    exit 1
+fi
+if [ -n "${TENT_PYTHON_SOS}" ]; then
+    if [ "$(printf '%s\n' "${TENT_PYTHON_SOS}" | wc -l)" -ne 1 ]; then
+        echo "Error: expected one TENT Python extension, found:"
+        echo "${TENT_PYTHON_SOS}"
+        exit 1
+    fi
+    echo "Copying TENT Python extension..."
+    cp "${TENT_PYTHON_SOS}" mooncake-wheel/mooncake/
+    mkdir -p mooncake-wheel/tent
+    cp python/tent_wheel/__init__.py mooncake-wheel/tent/__init__.py
+    TENT_BUILD=1
 fi
 
 # Copy ascend_transport.so to mooncake directory (only when USE_ASCEND_DIRECT or USE_ASCEND is set)
@@ -338,6 +368,8 @@ MIGRATED_PYTHON_SOURCE_DIR="python/mooncake"
 MIGRATED_PYTHON_STAGING_DIR="$(pwd)/mooncake-wheel/mooncake"
 STORE_FACADE_SOURCE_DIR="python/mooncake/store"
 STORE_FACADE_STAGING_DIR="${MIGRATED_PYTHON_STAGING_DIR}/store"
+COMPRESSION_SOURCE_DIR="python/mooncake/compression"
+COMPRESSION_STAGING_DIR="${MIGRATED_PYTHON_STAGING_DIR}/compression"
 MIGRATED_PYTHON_INIT_BACKUP=""
 MIGRATED_PYTHON_MODULES=(
     __init__.py
@@ -345,7 +377,9 @@ MIGRATED_PYTHON_MODULES=(
     engine.pyi
     engram.py
     structured_object_store.py
+    _structured_backend.py
     _structured_ranges.py
+    _tensor_destination.py
     _fast_copy.c
     http_metadata_server.py
     _launcher.py
@@ -386,6 +420,7 @@ cleanup_migrated_python_staging() {
         PG_MODULE_BACKUP=""
     fi
     rm -rf "${STORE_FACADE_STAGING_DIR}"
+    rm -rf "${COMPRESSION_STAGING_DIR}"
     rm -rf "${RESHARD_STAGING_DIR}"
     rm -rf "${MIGRATED_PYTHON_STAGING_DIR}/_engram"
     rm -f "${MIGRATED_PYTHON_STAGING_DIR}"/_engram_cuda.*.so
@@ -403,6 +438,7 @@ for module in "${MIGRATED_PYTHON_MODULES[@]}"; do
        "${MIGRATED_PYTHON_STAGING_DIR}/${module}"
 done
 cp -R "${STORE_FACADE_SOURCE_DIR}" "${STORE_FACADE_STAGING_DIR}"
+cp -R "${COMPRESSION_SOURCE_DIR}" "${COMPRESSION_STAGING_DIR}"
 cp -R "${RESHARD_SOURCE_DIR}" "${RESHARD_STAGING_DIR}"
 stage_engram_backend "$BUILD_ROOT" "$BUILD_DIR_ABS" "$MIGRATED_PYTHON_STAGING_DIR"
 
@@ -466,6 +502,7 @@ WHEEL_DIR="$(pwd)"
 cleanup_wheel_metadata_state() {
     [[ -f "${WHEEL_DIR}/pyproject.toml.backup" ]] && mv "${WHEEL_DIR}/pyproject.toml.backup" "${WHEEL_DIR}/pyproject.toml"
     rm -f "${WHEEL_DIR}/README.md"
+    rm -rf "${WHEEL_DIR}/tent"
     cleanup_migrated_python_staging
     cleanup_conductor_smoke
 }
@@ -638,15 +675,15 @@ fi
 if [ "$NPU_BUILD" = "1" ]; then
     echo "Pre-setting RPATH=\$ORIGIN on NPU ELF files..."
     find "$WHEEL_PACKAGE_DIR" -type f -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0 | xargs -0 patchelf --force-rpath --set-rpath '$ORIGIN'
-fi
-
-# Prioritize the package directory for sibling-library lookup while preserving
-# build-time dependency paths needed by auditwheel.
-if [ "${MEMFABRIC_BUILD:-0}" = "1" ]; then
-    echo "Prioritizing package-local RPATH for memfabric ELF files..."
+elif [ "${MEMFABRIC_BUILD:-0}" = "1" ] || [ "${TENT_BUILD:-0}" = "1" ]; then
+    # Prioritize the package directory for sibling-library lookup while preserving
+    # build-time dependency paths needed by auditwheel; TENT wheels rely on $ORIGIN
+    # to find libtent_metrics.so instead of a bundled second copy.
+    echo "Prioritizing package-local RPATH for staged ELF files..."
+    package_origin_rpath='$ORIGIN'
     while IFS= read -r -d '' elf_file; do
         existing_rpath=$(patchelf --print-rpath "$elf_file")
-        patchelf --set-rpath "\$ORIGIN${existing_rpath:+:$existing_rpath}" "$elf_file"
+        patchelf --set-rpath "${package_origin_rpath}${existing_rpath:+:$existing_rpath}" "$elf_file"
     done < <(find "$WHEEL_PACKAGE_DIR" -type f \
         -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0)
 fi
@@ -731,6 +768,10 @@ fi
 # libmpcomm.so; and (b) let patchelf rewrite a library carrying CUDA fatbins
 # (MPComm builds TMA kernels with USE_CUDA_KERNELS=ON by default), the same
 # corruption risk the EP/PG extensions are kept away from below.
+#
+# The Enflame GCU runtime (libtopsrt.so, libefrt.so) comes from the target
+# TopsRider SDK, matching the other device runtimes excluded below; vendoring
+# it would pin a build-host SDK copy and shadow the installed one.
 #
 # The SYCL, Level Zero and Intel compiler runtimes of an XPU build are
 # excluded too: the XPU EP runs on PyTorch's own sycl::queue, so it must share
@@ -844,6 +885,14 @@ LD_LIBRARY_PATH="$AUDITWHEEL_LIBRARY_PATH" ${AUDITWHEEL_CMD} repair ${OUTPUT_DIR
     --exclude libaccl_barex.so* \
     --exclude liburma.so* \
     --exclude libmpcomm.so* \
+    --exclude libmcanalyzer.so* \
+    --exclude libmccompiler.so* \
+    --exclude libmcruntime.so* \
+    --exclude libmxc-runtime64.so* \
+    --exclude libmxkw.so* \
+    --exclude libmccl.so* \
+    --exclude libtopsrt.so* \
+    --exclude libefrt.so* \
     -w ${REPAIRED_DIR}/ --plat ${PLATFORM_TAG}
 
 # Inject only the selected EP and PG device libraries after auditwheel.

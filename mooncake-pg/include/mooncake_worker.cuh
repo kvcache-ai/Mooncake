@@ -124,7 +124,53 @@ struct HalfSendSync {
 // A CPU communicator allocates the region as an int32_t array.
 static_assert(alignof(HalfSendSync) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
 
+class CollectivePeerMappings;
 class MooncakeCommunicator;
+
+// Data routing of one collective chunk: which peers receive this rank's
+// piece, and where the piece lives in the send and receive buffers.
+
+// True when this rank contributes no chunk data and only exchanges
+// synchronization flags.
+inline bool collectiveSkipsData(OpType op, InGroupRank rank, int64_t root) {
+    return ((op == OpType::Broadcast || op == OpType::Scatter) &&
+            rank != root) ||
+           op == OpType::Barrier;
+}
+
+// True when a rank that contributes chunk data sends it to `peer`.
+inline bool collectiveSendsTo(OpType op, InGroupRank peer, int64_t root) {
+    return (op != OpType::Gather && op != OpType::Reduce) || peer == root;
+}
+
+// Offset of the piece for `peer` within this rank's staged send chunk.
+inline uint64_t collectiveSourceOffset(OpType op, InGroupRank peer,
+                                       size_t chunk_bytes) {
+    switch (op) {
+        case OpType::AllToAll:
+        case OpType::ReduceScatter:
+        case OpType::Scatter:
+            return static_cast<uint64_t>(peer) * chunk_bytes;
+        default:
+            return 0;
+    }
+}
+
+// Offset of this rank's piece within a peer's receive chunk.
+inline uint64_t collectiveTargetOffset(OpType op, InGroupRank rank,
+                                       size_t chunk_bytes) {
+    switch (op) {
+        case OpType::AllReduce:
+        case OpType::AllGather:
+        case OpType::AllToAll:
+        case OpType::ReduceScatter:
+        case OpType::Reduce:
+        case OpType::Gather:
+            return static_cast<uint64_t>(rank) * chunk_bytes;
+        default:
+            return 0;
+    }
+}
 
 class WorkCompletion {
    public:
@@ -258,6 +304,13 @@ struct TransferGroupMeta {
     const size_t* collectiveTimeoutUs = nullptr;
     MooncakeCommunicator* communicator = nullptr;
     bool autoSyncOnFailure = true;
+
+    // Peer copies of collective chunks. Both are null when every chunk goes
+    // through Transfer Engine. peerReplacedAt (mapped host memory, indexed by
+    // in-group rank) tells the worker whether a peer's mapping was retired
+    // after a task's copies were resolved.
+    CollectivePeerMappings* peerMappings = nullptr;
+    uint64_t* peerReplacedAt = nullptr;
 };
 
 void launchReduceKernel(void* dst, DataType datatype, size_t pos,
@@ -289,7 +342,8 @@ class MooncakeWorker {
         const std::function<void(void* dst, size_t pos, size_t realSize,
                                  cudaStream_t)>& copyToSendBuffer,
         const std::function<void(void* src, size_t pos, size_t realSize,
-                                 cudaStream_t)>& copyFromRecvBuffer);
+                                 cudaStream_t)>& copyFromRecvBuffer,
+        char* allGatherOutput = nullptr);
 
     void Start();
 
@@ -310,14 +364,12 @@ class MooncakeWorker {
     bool drainTasks(const TransferGroupMeta* meta) const;
 
    private:
-    struct CudaTaskSubmissionToken {
-        size_t task_id;
-        uint64_t sequence;
-    };
+    friend class MooncakeWorkerTestAccess;
 
     void startWorker();
-    void waitUntilTasksSubmitted(
-        const std::vector<CudaTaskSubmissionToken>& tasks) const;
+    // Waits until the host worker has submitted task_id's chunk with the given
+    // sequence, and with it every earlier chunk of that task slot.
+    void waitUntilTasksSubmitted(size_t task_id, uint64_t sequence) const;
 
     static constexpr size_t kNumCpuTasks_ = 2;
     static constexpr size_t kNumCudaTasks_ = 2;
@@ -330,6 +382,12 @@ class MooncakeWorker {
     std::atomic<bool> started_{false};
     int cuda_device_index_;
     std::array<std::optional<GpuStream>, kNumCudaTasks_> enqueue_streams_;
+    // Per-slot entry and return events, reused by eager collectives. Each
+    // stream wait captures the event's current recording, so re-recording a
+    // slot's event for the next collective does not affect earlier waits.
+    // Captured collectives create their own events instead.
+    std::array<std::optional<GpuEvent>, kNumCudaTasks_> entry_events_;
+    std::array<std::optional<GpuEvent>, kNumCudaTasks_> return_events_;
 
     Task *tasks_, *tasks_device_;
     bool hasCallback_[kNumTasks_]{};

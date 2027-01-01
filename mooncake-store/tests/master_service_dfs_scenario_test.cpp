@@ -200,8 +200,8 @@ TEST_P(KVCacheKindDfsEvictionTest, ReclaimsOrdinaryThenDeferredLastReplicas) {
             .set_default_kv_lease_ttl(0)
             .set_kv_cache_kind_evict("MAMBA=PROTECT,SWA=DEFER")
             .build());
-    MasterServiceTestPeer::EvictionRunning(service) = false;
-    MasterServiceTestPeer::EvictionThread(service).join();
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    MasterServiceTestPeer::StopEvictionForTesting(service);
     const auto tenant = TenantId::Default();
     const UUID client = generate_uuid();
     auto put_key = [&](const std::string& key, KVCacheKind kind) {
@@ -266,8 +266,8 @@ TEST(KVCacheKindBucketEviction, KindHoldContinuesAndDefers) {
             .set_default_kv_lease_ttl(0)
             .set_kv_cache_kind_evict("MAMBA=PROTECT,SWA=DEFER")
             .build());
-    MasterServiceTestPeer::EvictionRunning(service) = false;
-    MasterServiceTestPeer::EvictionThread(service).join();
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    MasterServiceTestPeer::StopEvictionForTesting(service);
     const auto tenant = TenantId::Default();
     const UUID client = generate_uuid();
     auto put = [&](const std::string& key, KVCacheKind kind,
@@ -322,10 +322,12 @@ class ManagedWeightDfsEvictionTest : public MasterServiceTest {};
 
 TEST_F(ManagedWeightDfsEvictionTest,
        GenericDfsEvictionPreservesEveryManagedWeightMember) {
-    const ScopedDfsEnvironment dfs("managed_weight_dfs_eviction", "16384");
+    // Both 4 KiB replicas must put the shard above its high watermark.
+    const ScopedDfsEnvironment dfs("managed_weight_dfs_eviction", "8192");
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
     const WeightRevisionIdentity identity{

@@ -80,9 +80,68 @@ auto WithWriteTenant(std::string_view raw, bool enable_multi_tenants, Fn&& fn) {
     return std::invoke(std::forward<Fn>(fn), tenant_id.value());
 }
 
+template <typename Fn>
+auto WithWriteTenantBatch(std::string_view raw, bool enable_multi_tenants,
+                          size_t result_count, Fn&& fn) {
+    using Results = std::invoke_result_t<Fn, const TenantId&>;
+    auto tenant_id = ResolveTenantIdForWrite(raw, enable_multi_tenants);
+    if (!tenant_id) {
+        using Result = typename Results::value_type;
+        return Results(result_count,
+                       Result(tl::make_unexpected(tenant_id.error())));
+    }
+    return std::invoke(std::forward<Fn>(fn), tenant_id.value());
+}
+
+class BatchErrorLogSampler {
+   public:
+    static constexpr size_t kMaxPerItemLogs = 4;
+
+    explicit BatchErrorLogSampler(const char* rpc_name) : rpc_name_(rpc_name) {}
+
+    void Record(size_t index, std::string_view key, ErrorCode error,
+                const char* detail = nullptr) {
+        if (logged_ < kMaxPerItemLogs) {
+            ++logged_;
+            if (detail != nullptr) {
+                LOG(ERROR) << rpc_name_ << "(" << detail << ") failed for key["
+                           << index << "] '" << key << "': " << toString(error);
+            } else {
+                LOG(ERROR) << rpc_name_ << " failed for key[" << index << "] '"
+                           << key << "': " << toString(error);
+            }
+            return;
+        }
+        if (suppressed_ == 0) {
+            first_suppressed_ = error;
+        }
+        ++suppressed_;
+    }
+
+    void FlushSummary() const {
+        if (suppressed_ > 0) {
+            LOG(ERROR) << rpc_name_ << " failed for " << suppressed_
+                       << " additional keys (first_error="
+                       << toString(first_suppressed_) << ")";
+        }
+    }
+
+   private:
+    const char* rpc_name_;
+    size_t logged_{0};
+    size_t suppressed_{0};
+    ErrorCode first_suppressed_{ErrorCode::OK};
+};
+
 template <typename Request>
 void BindWeightRequestTenant(Request& request, const TenantId& tenant_id) {
-    if constexpr (requires { request.identity.tenant_id; }) {
+    if constexpr (requires { request.base_identity.tenant_id; }) {
+        request.base_identity.tenant_id = tenant_id.value();
+        request.target_identity.tenant_id = tenant_id.value();
+        if constexpr (requires { request.import.identity.tenant_id; }) {
+            request.import.identity.tenant_id = tenant_id.value();
+        }
+    } else if constexpr (requires { request.identity.tenant_id; }) {
         request.identity.tenant_id = tenant_id.value();
     } else {
         request.tenant_id = tenant_id.value();
@@ -129,39 +188,23 @@ void WrappedMasterService::SetBatchOpLogTerminalCallback(
     master_service_.SetBatchOpLogTerminalCallback(std::move(callback));
 }
 
-ErrorCode WrappedMasterService::StartBatchOpLogPruningWorker(
-    uint64_t chunk_batch_count, uint64_t max_batches_per_second) {
-    return master_service_.StartBatchOpLogPruningWorker(chunk_batch_count,
-                                                        max_batches_per_second);
+ErrorCode WrappedMasterService::Start(ErrorCode* kv_event_error) {
+    return master_service_.Start(kv_event_error);
 }
 
-void WrappedMasterService::RequestStopBatchOpLogPruningWorker() {
-    master_service_.RequestStopBatchOpLogPruningWorker();
+void WrappedMasterService::RequestStop(MasterService::StopMode mode) {
+    master_service_.RequestStop(mode);
 }
 
-void WrappedMasterService::StopBatchOpLogPruningWorker() {
-    master_service_.StopBatchOpLogPruningWorker();
+void WrappedMasterService::Stop() { master_service_.Stop(); }
+
+bool WrappedMasterService::IsStarted() const noexcept {
+    return master_service_.IsStarted();
 }
 
-void WrappedMasterService::StopBatchOpLogWriter() {
-    master_service_.StopBatchOpLogWriter();
-}
-
-void WrappedMasterService::StopHttpMetadataCleanup() {
-    master_service_.StopHttpMetadataCleanup();
-}
-
-void WrappedMasterService::MarkReadyForServing() {
-    master_service_.MarkReadyForServing();
-}
-
-void WrappedMasterService::ActivateServing() {
-    master_service_.ActivateServing();
-}
-
-MasterService::RestoreLifecycleState
-WrappedMasterService::GetRestoreLifecycleState() const {
-    return master_service_.GetRestoreLifecycleState();
+MasterService::LifecycleState WrappedMasterService::GetLifecycleState()
+    const noexcept {
+    return master_service_.GetLifecycleState();
 }
 
 tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
@@ -484,6 +527,143 @@ WrappedMasterService::GetReplicaListForAdmin(const std::string& key,
         [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
 }
 
+std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+WrappedMasterService::BatchPiecePutStart(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::vector<PiecePutStartItem>& items,
+    const ReplicateConfig& config) {
+    ScopedVLogTimer timer(1, "BatchPiecePutStart");
+    const size_t total_items = items.size();
+    timer.LogRequest("client_id=", client_id, ", items_count=", total_items);
+
+    auto results = WithWriteTenantBatch(
+        tenant_id, master_service_.IsTenantQuotaEnabled(), items.size(),
+        [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchPiecePutStart(
+                client_id, resolved_tenant_id, items, config);
+        });
+
+    size_t failure_count = 0;
+    size_t already_exists_count = 0;
+    int no_available_handle_count = 0;
+    int unavailable_status_count = 0;
+    BatchErrorLogSampler error_logs("BatchPiecePutStart");
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].has_value()) {
+            ++failure_count;
+            const auto error = results[i].error();
+            if (error == ErrorCode::OBJECT_ALREADY_EXISTS) {
+                ++already_exists_count;
+            } else if (error == ErrorCode::NO_AVAILABLE_HANDLE) {
+                ++no_available_handle_count;
+            } else if (error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+                ++unavailable_status_count;
+            } else {
+                error_logs.Record(i, items[i].key, error);
+            }
+        }
+    }
+
+    if (total_items > 0) {
+        auto& metrics = MasterMetricManager::instance();
+        metrics.inc_batch_put_start_requests(static_cast<int64_t>(total_items));
+        if (already_exists_count > 0) {
+            metrics.inc_batch_put_start_object_already_exists(
+                static_cast<int64_t>(already_exists_count));
+        }
+        if (failure_count == total_items) {
+            metrics.inc_batch_put_start_failures(
+                static_cast<int64_t>(failure_count));
+        } else if (failure_count != 0) {
+            metrics.inc_batch_put_start_partial_success(
+                static_cast<int64_t>(failure_count));
+        }
+    }
+    error_logs.FlushSummary();
+    if (no_available_handle_count > 0) {
+        LOG(WARNING) << "BatchPiecePutStart failed for "
+                     << no_available_handle_count << " keys"
+                     << PUT_NO_SPACE_HELPER_STR;
+    }
+    if (unavailable_status_count > 0) {
+        VLOG(1) << "BatchPiecePutStart deferred for "
+                << unavailable_status_count
+                << " keys: UNAVAILABLE_IN_CURRENT_STATUS";
+    }
+
+    timer.LogResponse("total=", results.size(),
+                      ", success=", results.size() - failure_count,
+                      ", failures=", failure_count);
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchPiecePutFinish(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::vector<PiecePutFinishRequest>& items) {
+    ScopedVLogTimer timer(1, "BatchPiecePutFinish");
+    timer.LogRequest("client_id=", client_id, ", items_count=", items.size());
+
+    auto results = WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        items.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchPiecePutFinish(
+                client_id, resolved_tenant_id, items);
+        });
+
+    size_t commit_items = 0;
+    size_t commit_failed = 0;
+    size_t abort_items = 0;
+    size_t abort_failed = 0;
+    BatchErrorLogSampler error_logs("BatchPiecePutFinish");
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (items[i].commit) {
+            ++commit_items;
+        } else {
+            ++abort_items;
+        }
+        if (!results[i].has_value()) {
+            if (items[i].commit) {
+                ++commit_failed;
+            } else {
+                ++abort_failed;
+            }
+            error_logs.Record(i, items[i].token.key, results[i].error(),
+                              items[i].commit ? "commit" : "abort");
+        }
+    }
+    auto& metrics = MasterMetricManager::instance();
+    if (commit_items > 0) {
+        metrics.inc_batch_put_end_requests(static_cast<int64_t>(commit_items));
+        if (commit_failed == commit_items) {
+            metrics.inc_batch_put_end_failures(
+                static_cast<int64_t>(commit_failed));
+        } else if (commit_failed != 0) {
+            metrics.inc_batch_put_end_partial_success(
+                static_cast<int64_t>(commit_failed));
+        }
+    }
+    if (abort_items > 0) {
+        metrics.inc_batch_put_revoke_requests(
+            static_cast<int64_t>(abort_items));
+        if (abort_failed == abort_items) {
+            metrics.inc_batch_put_revoke_failures(
+                static_cast<int64_t>(abort_failed));
+        } else if (abort_failed != 0) {
+            metrics.inc_batch_put_revoke_partial_success(
+                static_cast<int64_t>(abort_failed));
+        }
+    }
+    error_logs.FlushSummary();
+
+    const size_t failure_count = commit_failed + abort_failed;
+    timer.LogResponse("total=", results.size(),
+                      ", success=", results.size() - failure_count,
+                      ", failures=", failure_count);
+    return results;
+}
+
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
                                const uint64_t slice_length,
@@ -510,6 +690,21 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
         MasterMetricManager::instance().inc_put_start_object_already_exists();
     }
     return result;
+}
+
+tl::expected<std::string, ErrorCode> WrappedMasterService::ValidateColdWrite(
+    const ColdWriteRequest& request) {
+    return master_service_.ValidateColdWrite(request);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::ReattachColdWrite(
+    const UUID& owner, const ColdWriteRequest& request) {
+    return master_service_.ReattachColdWrite(owner, request);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::FinishColdWrite(
+    const ColdWriteRequest& request) {
+    return master_service_.FinishColdWrite(request);
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::PutEnd(
@@ -975,6 +1170,33 @@ tl::expected<void, ErrorCode> WrappedMasterService::Remove(
         [&](auto& timer) { timer.LogRequest("key=", key, ", force=", force); },
         [] { MasterMetricManager::instance().inc_remove_requests(); },
         [] { MasterMetricManager::instance().inc_remove_failures(); });
+}
+
+tl::expected<long, ErrorCode> WrappedMasterService::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force,
+    const std::string& tenant_id) {
+    return execute_rpc(
+        "RemoveByPrefixes",
+        [&] {
+            return WithRequestTenant(
+                master_service_.IsTenantQuotaEnabled()
+                    ? std::string_view(tenant_id)
+                    : TenantId::kDefaultValue,
+                [&](const TenantId& resolved_tenant_id) {
+                    return master_service_.RemoveByPrefixes(
+                        prefixes, resolved_tenant_id, force);
+                });
+        },
+        [&](auto& timer) {
+            timer.LogRequest("prefix_count=", prefixes.size(),
+                             ", force=", force);
+        },
+        [] {
+            MasterMetricManager::instance().inc_remove_by_prefixes_requests();
+        },
+        [] {
+            MasterMetricManager::instance().inc_remove_by_prefixes_failures();
+        });
 }
 
 tl::expected<long, ErrorCode> WrappedMasterService::RemoveByRegex(
@@ -1451,6 +1673,57 @@ WrappedMasterService::BatchRevokeSharedKv(
     return results;
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchFinishLocalDiskPut(
+    const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+    bool commit, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "BatchFinishLocalDiskPut");
+    const size_t total = objects.size();
+    timer.LogRequest("client_id=", client_id, ", keys_count=", total,
+                     ", commit=", commit);
+    const auto req_tenant = master_service_.IsTenantQuotaEnabled()
+                                ? std::string_view(tenant_id)
+                                : TenantId::kDefaultValue;
+    auto results = WithRequestTenantBatch(
+        req_tenant, total, [&](const TenantId& resolved) {
+            return master_service_.BatchFinishLocalDiskPut(client_id, objects,
+                                                           commit, resolved);
+        });
+    BatchErrorLogSampler error_logs("BatchFinishLocalDiskPut");
+    size_t failures = 0;
+    const char* mode = commit ? "commit" : "revoke";
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].has_value()) {
+            ++failures;
+            error_logs.Record(i, objects[i].key, results[i].error(), mode);
+        }
+    }
+    error_logs.FlushSummary();
+    if (total > 0) {
+        auto& metrics = MasterMetricManager::instance();
+        const auto total_count = static_cast<int64_t>(total);
+        const auto failure_count = static_cast<int64_t>(failures);
+        if (commit) {
+            metrics.inc_batch_put_end_requests(total_count);
+            if (failures == total) {
+                metrics.inc_batch_put_end_failures(failure_count);
+            } else if (failures > 0) {
+                metrics.inc_batch_put_end_partial_success(failure_count);
+            }
+        } else {
+            metrics.inc_batch_put_revoke_requests(total_count);
+            if (failures == total) {
+                metrics.inc_batch_put_revoke_failures(failure_count);
+            } else if (failures > 0) {
+                metrics.inc_batch_put_revoke_partial_success(failure_count);
+            }
+        }
+    }
+    timer.LogResponse("result=", results.size(),
+                      " operations, failures=", failures);
+    return results;
+}
+
 tl::expected<void, ErrorCode> WrappedMasterService::InvalidateSharedKv(
     const std::string& key, const std::string& tenant_id,
     uint64_t expected_allocation_id) {
@@ -1563,6 +1836,24 @@ WrappedMasterService::BatchEvictDiskReplica(
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchEvictLocalDiskBuckets(
+    const UUID& client_id, const std::vector<std::string>& scoped_keys,
+    const std::vector<uint32_t>& bucket_ends) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.inc_evict_disk_replica_requests();
+    auto results = master_service_.BatchEvictLocalDiskBuckets(
+        client_id, scoped_keys, bucket_ends);
+    for (const auto& result : results) {
+        if (!result && result.error() != ErrorCode::OBJECT_HAS_LEASE &&
+            result.error() != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+            metrics.inc_evict_disk_replica_failures();
+            break;
+        }
+    }
     return results;
 }
 
@@ -1775,7 +2066,7 @@ WrappedMasterService::DeleteTenantQuotaPolicy(const std::string& tenant_id) {
     if (!resolved_tenant_id.IsValid()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return quota->DeletePolicy(resolved_tenant_id);
+    return master_service_.DeleteTenantQuotaPolicy(resolved_tenant_id);
 }
 
 tl::expected<uint64_t, ErrorCode>
@@ -1810,13 +2101,14 @@ WrappedMasterService::QuerySegmentForAdmin(const std::string& segment) {
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::MountLocalDiskSegment(
-    const UUID& client_id, bool enable_offloading) {
+    const UUID& client_id, bool enable_offloading,
+    const std::string& write_endpoint) {
     ScopedVLogTimer timer(1, "MountLocalDiskSegment");
     timer.LogRequest("action=mount_local_disk_segment");
     LOG(INFO) << "Mount local disk segment with client id is : " << client_id
               << ", enable offloading is: " << enable_offloading;
-    auto result =
-        master_service_.MountLocalDiskSegment(client_id, enable_offloading);
+    auto result = master_service_.MountLocalDiskSegment(
+        client_id, enable_offloading, write_endpoint);
 
     timer.LogResponseExpected(result);
     return result;
@@ -2009,6 +2301,46 @@ WrappedMasterService::BeginWeightImport(const BeginWeightImportRequest& request,
         request, tenant_id, master_service_.IsTenantQuotaEnabled(), true,
         [this](const auto& bound) {
             return master_service_.BeginWeightImport(bound);
+        });
+}
+
+WeightMetadataStore::Result<WeightRevisionMetadata>
+WrappedMasterService::BeginWeightUpsert(const BeginWeightUpsertRequest& request,
+                                        const std::string& tenant_id) {
+    return WithWeightRequestTenant(
+        request, tenant_id, master_service_.IsTenantQuotaEnabled(), true,
+        [this](const auto& bound) {
+            return master_service_.BeginWeightUpsert(bound);
+        });
+}
+
+WeightMetadataStore::Result<WeightLineageMetadata>
+WrappedMasterService::CommitWeightUpsert(
+    const CommitWeightUpsertRequest& request, const std::string& tenant_id) {
+    return WithWeightRequestTenant(
+        request, tenant_id, master_service_.IsTenantQuotaEnabled(), true,
+        [this](const auto& bound) {
+            return master_service_.CommitWeightUpsert(bound);
+        });
+}
+
+WeightMetadataStore::Result<WeightLineageMetadata>
+WrappedMasterService::AbortWeightUpsert(const AbortWeightUpsertRequest& request,
+                                        const std::string& tenant_id) {
+    return WithWeightRequestTenant(
+        request, tenant_id, master_service_.IsTenantQuotaEnabled(), true,
+        [this](const auto& bound) {
+            return master_service_.AbortWeightUpsert(bound);
+        });
+}
+
+WeightMetadataStore::Result<WeightLineageMetadata>
+WrappedMasterService::GetWeightLineage(const GetWeightLineageRequest& request,
+                                       const std::string& tenant_id) {
+    return WithWeightRequestTenant(
+        request, tenant_id, master_service_.IsTenantQuotaEnabled(), false,
+        [this](const auto& bound) {
+            return master_service_.GetWeightLineage(bound);
         });
 }
 
@@ -2233,7 +2565,12 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(GetReplicaListByRegex);
     MOONCAKE_REGISTER_POOLED_RPC(GetReplicaList);
     MOONCAKE_REGISTER_POOLED_RPC(BatchGetReplicaList);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchPiecePutStart);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchPiecePutFinish);
     MOONCAKE_REGISTER_POOLED_RPC(PutStart);
+    MOONCAKE_REGISTER_POOLED_RPC(ValidateColdWrite);
+    MOONCAKE_REGISTER_POOLED_RPC(FinishColdWrite);
+    MOONCAKE_REGISTER_POOLED_RPC(ReattachColdWrite);
     MOONCAKE_REGISTER_POOLED_RPC(PutEnd);
     MOONCAKE_REGISTER_POOLED_RPC(PutRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(BatchPutStart);
@@ -2246,6 +2583,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(BatchUpsertEnd);
     MOONCAKE_REGISTER_POOLED_RPC(BatchUpsertRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(Remove);
+    MOONCAKE_REGISTER_POOLED_RPC(RemoveByPrefixes);
     MOONCAKE_REGISTER_POOLED_RPC(RemoveByRegex);
     MOONCAKE_REGISTER_POOLED_RPC(RemoveAll);
     MOONCAKE_REGISTER_POOLED_RPC(BatchUpdateSoftPin);
@@ -2284,10 +2622,12 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(MoveEnd);
     MOONCAKE_REGISTER_POOLED_RPC(MoveRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(BatchRevokeSharedKv);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchFinishLocalDiskPut);
     MOONCAKE_REGISTER_POOLED_RPC(InvalidateSharedKv);
     MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplica);
     MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplicaIfCurrent);
     MOONCAKE_REGISTER_POOLED_RPC(BatchEvictDiskReplica);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchEvictLocalDiskBuckets);
     MOONCAKE_REGISTER_POOLED_RPC(PollRemoveAll);
     MOONCAKE_REGISTER_POOLED_RPC(CreateCopyTask);
     MOONCAKE_REGISTER_POOLED_RPC(CreateMoveTask);
@@ -2303,6 +2643,10 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(FetchTasks);
     MOONCAKE_REGISTER_POOLED_RPC(MarkTaskToComplete);
     MOONCAKE_REGISTER_POOLED_RPC(BeginWeightImport);
+    MOONCAKE_REGISTER_POOLED_RPC(BeginWeightUpsert);
+    MOONCAKE_REGISTER_POOLED_RPC(CommitWeightUpsert);
+    MOONCAKE_REGISTER_POOLED_RPC(AbortWeightUpsert);
+    MOONCAKE_REGISTER_POOLED_RPC(GetWeightLineage);
     MOONCAKE_REGISTER_POOLED_RPC(CommitWeightImport);
     MOONCAKE_REGISTER_POOLED_RPC(AbortWeightImport);
     MOONCAKE_REGISTER_POOLED_RPC(GetWeightRevision);

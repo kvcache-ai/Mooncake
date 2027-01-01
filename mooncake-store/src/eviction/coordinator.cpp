@@ -102,10 +102,19 @@ void EvictionCoordinator::WaitForNextCycle(bool keep_draining_memory) {
         mem_state_.exchange(MemState::kIdle, std::memory_order_acq_rel);
         return;
     }
-    wake_cv_.wait_until(lock, deadline, [this] {
-        return stopped_ || mem_state_.load(std::memory_order_acquire) ==
-                               MemState::kWakePending;
-    });
+    {
+        struct WaitingGuard {
+            std::atomic<bool>& flag;
+            explicit WaitingGuard(std::atomic<bool>& f) noexcept : flag(f) {
+                flag.store(true, std::memory_order_release);
+            }
+            ~WaitingGuard() { flag.store(false, std::memory_order_release); }
+        } waiting_guard(waiting_);
+        wake_cv_.wait_until(lock, deadline, [this] {
+            return stopped_ || mem_state_.load(std::memory_order_acquire) ==
+                                   MemState::kWakePending;
+        });
+    }
     const auto wake_now = std::chrono::steady_clock::now();
     if (mem_backoff_until_.has_value() && wake_now >= *mem_backoff_until_) {
         mem_backoff_until_.reset();

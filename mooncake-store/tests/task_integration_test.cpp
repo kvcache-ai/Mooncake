@@ -186,8 +186,22 @@ class TaskExecutorIntegrationTest : public ::testing::Test {
             << "Failed to mount segment for client2: "
             << toString(mount2_result.error());
 
-        // Wait for segments to be registered and clients to ping master
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        // Wait for segments to be registered and clients to ping master.
+        ASSERT_TRUE(WaitForSegmentVisible(kClient1Endpoint));
+        ASSERT_TRUE(WaitForSegmentVisible(kClient2Endpoint));
+    }
+
+    bool WaitForSegmentVisible(
+        const std::string& endpoint,
+        std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (CheckSegmentVisible(master_, endpoint).value_or(false)) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return CheckSegmentVisible(master_, endpoint).value_or(false);
     }
 
     void TearDown() override {
@@ -229,7 +243,7 @@ class TaskExecutorIntegrationTest : public ::testing::Test {
             << "Failed to mount segment for client3: "
             << toString(mount_result.error());
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        ASSERT_TRUE(WaitForSegmentVisible(kClient3Endpoint));
     }
 
     // Allocation gauges are an observability projection, so refresh them from
@@ -255,7 +269,7 @@ class TaskExecutorIntegrationTest : public ::testing::Test {
                     return task_response.status == TaskStatus::SUCCESS;
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         return false;
     }
@@ -318,7 +332,7 @@ class TaskExecutorIntegrationTest : public ::testing::Test {
                     return query_result->status_name == "SUCCEEDED";
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         return false;
     }

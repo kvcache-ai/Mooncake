@@ -137,8 +137,9 @@ TEST(MasterRpcContractAndSiblingsTest,
     config.default_kv_lease_ttl = 0;
     config.enable_metric_reporting = false;
     WrappedMasterService service(config);
-    service.MarkReadyForServing();
-    service.ActivateServing();
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    ASSERT_EQ(MasterService::LifecycleState::kRunning,
+              service.GetLifecycleState());
 
     RpcWorkerPool worker_pool(2);
     coro_rpc::coro_rpc_server server(2, /*port=*/0, "127.0.0.1",
@@ -160,12 +161,12 @@ TEST(MasterRpcContractAndSiblingsTest,
     // Sibling services are no longer bundled inside RegisterRpcService.
     auto engram = client.EngramControl(MakeEngramJoin("node-0", "inc-1"));
     ASSERT_FALSE(engram.has_value());
-    EXPECT_EQ(engram.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(engram.error(), ErrorCode::RPC_NOT_SUPPORTED);
 
     auto publish =
         client.PublishGatherEndpoint("owner-a", "127.0.0.1:9102", false);
     ASSERT_FALSE(publish.has_value());
-    EXPECT_EQ(publish.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(publish.error(), ErrorCode::RPC_NOT_SUPPORTED);
 
     server.stop();
 }

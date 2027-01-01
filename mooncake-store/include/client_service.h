@@ -1,9 +1,12 @@
 #pragma once
 
+#include "cold_write.h"
+
 #include <atomic>
 #include <boost/functional/hash.hpp>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -16,6 +19,7 @@
 #include <unordered_set>
 
 #include "client_metric.h"
+#include "timer_scheduler.h"
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
@@ -32,12 +36,18 @@
 
 namespace mooncake {
 
+class BufferHandle;
+
 class NvmeKvObjectStore;
 class SharedNvmeKvBackend;
 struct SharedKvIORequest;
 
 class PutOperation;
 class DistributedStorageBackend;
+class RealClient;
+// Defined in config/egm_store_pool_config.h; only referenced by pointer here
+// so a public header does not depend on a private one.
+struct EgmStorePoolConfig;
 
 std::optional<size_t> GetTransportRegistrationLimit(
     const std::string& protocol);
@@ -57,16 +67,20 @@ class QueryResult {
     /** @brief Tenant scope the master resolved the query to, when the master
      * reports it; readers forward it to disk-replica verify requests */
     const std::optional<std::string> resolved_tenant_id;
+    /** @brief Local cache state before fetching these replica descriptors. */
+    const HotCachePutToken hot_cache_token;
 
     QueryResult(
         std::vector<Replica::Descriptor>&& replicas_param,
         std::chrono::steady_clock::time_point lease_timeout_param,
         std::optional<uint64_t> object_checksum_param = std::nullopt,
-        std::optional<std::string> resolved_tenant_id_param = std::nullopt)
+        std::optional<std::string> resolved_tenant_id_param = std::nullopt,
+        HotCachePutToken hot_cache_token_param = {})
         : replicas(std::move(replicas_param)),
           lease_timeout(lease_timeout_param),
           object_checksum(object_checksum_param),
-          resolved_tenant_id(std::move(resolved_tenant_id_param)) {}
+          resolved_tenant_id(std::move(resolved_tenant_id_param)),
+          hot_cache_token(hot_cache_token_param) {}
 
     bool IsLeaseExpired() const {
         return std::chrono::steady_clock::now() >= lease_timeout;
@@ -113,6 +127,29 @@ class Client {
         return ReadReplicaSelector(this);
     }
 
+    ErrorCode ReadColdStagingChunk(const std::string& endpoint,
+                                   uint64_t address, void* destination,
+                                   size_t size);
+    using ColdWriteHandler = std::function<tl::expected<void, ErrorCode>(
+        const std::string&, const Replica::Descriptor&,
+        const std::vector<Slice>&, std::optional<uint64_t>)>;
+    void SetColdWriteHandler(ColdWriteHandler handler) {
+        cold_write_handler_ = std::move(handler);
+    }
+    tl::expected<std::string, ErrorCode> ValidateColdWrite(
+        const ColdWriteRequest& request) {
+        return master_client_.ValidateColdWrite(request);
+    }
+    tl::expected<void, ErrorCode> FinishColdWrite(
+        const ColdWriteRequest& request) {
+        return master_client_.FinishColdWrite(request);
+    }
+
+    tl::expected<void, ErrorCode> ReattachColdWrite(
+        const ColdWriteRequest& request) {
+        return master_client_.ReattachColdWrite(client_id_, request);
+    }
+
     using WriteBufferStager =
         std::function<tl::expected<std::vector<Slice>, ErrorCode>(
             const std::vector<Slice>&)>;
@@ -136,6 +173,10 @@ class Client {
      * @param master_server_entry The entry of master server (IP:Port of master
      *        address for non-HA mode, or <backend>://connstring for HA mode,
      *        e.g. etcd://IP:Port;IP:Port;...;IP:Port)
+     * @param egm_config Already validated EGM pool selection. Optional; when
+     *        null an MNNVL setup is validated against the environment. A
+     *        caller that resolved egm_numa_nodes from its own config must pass
+     *        it here, otherwise MC_FABRIC_NUMA overrides that explicit list.
      * @return std::optional containing a shared_ptr to Client if successful,
      * std::nullopt otherwise
      */
@@ -147,7 +188,8 @@ class Client {
         const std::shared_ptr<TransferEngine>& transfer_engine = nullptr,
         std::map<std::string, std::string> labels = {},
         const std::string& tenant_id = "default",
-        std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr);
+        std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr,
+        const EgmStorePoolConfig* egm_config = nullptr);
 
     // Test-only seam: when set, Client::Create builds the default NoF
     // initiator from this factory instead of CreateNofRuntime() whenever the
@@ -289,13 +331,17 @@ class Client {
         TransferIntent intent = TransferIntent::kUnspecified);
 
     bool SupportsGatherRead() const {
-        return !transfer_engine_->isUsingTent() && protocol_ == "rdma" &&
-               transfer_engine_->getTransport("rdma");
+        return !transfer_engine_->isUsingTent() &&
+               store::IsOwnerPushProtocol(protocol_) &&
+               transfer_engine_->getTransport(protocol_);
     }
     std::optional<store::GatherReadOperation> SubmitGatherRead(
         const std::string& endpoint,
         const std::vector<store::GatherReadRange>& ranges, void* destination,
         size_t capacity);
+    std::optional<store::GatherReadBatchOperation> SubmitGatherReadBatch(
+        const std::string& endpoint,
+        const std::vector<store::GatherReadTarget>& targets);
 
     /**
      * @brief Transfers data using pre-queried object information
@@ -314,6 +360,30 @@ class Client {
         std::unordered_map<std::string, std::vector<Slice>>& slices,
         bool group_by_target = false);
 
+    struct PutItem {
+        ObjectKey key;
+        SliceBuffer buffer;
+        PieceTarget target;
+    };
+
+    /**
+     * @brief Multi-producer PiecePut entry point writing contiguous
+     * PieceTarget slices into a shared MEMORY object.
+     *
+     * Callers must keep all slice buffers registered and alive until this call
+     * returns. Per-item validation failures (empty key, invalid slices, or
+     * out-of-bounds PieceTarget) fail only their own slot locally before RPC,
+     * while a replica-validation or transfer failure rolls back only that
+     * item's uncompleted span on the master (discarding the whole round only if
+     * no other spans remain). Unsupported client modes (`rpc_only`, `cxl`,
+     * TENT, TCP v1, KVCS, object checksum), unsupported/invalid config rules
+     * (`replica_num == 0`, `prefer_alloc_in_same_node`, NoF/DFS/SharedKV), and
+     * per-key hint mismatches fail locally before RPC (and are also enforced by
+     * MasterService).
+     */
+    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+        std::span<const PutItem> items, const ReplicateConfig& config = {});
+
     /**
      * @brief Stores data with replication
      * @param key Object key
@@ -321,9 +391,18 @@ class Client {
      * @param config Replication configuration
      * @return ErrorCode indicating success/failure
      */
+    tl::expected<void, ErrorCode> Put(
+        const ObjectKey& key, std::vector<Slice>& slices,
+        const ReplicateConfig& config,
+        const WriteBufferStager& prepare_memory = {},
+        bool require_direct = false);
+
+    // Strict registered-source writes use classic RDMA and physically drain
+    // before returning, including errors. The ordinary Put ABI is unchanged.
     tl::expected<void, ErrorCode> Put(const ObjectKey& key,
                                       std::vector<Slice>& slices,
-                                      const ReplicateConfig& config);
+                                      const ReplicateConfig& config,
+                                      bool require_direct);
 
     /**
      * @brief Batch put data with replication
@@ -435,6 +514,10 @@ class Client {
     tl::expected<void, ErrorCode> Remove(const ObjectKey& key,
                                          bool force = false);
 
+    // Literal prefix union; empty prefixes are invalid.
+    tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false);
+
     /**
      * @brief Removes objects from the store whose keys match a regex pattern.
      * @param str The regular expression string to match against object keys.
@@ -485,6 +568,30 @@ class Client {
         const std::vector<std::string>& keys, const std::string& tenant_id,
         ReplicaType replica_type);
 
+    std::vector<tl::expected<void, ErrorCode>> BatchEvictLocalDiskBuckets(
+        const std::vector<std::string>& scoped_keys,
+        const std::vector<uint32_t>& bucket_ends) {
+        return master_client_.BatchEvictLocalDiskBuckets(scoped_keys,
+                                                         bucket_ends);
+    }
+
+    // Per-segment bookkeeping for the staged strict-MNNVL mount.
+    struct MnnvlMountState {
+        std::atomic<bool> cleanup_confirmed{true};
+        UUID id{};
+        // These stages are protected by mounted_segments_mutex_.
+        bool publication_pending = false;
+        bool registration_pending = false;
+        bool remountable = false;
+        // Mapping extent recorded by the allocator that produced the range
+        // (zero = discover it through the driver). Store-allocated HOST_NUMA
+        // VMM memory needs it: cuMemGetAddressRange is only documented for
+        // cuMemAlloc/cuMemAllocPitch and can report a zero base for a VMM
+        // mapping, which would reject a valid Fabric export.
+        uint64_t allocation_base = 0;
+        size_t allocation_length = 0;
+    };
+
     /**
      * @brief Registers a memory segment to master for allocation
      * @param buffer Memory buffer to register
@@ -493,7 +600,8 @@ class Client {
      */
     tl::expected<void, ErrorCode> MountSegment(
         const void* buffer, size_t size, const std::string& protocol = "tcp",
-        const std::string& location = kWildcardLocation);
+        const std::string& location = kWildcardLocation,
+        std::shared_ptr<MnnvlMountState> cleanup_state = {});
 
     /**
      * @brief Unregisters a memory segment from master
@@ -510,7 +618,14 @@ class Client {
      */
     tl::expected<UUID, ErrorCode> MountSegmentAndGetId(
         const void* buffer, size_t size, const std::string& protocol = "tcp",
-        const std::string& location = kWildcardLocation);
+        const std::string& location = kWildcardLocation,
+        std::shared_ptr<MnnvlMountState> cleanup_state = {});
+
+    // Stop Store-owned submissions before removing EGM visibility/backing.
+    void StopStoreWorkers();
+    std::shared_ptr<TransferEngine> GetTransferEngine() const {
+        return transfer_engine_;
+    }
 
     /**
      * @brief Unmounts a segment by its UUID.
@@ -570,6 +685,14 @@ class Client {
 
     WeightRpcResult<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request);
+    WeightRpcResult<WeightRevisionMetadata> BeginWeightUpsert(
+        const BeginWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> CommitWeightUpsert(
+        const CommitWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> AbortWeightUpsert(
+        const AbortWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> GetWeightLineage(
+        const GetWeightLineageRequest& request);
     WeightRpcResult<WeightRevisionMetadata> CommitWeightImport(
         const CommitWeightImportRequest& request);
     WeightRpcResult<WeightRevisionMetadata> AbortWeightImport(
@@ -667,7 +790,8 @@ class Client {
      * @brief Mounts a local disk segment into the master.
      * @param enable_offloading If true, enables offloading (write-to-file).
      */
-    tl::expected<void, ErrorCode> MountLocalDiskSegment(bool enable_offloading);
+    tl::expected<void, ErrorCode> MountLocalDiskSegment(
+        bool enable_offloading, const std::string& write_endpoint = "");
 
     /**
      * @brief Deregisters this client's local disk segment from the master.
@@ -863,12 +987,28 @@ class Client {
         return transfer_engine_->getLocalIpAndPort();
     }
 
+    std::function<tl::expected<void, ErrorCode>()> WeightMemoryRelease(
+        void* address) const;
+
     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
 
+    [[nodiscard]] bool SupportsStrictDirectRead() const {
+        return transfer_engine_ && !transfer_engine_->isUsingTent();
+    }
+
+    [[nodiscard]] bool SupportsExternalBufferRegistration() const {
+        return owns_transfer_engine_ && SupportsStrictDirectRead();
+    }
+
     [[nodiscard]] bool HasClassicTransport(const std::string& protocol) const {
-        return transfer_engine_ && !transfer_engine_->isUsingTent() &&
+        return SupportsStrictDirectRead() &&
                transfer_engine_->getTransport(protocol) != nullptr;
     }
+
+    // Check the TE segment used for routing, not the Store allocator's
+    // protocol hint (which may still contain its historical TCP default).
+    [[nodiscard]] bool CanReadDirectToDevice(const Replica::Descriptor& replica,
+                                             bool destination_registered) const;
 
     [[nodiscard]] bool CanUseLocalMemcpy(const std::string& endpoint) const {
         return transfer_submitter_ != nullptr &&
@@ -1040,6 +1180,25 @@ class Client {
                                     uint64_t quota_bytes = 0);
 
    private:
+    friend class RealClient;
+
+    struct CreateFailure {
+        ErrorCode code;
+        bool retryable_on_new_endpoint = false;
+    };
+
+    static tl::expected<std::shared_ptr<Client>, CreateFailure> CreateWithError(
+        const std::string& local_hostname,
+        const std::string& metadata_connstring, const std::string& protocol,
+        const std::optional<std::string>& device_names,
+        const std::string& master_server_entry,
+        const std::shared_ptr<TransferEngine>& transfer_engine,
+        std::map<std::string, std::string> labels, const std::string& tenant_id,
+        std::shared_ptr<NVMeoFInitiator> nof_initiator,
+        const EgmStorePoolConfig* egm_config = nullptr);
+
+    bool CanTransferDirectMemory(const Replica::Descriptor& replica,
+                                 bool registered, bool allow_nvlink) const;
     /**
      * @brief Internal helper functions for initialization and data transfer
      */
@@ -1057,10 +1216,11 @@ class Client {
         const ReplicateConfig& config);
 
     void EnterHaRuntimeMode();
-    ErrorCode InitTransferEngine(
-        const std::string& local_hostname,
-        const std::string& metadata_connstring, const std::string& protocol,
-        const std::optional<std::string>& device_names);
+    ErrorCode InitTransferEngine(const std::string& local_hostname,
+                                 const std::string& metadata_connstring,
+                                 const std::string& protocol,
+                                 const std::optional<std::string>& device_names,
+                                 bool& retryable_on_new_endpoint);
     void InitTransferSubmitter();
     // Submits one transfer without waiting for it. The caller must get() the
     // returned future before it releases the slices or the replica.
@@ -1094,7 +1254,7 @@ class Client {
     // result of each such replica, in order.
     std::vector<std::pair<ReplicaType, ErrorCode>> WriteMemoryAndNofReplicas(
         const std::vector<Replica::Descriptor>& replicas,
-        std::vector<Slice>& slices);
+        std::vector<Slice>& slices, bool require_direct = false);
     ErrorCode TransferRead(
         const Replica::Descriptor& replica_descriptor,
         std::vector<Slice>& slices,
@@ -1146,7 +1306,8 @@ class Client {
      */
     void ProcessSlicesAsync(const std::string& key,
                             const std::vector<Slice>& slices,
-                            const Replica::Descriptor& replica);
+                            const Replica::Descriptor& replica,
+                            HotCachePutToken token);
 
     /**
      * @brief Find the first complete replica from a replica list
@@ -1180,6 +1341,9 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> CollectResults(
         const std::vector<PutOperation>& ops);
 
+    // Multi-producer PiecePut batch pipeline (defined in client_service.cpp).
+    struct PiecePutPipeline;
+
     std::vector<ErrorCode> WriteDfsReplicas(
         const std::vector<std::string>& keys,
         const std::vector<const std::vector<Slice>*>& slice_lists,
@@ -1189,9 +1353,13 @@ class Client {
     HcaAffinity MakeHcaAffinity() const;
     void AttachHcaAffinity(ReplicateConfig& config,
                            const std::vector<Slice>& slices) const;
-    ReplicateConfig AttachBatchHcaAffinity(
-        const ReplicateConfig& config, const std::vector<PutOperation>& ops,
-        const std::vector<size_t>& indices) const;
+    template <typename SlicesAt>
+    void AttachBatchHcaAffinity(ReplicateConfig& request, size_t count,
+                                SlicesAt&& slices_at) const;
+    template <typename SlicesAt>
+    std::optional<ReplicateConfig> PrepareBatchStartConfig(
+        const ReplicateConfig& base_config, size_t active_count,
+        std::span<const size_t> subset_indices, SlicesAt&& slices_at) const;
 
     // Shared NVMe KV IO helpers.
     tl::expected<void, ErrorCode> InitSharedNvmeKv();
@@ -1212,20 +1380,50 @@ class Client {
 
     // Core components
     std::shared_ptr<TransferEngine> transfer_engine_;
+    bool owns_transfer_engine_ = true;
     std::unique_ptr<store::GatherReadService> gather_service_;
     // Protects only gather_endpoint_; never held across an RPC.
     std::mutex gather_endpoint_mutex_;
     std::string gather_endpoint_;
     std::mutex gather_clients_mutex_;
-    struct GatherPeer {
+    // Only Store-owned allocations may be retained past the read. The same
+    // mutex protects these registrations and the per-client staging pool.
+    std::map<uintptr_t, std::shared_ptr<BufferHandle>> gather_outputs_;
+    std::shared_ptr<store::GatherReadStagingPool> gather_staging_;
+    struct GatherOutputs {
+        explicit GatherOutputs(Client& client) : client(client) {}
+        GatherOutputs(const GatherOutputs&) = delete;
+        void add(const std::shared_ptr<BufferHandle>& buffer);
+        ~GatherOutputs();
+        Client& client;
+        std::vector<uintptr_t> addresses;
+    };
+    std::shared_ptr<void> RetainGatherOutputs(
+        const std::vector<store::GatherReadTarget>& targets) const;
+    // Created on first use under gather_clients_mutex_. Join before TE
+    // teardown.
+    std::unique_ptr<ThreadPool> gather_prewarm_;
+    struct GatherReadClientPool
+        : std::enable_shared_from_this<GatherReadClientPool> {
+        std::shared_ptr<store::GatherReadClient> Reserve(
+            const std::string& owner, std::shared_ptr<TransferEngine> engine,
+            MasterClient& master, ThreadPool& workers);
         std::mutex mutex;
+        uint64_t generation = 0;
+        bool refreshing = false;
+        std::condition_variable cv;
         std::string endpoint;
         std::chrono::steady_clock::time_point refresh_at{};
-        std::vector<std::unique_ptr<store::GatherReadClient>> clients;
+        std::chrono::steady_clock::time_point prewarm_retry_at{};
+        std::vector<std::shared_ptr<store::GatherReadClient>> clients;
+        size_t target_clients = 8;
+        bool prewarming = false;
+        bool stopping = false;
     };
-    std::unordered_map<std::string, std::shared_ptr<GatherPeer>>
+    std::unordered_map<std::string, std::shared_ptr<GatherReadClientPool>>
         gather_clients_;
     MasterClient master_client_;
+    ColdWriteHandler cold_write_handler_;
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
@@ -1233,6 +1431,25 @@ class Client {
     // Mutex to protect mounted_segments_
     mutable std::mutex mounted_segments_mutex_;
     std::unordered_map<UUID, Segment, boost::hash<UUID>> mounted_segments_;
+    std::unordered_map<UUID, std::shared_ptr<MnnvlMountState>,
+                       boost::hash<UUID>>
+        mnnvl_mount_states_;
+    std::mutex stop_workers_mutex_;
+    bool store_workers_stopped_ = false;
+    friend class EgmStoreLifecycleTestPeer;
+    // Fault injection is confined to the test peer; production uses TE/Master.
+    struct MnnvlLifecycleOps {
+        std::function<int(void*, size_t, const std::string&)> register_memory;
+        // Export confirmation, used only with an injected fake engine: the
+        // real engine rejects a registration that published no export.
+        std::function<bool(void*, size_t)> exported;
+        std::function<tl::expected<void, ErrorCode>(const Segment&)> mount;
+        std::function<tl::expected<void, ErrorCode>(const UUID&)> unmount;
+        std::function<int(void*)> unregister_memory;
+        std::function<int()> drain;
+    };
+    std::unique_ptr<MnnvlLifecycleOps> mnnvl_ops_for_test_;
+    tl::expected<void, ErrorCode> CleanupMnnvlMount(const Segment& segment);
 
     // Segments in graceful unmount: readable by remote peers, not allocatable
     // locally. TE MR remains registered until master confirms removal.
@@ -1289,18 +1506,19 @@ class Client {
     std::string direct_master_address_;
     std::thread leader_monitor_thread_;
     std::atomic<bool> leader_monitor_running_{false};
-    std::thread storage_heartbeat_thread_;
-    std::atomic<bool> storage_heartbeat_running_{false};
-    std::thread task_poll_thread_;
-    std::atomic<bool> task_poll_running_{false};
+    struct StorageHeartbeatState;
+    std::once_flag storage_control_plane_once_;
+    std::unique_ptr<StorageHeartbeatState> storage_heartbeat_state_;
+    TimerScheduler control_plane_scheduler_{2};
+    TimerScheduler::TimerPtr storage_heartbeat_timer_;
+    TimerScheduler::TimerPtr task_poll_timer_;
     std::atomic<bool> last_ping_success_{false};
     std::atomic<bool> segment_desc_publish_pending_{false};
     std::atomic<bool> rpc_meta_publish_pending_{false};
     ErrorCode ConnectMasterEndpoint(const std::string& address);
     ErrorCode SwitchLeader(const ha::MasterView& target_view);
     void LeaderMonitorThreadMain();
-    void StorageHeartbeatThreadMain();
-    void TaskPollThreadMain();
+    TimerScheduler::Duration RunStorageHeartbeatTick();
     void EnsureStorageControlPlaneStarted();
     void PollAndDispatchTasks();
     void SubmitTask(const TaskAssignment& assignment);

@@ -90,8 +90,8 @@ class OrderedOpLogWriter {
     // Commit all entries as one indivisible group: they are sealed into a
     // single batch record, so the durable prefix either covers every entry
     // or none of them. Splitting a repair-like set across records would let
-    // a durable prefix capture a proper subset. The callback fires once per
-    // entry, same as committing each entry on its own. The reservation must
+    // a durable prefix capture a proper subset. Durable callbacks run serially,
+    // once per entry in the supplied order. The reservation must
     // come from ReserveBatch with a matching entry_count.
     virtual tl::expected<std::vector<PendingHandle>, ErrorCode> CommitBatch(
         Reservation&& reservation, std::vector<OpLogEntry> entries,
@@ -124,6 +124,9 @@ class OrderedOpLogWriter {
         uint64_t sequence,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 
+    // A prepared writer accepts reservations before Start(). A running one
+    // can pause admission during retry without needing another startup.
+    bool IsRunning() const;
     bool IsAccepting() const;
     ErrorCode LastError() const;
     std::optional<OrderedOpLogWriterTerminalState> GetTerminalState() const;
@@ -132,6 +135,16 @@ class OrderedOpLogWriter {
     // can no longer publish runtime metrics after this handoff.
     void ActivateRuntimeMetrics();
     void Start();
+    // Close admission and interrupt backoff without joining threads or
+    // executing continuations on the caller. A running writer cancels pending
+    // waits independently of backend I/O and durable callbacks. Before Start(),
+    // Stop() drains them.
+    void RequestStop();
+    // Graceful shutdown drain: keep accepting commits from already-admitted
+    // RPCs while the backend is healthy, but immediately abort retry backoff
+    // and escalate to RequestStop() if the writer is retrying or hits a
+    // retryable write error.
+    void RequestGracefulDrain();
     // Concurrent callers share one join. Calls on writer-owned threads only
     // request shutdown; the owner must call Stop() from another thread.
     virtual void Stop();

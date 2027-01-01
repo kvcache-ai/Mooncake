@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
@@ -30,6 +31,7 @@
 #include "cuda_memcpy_batch_compat.h"
 #include "common/serialization.h"
 #include "config.h"
+#include "transport/nvlink_remap.h"
 #include "transfer_engine.h"
 #include "transfer_metadata.h"
 #include "transport/transport.h"
@@ -398,79 +400,131 @@ static bool enableP2PAccess(int src_device_id, int dst_device_id) {
 
     return true;
 }
-IntraNodeNvlinkTransport::IntraNodeNvlinkTransport() {}
 
-// IntraNodeNvlinkTransport::IntraNodeNvlinkTransport() :
-// use_fabric_mem_(supportFabricMem()) {}
-//     int num_devices = getNumDevices();
-//     if (globalConfig().trace) {
-//         LOG(INFO) << "IntraNodeNvlinkTransport: use_fabric_mem_:" <<
-//         use_fabric_mem_
-//                   << ", num_devices: " << num_devices;
-//     }
+static uint64_t intraNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
-//     for (int src_device_id = 0; src_device_id < num_devices; ++src_device_id)
-//     {
-//         for (int dst_device_id = src_device_id + 1; dst_device_id <
-//         num_devices;
-//              ++dst_device_id) {
-//             if (enableP2PAccess(src_device_id, dst_device_id)) {
-//                 if (globalConfig().trace) {
-//                     LOG(INFO)
-//                         << "IntraNodeNvlinkTransport: enabled p2p access
-//                         between device "
-//                         << src_device_id << " and " << dst_device_id;
-//                 }
-//             } else {
-//                 LOG(ERROR) << "IntraNodeNvlinkTransport: failed to enable p2p
-//                 access "
-//                               "between device "
-//                            << src_device_id << " and " << dst_device_id;
-//             }
-//         }
-//     }
-// }
+IntraNodeNvlinkTransport::IntraNodeNvlinkTransport() {
+    const auto idle_ns = nvlinkRemapIdleSeconds() * 1000000000ull;
+    if (!idle_ns) return;
+    reclaim_thread_ = std::thread([this, idle_ns] {
+        const auto interval = std::chrono::nanoseconds(idle_ns / 4);
+        std::unique_lock lock(reclaim_mutex_);
+        while (!reclaim_cv_.wait_for(lock, interval,
+                                     [this] { return stopping_; })) {
+            lock.unlock();
+            reclaimMappings(idle_ns, std::nullopt);
+            lock.lock();
+        }
+    });
+}
 
 IntraNodeNvlinkTransport::~IntraNodeNvlinkTransport() {
-    for (auto &[key, mapping] : remap_entries_) {
-        for (auto &[device, entry] : mapping.by_device)
-            cudaIpcCloseMemHandle(entry.shm_addr);
+    if (reclaim_thread_.joinable()) {
+        {
+            std::lock_guard lock(reclaim_mutex_);
+            stopping_ = true;
+        }
+        reclaim_cv_.notify_one();
+        reclaim_thread_.join();
     }
-    for (auto &entry : retired_remap_entries_)
-        cudaIpcCloseMemHandle(entry.shm_addr);
-    remap_entries_.clear();
-    retired_remap_entries_.clear();
+    reclaimMappings(0, std::nullopt);
+}
+
+void IntraNodeNvlinkTransport::releaseMapping(Slice *slice) {
+    auto *entry = static_cast<OpenedShmEntry *>(slice->local.mapping);
+    slice->local.mapping = nullptr;
+    // A submit or query error does not prove an accepted copy completed.
+    // If even draining fails, keep the mapping pinned rather than unmapping
+    // an address that the GPU may still use.
+    if (slice->status != Slice::SUCCESS && slice->local.cuda_stream &&
+        cudaStreamSynchronize(static_cast<cudaStream_t>(
+            slice->local.cuda_stream)) != cudaSuccess) {
+        LOG(ERROR) << "IntraNodeNvlinkTransport: cannot drain stream for peer "
+                   << slice->target_id << ", retaining IPC mapping";
+        return;
+    }
+    entry->last_used_ns.store(intraNowNs(), std::memory_order_relaxed);
+    entry->pins.fetch_sub(1, std::memory_order_release);
 }
 
 int IntraNodeNvlinkTransport::resetPeerMappingsQuiescent(uint64_t peer_id) {
-    RWSpinlock::WriteGuard guard(remap_lock_);
-    for (auto it = remap_entries_.begin(); it != remap_entries_.end();) {
-        if (it->first.first != peer_id) {
-            ++it;
-            continue;
+    return reclaimMappings(0, peer_id) ? 0 : -1;
+}
+
+bool IntraNodeNvlinkTransport::reclaimMappings(
+    uint64_t idle_ns, std::optional<uint64_t> peer_id) {
+    std::lock_guard lock(import_mutex_);
+    bool ok = true;
+    auto close = [&](const OpenedShmEntry &entry) {
+        auto unmap = [&] {
+            auto err = cudaIpcCloseMemHandle(entry.shm_addr);
+            if (err != cudaSuccess) {
+                LOG_EVERY_N(ERROR, 10)
+                    << "IntraNodeNvlinkTransport: close on device "
+                    << entry.device_id
+                    << " failed: " << cudaGetErrorString(err);
+            }
+            return err == cudaSuccess;
+        };
+        if (idle_ns) {
+            // Worker thread owns its device. Avoid creating a context on GPU 0.
+            return cudaSetDevice(entry.device_id) == cudaSuccess && unmap();
         }
-        for (auto device_it = it->second.by_device.begin();
-             device_it != it->second.by_device.end();) {
-            auto error = cudaIpcCloseMemHandle(device_it->second.shm_addr);
-            if (error != cudaSuccess) return -1;
-            // Do not retain an entry that already closed successfully when a
-            // later device fails; retry and destruction must not double-close
-            // it.
-            device_it = it->second.by_device.erase(device_it);
+        ScopedIntraNodeDevice guard(entry.device_id);
+        return guard.ok() && unmap();
+    };
+    auto pinned = [&](const OpenedShmEntry &entry) {
+        if (!entry.pins.load(std::memory_order_acquire)) return false;
+        if (peer_id) ok = false;
+        return true;
+    };
+    struct Candidate {
+        RemapKey key;
+        std::unique_ptr<OpenedShmEntry> entry;
+    };
+    std::vector<Candidate> idle;
+    {
+        RWSpinlock::WriteGuard guard(remap_lock_);
+        const auto now = intraNowNs();
+        for (auto &[key, peer] : remap_entries_) {
+            if (peer_id && key.first != *peer_id) continue;
+            for (auto &[device, mapping] : peer.by_device) {
+                auto &entry = *mapping;
+                if (pinned(entry)) continue;
+                const auto last =
+                    entry.last_used_ns.load(std::memory_order_relaxed);
+                if (idle_ns && (now < last || now - last < idle_ns)) continue;
+                idle.push_back({key, std::move(mapping)});
+            }
         }
-        it = remap_entries_.erase(it);
     }
-    for (auto it = retired_remap_entries_.begin();
-         it != retired_remap_entries_.end();) {
-        if (it->target_id != peer_id) {
-            ++it;
-            continue;
+    // The peer identity cannot change while import_mutex_ is held. Restore
+    // failed closes so a retry cannot open a second reference to the handle.
+    for (auto &candidate : idle) {
+        const auto device = candidate.entry->device_id;
+        const bool closed = close(*candidate.entry);
+        RWSpinlock::WriteGuard guard(remap_lock_);
+        auto &peer = remap_entries_.at(candidate.key);
+        if (!closed) {
+            ok = false;
+            peer.by_device.at(device) = std::move(candidate.entry);
+        } else {
+            peer.by_device.erase(device);
+            if (peer.by_device.empty()) remap_entries_.erase(candidate.key);
         }
-        auto error = cudaIpcCloseMemHandle(it->shm_addr);
-        if (error != cudaSuccess) return -1;
-        it = retired_remap_entries_.erase(it);
     }
-    return 0;
+    std::erase_if(retired_remap_entries_, [&](const RetiredShmEntry &item) {
+        if ((peer_id && item.target_id != *peer_id) || pinned(*item.mapping))
+            return false;
+        if (close(*item.mapping)) return true;
+        ok = false;
+        return false;
+    });
+    return ok;
 }
 
 int IntraNodeNvlinkTransport::install(
@@ -501,86 +555,15 @@ Status IntraNodeNvlinkTransport::submitTransfer(
             std::to_string(batch_id));
     }
 
-    size_t task_id = batch_desc.task_list.size();
-    batch_desc.task_list.resize(task_id + entries.size());
-
-    // Get per-device transfer stream for the source buffer's device.
-    CudaStreamEntry stream_entry =
-        getStreamForRequest(entries.empty() ? nullptr : entries[0].source);
-    cudaStream_t stream = stream_entry.stream;
-    if (!stream) return Status::Context("Failed to create NVLink CUDA stream");
-    // Synchronize with caller's GPU work via cudaEventSynchronize
-    // (CPU-blocking) to avoid expensive cross-device cudaStreamWaitEvent on
-    // non-NVIDIA GPUs.
-    cudaEvent_t sync_event = getCallerSyncEvent();
-    cudaError_t sync_err = cudaEventRecord(sync_event, cudaStreamPerThread);
-    if (sync_err != cudaSuccess) {
-        LOG(ERROR) << "IntraNodeNvlinkTransport: cudaEventRecord failed: "
-                   << cudaGetErrorString(sync_err);
-        return Status::Context("cudaEventRecord failed: " +
-                               std::string(cudaGetErrorString(sync_err)));
-    }
-    sync_err = cudaEventSynchronize(sync_event);
-    if (sync_err != cudaSuccess) {
-        LOG(ERROR) << "IntraNodeNvlinkTransport: cudaEventSynchronize failed: "
-                   << cudaGetErrorString(sync_err);
-        return Status::Context("cudaEventSynchronize failed: " +
-                               std::string(cudaGetErrorString(sync_err)));
-    }
-
-    // Phase 1: Prepare slices and collect memcpy parameters
-    std::vector<void *> dsts, srcs;
-    std::vector<size_t> sizes;
-    std::vector<Slice *> slices;
-
-    for (auto &request : entries) {
-        TransferTask &task = batch_desc.task_list[task_id];
-        ++task_id;
-        uint64_t dest_addr = request.target_offset;
-        if (request.target_id != LOCAL_SEGMENT_ID) {
-            // Open the peer IPC mapping on the source buffer's device so the
-            // copy stays a direct source->target NVLink path. A fresh thread
-            // defaults to device 0, and cudaIpcOpenMemHandle binds the
-            // mapping to the calling thread's context.
-            int saved_device = -1;
-            cudaGetDevice(&saved_device);
-            int src_device = getDeviceForPointer((void *)request.source);
-            if (src_device < 0) src_device = saved_device;
-            if (src_device != saved_device) cudaSetDevice(src_device);
-            int rc = relocateSharedMemoryAddress(dest_addr, request.length,
-                                                 request.target_id, src_device);
-            if (src_device != saved_device) cudaSetDevice(saved_device);
-            if (rc) return Status::Memory("device memory not registered");
-        }
-        task.total_bytes = request.length;
-        Slice *slice = getSliceCache().allocate();
-        slice->source_addr = (char *)request.source;
-        slice->local.dest_addr = (char *)dest_addr;
-        slice->length = request.length;
-        slice->opcode = request.opcode;
-        slice->task = &task;
-        slice->target_id = request.target_id;
-        slice->status = Slice::PENDING;
-        slice->ts = getCurrentTimeInNano();
-        task.slice_list.push_back(slice);
-        __sync_fetch_and_add(&task.slice_count, 1);
-
-        void *src = (request.opcode == TransferRequest::READ)
-                        ? (void *)slice->local.dest_addr
-                        : (void *)slice->source_addr;
-        void *dst = (request.opcode == TransferRequest::READ)
-                        ? slice->source_addr
-                        : (void *)slice->local.dest_addr;
-        srcs.push_back(src);
-        dsts.push_back(dst);
-        sizes.push_back(slice->length);
-        slices.push_back(slice);
-    }
-
-    // Phase 2: Submit all memcpy operations
-    submitBatchMemcpy(slices, srcs, dsts, sizes, stream);
-
-    return Status::OK();
+    const auto first = batch_desc.task_list.size();
+    batch_desc.task_list.resize(first + entries.size());
+    std::vector<TransferTask *> tasks;
+    tasks.reserve(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i)
+        tasks.push_back(&batch_desc.task_list[first + i]);
+    auto status = submitCopies(tasks, entries.data());
+    if (!status.ok()) batch_desc.task_list.resize(first);
+    return status;
 }
 
 Status IntraNodeNvlinkTransport::getTransferStatus(BatchID batch_id,
@@ -637,9 +620,17 @@ Status IntraNodeNvlinkTransport::getTransferStatus(BatchID batch_id,
 
 Status IntraNodeNvlinkTransport::submitTransferTask(
     const std::vector<TransferTask *> &task_list) {
-    // Get per-device transfer stream. See submitTransfer() for rationale.
-    CudaStreamEntry stream_entry = getStreamForRequest(
-        task_list.empty() ? nullptr : task_list[0]->request->source);
+    return submitCopies(task_list, nullptr);
+}
+
+Status IntraNodeNvlinkTransport::submitCopies(
+    const std::vector<TransferTask *> &task_list,
+    const TransferRequest *entries) {
+    auto requestAt = [&](size_t i) -> const TransferRequest & {
+        return entries ? entries[i] : *task_list[i]->request;
+    };
+    CudaStreamEntry stream_entry =
+        getStreamForRequest(task_list.empty() ? nullptr : requestAt(0).source);
     cudaStream_t stream = stream_entry.stream;
     if (!stream) return Status::Context("Failed to create NVLink CUDA stream");
     cudaEvent_t sync_event = getCallerSyncEvent();
@@ -664,38 +655,30 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
     std::vector<Slice *> slices;
 
     for (size_t index = 0; index < task_list.size(); ++index) {
-        assert(task_list[index]);
-        auto &task = *task_list[index];
-        assert(task.request);
-        auto &request = *task.request;
+        const auto &request = requestAt(index);
         uint64_t dest_addr = request.target_offset;
-        if (request.target_id != LOCAL_SEGMENT_ID) {
-            // Open the peer IPC mapping on the source buffer's device so the
-            // copy stays a direct source->target NVLink path. A fresh thread
-            // defaults to device 0, and cudaIpcOpenMemHandle binds the
-            // mapping to the calling thread's context (issue #4986).
-            int saved_device = -1;
-            cudaGetDevice(&saved_device);
-            int src_device = getDeviceForPointer((void *)request.source);
-            if (src_device < 0) src_device = saved_device;
-            if (src_device != saved_device) cudaSetDevice(src_device);
-            int rc = relocateSharedMemoryAddress(dest_addr, request.length,
-                                                 request.target_id, src_device);
-            if (src_device != saved_device) cudaSetDevice(saved_device);
-            if (rc) return Status::Memory("device memory not registered");
-        }
-        task.total_bytes = request.length;
         Slice *slice = getSliceCache().allocate();
+        slice->local.mapping = nullptr;
+        slice->local.cuda_stream = nullptr;
+        slice->status = Slice::PENDING;
+        if (request.target_id != LOCAL_SEGMENT_ID) {
+            const int device = getDeviceForPointer(request.source);
+            if (relocateSharedMemoryAddress(dest_addr, request.length,
+                                            request.target_id, device, slice)) {
+                // No work is posted until the entire group has resolved.
+                getSliceCache().deallocate(slice);
+                for (auto *pending : slices)
+                    getSliceCache().deallocate(pending);
+                return Status::Memory("device memory not registered");
+            }
+        }
         slice->source_addr = (char *)request.source;
         slice->local.dest_addr = (char *)dest_addr;
         slice->length = request.length;
         slice->opcode = request.opcode;
-        slice->task = &task;
+        slice->task = task_list[index];
         slice->target_id = request.target_id;
-        slice->status = Slice::PENDING;
         slice->ts = getCurrentTimeInNano();
-        task.slice_list.push_back(slice);
-        __sync_fetch_and_add(&task.slice_count, 1);
 
         void *src = (request.opcode == TransferRequest::READ)
                         ? (void *)slice->local.dest_addr
@@ -709,6 +692,13 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
         slices.push_back(slice);
     }
 
+    for (size_t i = 0; i < slices.size(); ++i) {
+        auto &task = *task_list[i];
+        task.total_bytes = slices[i]->length;
+        task.slice_list.push_back(slices[i]);
+        __sync_fetch_and_add(&task.slice_count, 1);
+        slices[i]->local.cuda_stream = stream;
+    }
     // Phase 2: Submit all memcpy operations
     submitBatchMemcpy(slices, srcs, dsts, sizes, stream);
 
@@ -751,8 +741,8 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
     // we must register at segment granularity for correct IPC relocation.
     CUdeviceptr base_ptr = 0;
     size_t alloc_size = 0;
-    CUresult cu_err =
-        cuMemGetAddressRange(&base_ptr, &alloc_size, (CUdeviceptr)addr);
+    CUresult cu_err = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
+        &base_ptr, &alloc_size, (CUdeviceptr)addr);
     if (cu_err != CUDA_SUCCESS) {
         LOG(ERROR) << "IntraNodeNvlinkTransport: cuMemGetAddressRange failed "
                    << "for addr " << addr << " (error " << cu_err << ")";
@@ -780,9 +770,9 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
         // cuMemRetainAllocationHandle only succeeds for those, so use it to
         // tell the user why registration failed.
         CUmemGenericAllocationHandle vmm_handle;
-        if (cuMemRetainAllocationHandle(&vmm_handle, (void *)base_ptr) ==
-            CUDA_SUCCESS) {
-            cuMemRelease(vmm_handle);
+        if (MOONCAKE_CUDA_SYMBOL(cuMemRetainAllocationHandle)(
+                &vmm_handle, (void *)base_ptr) == CUDA_SUCCESS) {
+            MOONCAKE_CUDA_SYMBOL(cuMemRelease)(vmm_handle);
             LOG(ERROR)
                 << "IntraNodeNvlinkTransport: buffer " << addr
                 << " is a virtual-memory (cuMemCreate) allocation, which has "
@@ -875,7 +865,8 @@ int IntraNodeNvlinkTransport::unregisterLocalMemoryInternal(
 int IntraNodeNvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                                                           uint64_t length,
                                                           uint64_t target_id,
-                                                          int src_device) {
+                                                          int src_device,
+                                                          Slice *slice) {
     auto desc = metadata_->getSegmentDescByID(target_id);
     if (!desc) {
         LOG(ERROR) << "IntraNodeNvlinkTransport: unknown target segment "
@@ -884,90 +875,91 @@ int IntraNodeNvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
     }
     if (src_device < 0 && cudaGetDevice(&src_device) != cudaSuccess)
         return ERR_DEVICE_NOT_FOUND;
-    int index = 0;
     for (auto &entry : desc->buffers) {
         if (!entry.shm_name.empty() && entry.addr <= dest_addr &&
             dest_addr + length <= entry.addr + entry.length) {
             const auto key = std::make_pair(target_id, entry.addr);
-            auto find_cached = [&]() -> void * {
-                auto mapping_it = remap_entries_.find(key);
-                if (mapping_it == remap_entries_.end() ||
-                    mapping_it->second.shm_name != entry.shm_name ||
-                    mapping_it->second.length != entry.length)
-                    return nullptr;
-                auto device_it = mapping_it->second.by_device.find(src_device);
-                if (device_it == mapping_it->second.by_device.end())
-                    return nullptr;
-                return device_it->second.shm_addr;
-            };
-            {
-                RWSpinlock::ReadGuard guard(remap_lock_);
-                if (void *cached = find_cached()) {
-                    dest_addr = dest_addr - entry.addr + (uint64_t)cached;
-                    return 0;
+            auto use = [&](OpenedShmEntry &opened) {
+                if (slice) {
+                    opened.pins.fetch_add(1, std::memory_order_relaxed);
+                    slice->local.mapping = &opened;
+                    slice->cleanup_callback = releaseMapping;
+                    slice->cleanup_on_terminal = true;
+                } else {
+                    opened.last_used_ns.store(intraNowNs(),
+                                              std::memory_order_relaxed);
                 }
+                dest_addr = dest_addr - entry.addr + (uint64_t)opened.shm_addr;
+            };
+            auto cached = [&] {
+                RWSpinlock::ReadGuard guard(remap_lock_);
+                auto it = remap_entries_.find(key);
+                if (it == remap_entries_.end() ||
+                    it->second.shm_name != entry.shm_name ||
+                    it->second.length != entry.length)
+                    return false;
+                auto opened = it->second.by_device.find(src_device);
+                if (opened == it->second.by_device.end() || !opened->second)
+                    return false;
+                use(*opened->second);
+                return true;
+            };
+            if (cached()) return 0;
+            std::lock_guard lock(import_mutex_);
+            if (cached()) return 0;
+            std::vector<unsigned char> output_buffer;
+            deserializeBinaryData(entry.shm_name, output_buffer);
+            if (output_buffer.size() != sizeof(cudaIpcMemHandle_t)) {
+                LOG(ERROR) << "Mismatched NVLink data transfer method";
+                return -1;
             }
-            RWSpinlock::WriteGuard lock_guard(remap_lock_);
+            cudaIpcMemHandle_t handle;
+            memcpy(&handle, output_buffer.data(), sizeof(handle));
+            void *shm_addr = nullptr;
+            ScopedIntraNodeDevice device_guard(src_device);
+            if (!device_guard.ok()) return ERR_DEVICE_NOT_FOUND;
+            cudaError_t err = cudaIpcOpenMemHandle(
+                &shm_addr, handle, cudaIpcMemLazyEnablePeerAccess);
+            if (err != cudaSuccess) {
+                LOG(ERROR) << "IntraNodeNvlinkTransport: "
+                              "cudaIpcOpenMemHandle failed: "
+                           << cudaGetErrorString(err);
+                // cudaErrorDeviceUninitialized ("invalid device
+                // context") is what CUDA returns when the handle
+                // looks like it was exported by this very process:
+                // the exporter's PID equals ours. Peers in separate
+                // PID namespaces (e.g. two containers) can get the
+                // same PID.
+                if (err == cudaErrorDeviceUninitialized) {
+                    LOG(ERROR) << "IntraNodeNvlinkTransport: the peer segment "
+                               << target_id
+                               << " may run in a different PID namespace "
+                                  "with the same PID as this process (CUDA "
+                                  "IPC handles carry the exporter's PID). "
+                                  "Run the peers in a shared PID namespace, "
+                                  "e.g. docker run --pid=host, or hostPID / "
+                                  "shareProcessNamespace in Kubernetes.";
+                }
+                return -1;
+            }
+            auto opened = std::make_unique<OpenedShmEntry>();
+            opened->shm_addr = shm_addr;
+            opened->device_id = src_device;
+            RWSpinlock::WriteGuard guard(remap_lock_);
             auto &mapping = remap_entries_[key];
             if (mapping.shm_name != entry.shm_name ||
                 mapping.length != entry.length) {
-                for (auto &[device, opened] : mapping.by_device) {
+                for (auto &[device, old] : mapping.by_device)
                     retired_remap_entries_.push_back(
-                        {target_id, opened.shm_addr, opened.device_id});
-                }
+                        {target_id, std::move(old)});
                 mapping.by_device.clear();
                 mapping.shm_name = entry.shm_name;
                 mapping.length = entry.length;
             }
-            if (!mapping.by_device.contains(src_device)) {
-                std::vector<unsigned char> output_buffer;
-                deserializeBinaryData(entry.shm_name, output_buffer);
-                if (output_buffer.size() == sizeof(cudaIpcMemHandle_t)) {
-                    cudaIpcMemHandle_t handle;
-                    memcpy(&handle, output_buffer.data(), sizeof(handle));
-                    void *shm_addr = nullptr;
-                    ScopedIntraNodeDevice device_guard(src_device);
-                    if (!device_guard.ok()) return ERR_DEVICE_NOT_FOUND;
-                    cudaError_t err = cudaIpcOpenMemHandle(
-                        &shm_addr, handle, cudaIpcMemLazyEnablePeerAccess);
-                    if (err != cudaSuccess) {
-                        LOG(ERROR) << "IntraNodeNvlinkTransport: "
-                                      "cudaIpcOpenMemHandle failed: "
-                                   << cudaGetErrorString(err);
-                        // cudaErrorDeviceUninitialized ("invalid device
-                        // context") is what CUDA returns when the handle
-                        // looks like it was exported by this very process:
-                        // the exporter's PID equals ours. Peers in separate
-                        // PID namespaces (e.g. two containers) can get the
-                        // same PID.
-                        if (err == cudaErrorDeviceUninitialized) {
-                            LOG(ERROR)
-                                << "IntraNodeNvlinkTransport: the peer segment "
-                                << target_id
-                                << " may run in a different PID namespace "
-                                   "with the same PID as this process (CUDA "
-                                   "IPC handles carry the exporter's PID). "
-                                   "Run the peers in a shared PID namespace, "
-                                   "e.g. docker run --pid=host, or hostPID / "
-                                   "shareProcessNamespace in Kubernetes.";
-                        }
-                        return -1;
-                    }
-                    OpenedShmEntry shm_entry;
-                    shm_entry.shm_addr = shm_addr;
-                    shm_entry.length = entry.length;
-                    shm_entry.device_id = src_device;
-                    mapping.by_device.emplace(src_device, shm_entry);
-                } else {
-                    LOG(ERROR) << "Mismatched NVLink data transfer method";
-                    return -1;
-                }
-            }
-            auto shm_addr = mapping.by_device.at(src_device).shm_addr;
-            dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
+            use(*opened);
+            mapping.by_device.emplace(src_device, std::move(opened));
             return 0;
         }
-        index++;
     }
     LOG(ERROR) << "Requested address " << (void *)dest_addr << " to "
                << (void *)(dest_addr + length) << " not found!";

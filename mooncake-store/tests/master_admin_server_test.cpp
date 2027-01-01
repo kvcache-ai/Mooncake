@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -260,6 +261,7 @@ TEST_F(MasterAdminServerTest, DfsShardCountExpandsAndValidatesRequests) {
     config.enable_metric_reporting = false;
     config.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);
     ASSERT_TRUE(admin.Start());
@@ -307,6 +309,7 @@ TEST_F(MasterAdminServerTest, DfsExpansionKeepsHttpResponsiveAndDrainsOnStop) {
     config.enable_metric_reporting = false;
     config.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);
     ASSERT_TRUE(admin.Start());
@@ -370,6 +373,7 @@ TEST_F(MasterAdminServerTest, DfsShardCountRejectsDisabledBackend) {
     config.enable_metric_reporting = false;
     config.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);
     ASSERT_TRUE(admin.Start());
@@ -945,6 +949,7 @@ class MasterAdminServerWithServiceTest : public ::testing::Test {
         svc_config.client_active_ttl_sec =
             3600;  // prevent client expiry in slow CI
         service_ = std::make_shared<WrappedMasterService>(svc_config);
+        ASSERT_EQ(ErrorCode::OK, service_->Start());
 
         segment_.id = generate_uuid();
         segment_.name = "admin_test_segment";
@@ -1158,6 +1163,29 @@ TEST_F(MasterAdminServerWithServiceTest, QueryKeyReturnsDataForExistingKey) {
     EXPECT_NE(resp.body.find("\"buffer_address_\""), std::string::npos);
 }
 
+TEST_F(MasterAdminServerWithServiceTest, QueryKeyDoesNotIncrementReadMetrics) {
+    auto read_counter = [](const std::string& name) -> int64_t {
+        std::istringstream metrics(
+            MasterMetricManager::instance().serialize_metrics());
+        std::string line;
+        while (std::getline(metrics, line)) {
+            if (line.starts_with(name + " ")) {
+                return std::stoll(line.substr(name.size() + 1));
+            }
+        }
+        ADD_FAILURE() << "Missing metric: " << name;
+        return -1;
+    };
+    const int64_t total_before = read_counter("total_get_nums_");
+    const int64_t valid_before = read_counter("valid_get_nums_");
+
+    auto resp = HttpGet("/query_key?key=" + std::string(kDefaultKey));
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_NE(resp.body.find("\"buffer_address_\""), std::string::npos);
+    EXPECT_EQ(read_counter("total_get_nums_"), total_before);
+    EXPECT_EQ(read_counter("valid_get_nums_"), valid_before);
+}
+
 TEST_F(MasterAdminServerWithServiceTest, QueryKeyReturns404ForNonexistentKey) {
     auto resp = HttpGet("/query_key?key=nonexistent_key_xyz");
     EXPECT_EQ(resp.http_status, 404);
@@ -1339,6 +1367,7 @@ TEST_F(MasterAdminServerTest, CancelDrainJobReportsInFlightStatus) {
     config.enable_metric_reporting = false;
     config.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
     const UUID source_client = generate_uuid();
     Segment source;
     source.id = generate_uuid();
@@ -1780,10 +1809,11 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     segment.base = 0x600000000;
     segment.size = 8 * 1024 * 1024;
     ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
-    ASSERT_TRUE(service->MountLocalDiskSegment(client_id, true).has_value());
+    const std::string endpoint = "127.0.0.1:9999";
+    ASSERT_TRUE(
+        service->MountLocalDiskSegment(client_id, true, endpoint).has_value());
 
     const std::string key = "ld_only_key";
-    const std::string endpoint = "127.0.0.1:9999";
     StorageObjectMetadata sm;
     sm.bucket_id = 0;
     sm.offset = 0;
@@ -1808,6 +1838,138 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     EXPECT_NE(resp.body.find(endpoint), std::string::npos);
     // Backward compat: a disk-only key still reports an (empty) values array.
     EXPECT_NE(resp.body.find("\"values\":[]"), std::string::npos);
+
+    admin.Stop();
+}
+
+TEST_F(MasterAdminServerTest,
+       RuntimeStateProviderPullsDynamicStateAndClearsOnOverrideOrStop) {
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+
+    std::atomic<ha::MasterRuntimeState> dynamic_state{
+        ha::MasterRuntimeState::kStandby};
+    std::atomic<int> provider_calls{0};
+    admin.SetRuntimeState(ha::MasterRuntimeState::kStarting);
+    admin.SetRuntimeStateProvider([&] {
+        provider_calls.fetch_add(1, std::memory_order_relaxed);
+        return dynamic_state.load(std::memory_order_acquire);
+    });
+
+    auto resp = HttpGet(port, "/ha_status");
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_EQ(resp.body, "standby");
+
+    dynamic_state.store(ha::MasterRuntimeState::kRecovering,
+                        std::memory_order_release);
+    resp = HttpGet(port, "/ha_status");
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_EQ(resp.body, "recovering");
+    EXPECT_GE(provider_calls.load(std::memory_order_relaxed), 2);
+
+    // Explicit SetRuntimeState clears the provider and returns the static
+    // state.
+    const int calls_before_override =
+        provider_calls.load(std::memory_order_relaxed);
+    admin.SetRuntimeState(ha::MasterRuntimeState::kCandidate);
+    resp = HttpGet(port, "/ha_status");
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_EQ(resp.body, "candidate");
+    EXPECT_EQ(calls_before_override,
+              provider_calls.load(std::memory_order_relaxed));
+
+    // Re-registering a provider and calling Stop() clears it cleanly.
+    auto canary = std::make_shared<int>(42);
+    std::weak_ptr<int> weak_canary = canary;
+    admin.SetRuntimeStateProvider([canary = std::move(canary)] {
+        (void)canary;
+        return ha::MasterRuntimeState::kStandby;
+    });
+    EXPECT_FALSE(weak_canary.expired());
+    admin.Stop();
+    EXPECT_TRUE(weak_canary.expired());
+}
+
+TEST_F(MasterAdminServerTest,
+       StepDownWaitsForInFlightAdminRequestBeforeStoppingService) {
+    DfsAdminEnvironment dfs_env(true);
+    WrappedMasterServiceConfig svc_config;
+    svc_config.default_kv_lease_ttl = 5000;
+    svc_config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(svc_config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
+    ASSERT_EQ(MasterService::LifecycleState::kRunning,
+              service->GetLifecycleState());
+
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    const std::string path = "/api/v1/dfs/shard_count";
+    std::future<HttpResponse> first;
+    std::future<HttpResponse> second;
+    std::future<void> step_down;
+    ScopedBlockingPoolHold hold;
+    ASSERT_TRUE(hold.WaitUntilBlocked());
+
+    auto expand = [&] {
+        return HttpPutJson(port, path, R"({"shard_count":3})");
+    };
+    first = std::async(std::launch::async, expand);
+    second = std::async(std::launch::async, expand);
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (
+        first.wait_for(std::chrono::seconds(0)) != std::future_status::ready &&
+        second.wait_for(std::chrono::seconds(0)) != std::future_status::ready &&
+        std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    const bool first_ready =
+        first.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    auto& rejected = first_ready ? first : second;
+    auto& in_flight = first_ready ? second : first;
+    ASSERT_EQ(rejected.wait_for(std::chrono::seconds(0)),
+              std::future_status::ready);
+    EXPECT_EQ(rejected.get().http_status, 409);
+
+    // Stage 1 step-down: deactivate admin ingress, signal workers/journal, and
+    // wait for already-admitted admin requests before calling Stop().
+    admin.SetServiceAvailable(false);
+    admin.SetServiceDelegate(nullptr);
+    service->RequestStop();
+
+    // New admin requests are immediately rejected after deactivation.
+    EXPECT_EQ(HttpGet(port, "/kv_events/status").http_status, 503);
+    EXPECT_EQ(
+        HttpPostJson(port, "/api/v1/remove_all?force=true", "").http_status,
+        503);
+
+    std::atomic<bool> stop_entered{false};
+    step_down = std::async(std::launch::async, [&] {
+        admin.WaitForActiveServiceRequests();
+        stop_entered.store(true, std::memory_order_release);
+        service->Stop();
+    });
+
+    // While the in-flight request holds its lease, WaitForActiveServiceRequests
+    // must block and Stop() must not have run.
+    EXPECT_EQ(step_down.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    EXPECT_FALSE(stop_entered.load(std::memory_order_acquire));
+
+    hold.Release();
+    const auto response = in_flight.get();
+    EXPECT_EQ(response.http_status, 200);
+    EXPECT_EQ(step_down.wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
+    EXPECT_TRUE(stop_entered.load(std::memory_order_acquire));
+    EXPECT_FALSE(service->IsStarted());
 
     admin.Stop();
 }

@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -15,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "device/accelerator_device.h"
 #include "transfer_engine.h"
 #include "types.h"
 #include "replica.h"
@@ -104,6 +106,12 @@ class OperationState {
      * @brief Check if the operation has completed
      */
     virtual bool is_completed() = 0;
+
+    // Inspect an immediate rejection without polling or triggering fallback.
+    bool has_error() const {
+        std::lock_guard lock(mutex_);
+        return result_ && *result_ != ErrorCode::OK;
+    }
 
     /**
      * @brief Get the operation result. Make sure to call is_completed() first.
@@ -307,6 +315,8 @@ class TransferEngineOperationState : public OperationState {
     mooncake::tent::TransferEngine* tent_engine_;
     BatchID batch_id_;
     size_t batch_size_;
+    size_t next_pending_task_{0};
+    std::vector<size_t> failed_task_ids_;
     const int64_t start_ts_;
 };
 
@@ -358,6 +368,7 @@ class TransferFuture {
      * wait on it independently.
      */
     TransferFuture share() const { return TransferFuture(state_); }
+    bool hasError() const { return state_->has_error(); }
 
    private:
     std::shared_ptr<OperationState> state_;
@@ -394,14 +405,7 @@ class StoreScatterTransferOperation {
 /**
  * @brief Memory copy operation descriptor
  */
-struct MemcpyOperation {
-    void* dest;
-    const void* src;
-    size_t size;
-
-    MemcpyOperation(void* d, const void* s, size_t sz)
-        : dest(d), src(s), size(sz) {}
-};
+using MemcpyOperation = device::CopyRange;
 
 /**
  * @brief Memcpy task for async execution
@@ -670,6 +674,23 @@ class TransferSubmitter {
         std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr,
         NofMetric* nof_metric = nullptr);
 
+    using WriteReadFallback = std::function<std::optional<TransferFuture>()>;
+    struct WriteReadBatchTarget {
+        uint64_t source_offset = 0;
+        uint64_t length = 0;
+        void* destination = nullptr;
+    };
+    using WriteReadBatchSubmitter = std::function<std::optional<TransferFuture>(
+        const std::string& endpoint,
+        const std::vector<WriteReadBatchTarget>& targets,
+        const WriteReadFallback& fallback)>;
+
+    // Experimental Store-wide GET-via-WRITE hook. A nullopt result means the
+    // caller should use the ordinary READ path.
+    void setWriteReadBatchSubmitter(WriteReadBatchSubmitter submitter) {
+        write_read_batch_submitter_ = std::move(submitter);
+    }
+
     /**
      * @brief Submit an asynchronous transfer operation
      *
@@ -752,6 +773,7 @@ class TransferSubmitter {
     bool memcpy_enabled_;
     const std::string local_hostname_;
     TransferMetric* transfer_metric_;
+    WriteReadBatchSubmitter write_read_batch_submitter_;
 
     /**
      * @brief Select the optimal transfer strategy
@@ -804,6 +826,12 @@ class TransferSubmitter {
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, uint64_t src_offset,
         TransferIntent intent = TransferIntent::kUnspecified);
+
+    // Convert an eligible memory READ into an owner-initiated RDMA WRITE.
+    std::optional<TransferFuture> trySubmitWriteRead(
+        const AllocatedBuffer::Descriptor& handle,
+        const std::vector<Slice>& slices, uint64_t src_offset,
+        TransferIntent intent);
 
     std::optional<TransferFuture> submitMemoryWriteOperation(
         const AllocatedBuffer::Descriptor& handle,
