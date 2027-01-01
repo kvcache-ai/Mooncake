@@ -4264,13 +4264,27 @@ void BucketStorageBackend::RollbackCommittedBucket(
               << " with " << keys.size() << " keys";
 }
 
+std::chrono::steady_clock::time_point
+BucketStorageBackend::NowForEvictionLocked() const {
+    return eviction_clock_for_test_ ? eviction_clock_for_test_()
+                                    : std::chrono::steady_clock::now();
+}
+
 std::map<int64_t, std::shared_ptr<BucketMetadata>>::iterator
 BucketStorageBackend::SelectEvictionCandidate(
-    int disk_index, const std::unordered_set<int64_t>& excluded) {
+    int disk_index, const std::unordered_set<int64_t>& excluded,
+    std::chrono::steady_clock::time_point now) {
     // Must be called with mutex_ held (exclusive).
     //
     // Only picks the candidate; the caller removes it from fifo_index and
     // lru_index once it has decided to evict it.
+    const auto in_cooldown = [now](BucketMetadata& meta) {
+        auto& until = meta.oversized_skip_until_;
+        if (!until) return false;
+        if (now < *until) return true;
+        until.reset();
+        return false;
+    };
     auto& disk = disks_[disk_index];
     switch (bucket_backend_config_.eviction_policy) {
         case BucketEvictionPolicy::FIFO: {
@@ -4294,7 +4308,7 @@ BucketStorageBackend::SelectEvictionCandidate(
                 // pending, or while a scan batch has copied it but not yet
                 // registered its keys with the master (scan_pins_).
                 if (bucket_it->second->offload_notification_pending_ ||
-                    excluded.count(id)) {
+                    excluded.count(id) || in_cooldown(*bucket_it->second)) {
                     ++pos;
                     continue;
                 }
@@ -4334,7 +4348,7 @@ BucketStorageBackend::SelectEvictionCandidate(
                     continue;
                 }
                 if (bucket_it->second->offload_notification_pending_ ||
-                    excluded.count(id)) {
+                    excluded.count(id) || in_cooldown(*bucket_it->second)) {
                     ++it;
                     continue;
                 }
@@ -4622,6 +4636,7 @@ BucketStorageBackend::PrepareEvictionOnDiskLocked(
     };
 
     const int64_t quota_limit = disk.max_total_size;
+    const auto now = NowForEvictionLocked();
 
     while (!buckets_.empty() && evict_count < kMaxEvictionBuckets) {
         bool quota_exceeded = disk.total_size + disk.pending_eviction_size +
@@ -4648,7 +4663,7 @@ BucketStorageBackend::PrepareEvictionOnDiskLocked(
                       << " disk_full=" << initial_disk_full;
         }
 
-        auto evict_it = SelectEvictionCandidate(disk_index, excluded);
+        auto evict_it = SelectEvictionCandidate(disk_index, excluded, now);
         if (evict_it == buckets_.end()) break;
         // Cumulative offsets on the wire must never wrap.
         if (evict_it->second->keys.size() >
@@ -4804,14 +4819,28 @@ BucketStorageBackend::ReserveAndEvict(
         PendingEviction approved, retained;
         approved.disk_index = retained.disk_index = pending.disk_index;
         size_t throttled = 0;
+        size_t oversized = 0;
         size_t next = 0;
         for (size_t i = 0; i < decisions.size(); ++i) {
             auto& dst = decisions[i] ? approved : retained;
             if (!decisions[i]) {
                 const auto error = decisions[i].error();
-                if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+                if (error == ErrorCode::KEYS_EXCEED_BUCKET_LIMIT) {
+                    // Keep skipping this bucket for the entire pass even if
+                    // its cooldown expires while other RPCs are in flight.
+                    const auto id = pending.buckets[i].first;
+                    excluded.insert(id);
+                    retained.oversized_buckets.insert(id);
+                    ++oversized;
+                    // The master may match fewer keys than the store sent.
+                    // The cooldown already limits warnings per bucket.
+                    LOG(WARNING)
+                        << "[Evict] Skipping oversized bucket: bucket_id=" << id
+                        << " disk_index=" << pending.disk_index
+                        << " keys_sent=" << (pending.bucket_ends[i] - next);
+                } else if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
                     // Earlier buckets may have consumed the journal slots.
-                    // Retry that suffix without changing its LRU timestamps.
+                    // Retry that suffix without changing LRU or FIFO order.
                     if (approved.keys.empty()) {
                         excluded.insert(pending.buckets[i].first);
                     }
@@ -4853,10 +4882,13 @@ BucketStorageBackend::ReserveAndEvict(
         }
         if (failure != ErrorCode::OK) return tl::make_unexpected(failure);
 
-        // Try another candidate once when the entire round was throttled.
-        // If the journal stays full, yield to the next write or heartbeat.
-        throttled_passes =
-            throttled == decisions.size() ? throttled_passes + 1 : 0;
+        // Count a round toward backpressure when every non-oversized bucket
+        // was throttled. All-oversized rounds neither advance nor reset it.
+        if (throttled > 0 && throttled + oversized == decisions.size()) {
+            ++throttled_passes;
+        } else if (oversized < decisions.size()) {
+            throttled_passes = 0;
+        }
         if (throttled_passes >= kMaxThrottledPasses) break;
     }
     // Watermark eviction is best-effort. A write cannot proceed without an
@@ -4881,6 +4913,10 @@ void BucketStorageBackend::RestorePreparedEvictionLocked(
     auto& disk = disks_[pending.disk_index];
     CHECK_GE(disk.pending_eviction_size, pending.evicted_size);
     disk.pending_eviction_size -= pending.evicted_size;
+    std::optional<std::chrono::steady_clock::time_point> skip_until;
+    if (!pending.oversized_buckets.empty()) {
+        skip_until = NowForEvictionLocked() + kOversizedSkipCooldown;
+    }
     for (auto& [bucket_id, bucket_meta] : pending.buckets) {
         if (!bucket_meta || buckets_.find(bucket_id) != buckets_.end()) {
             continue;
@@ -4888,6 +4924,9 @@ void BucketStorageBackend::RestorePreparedEvictionLocked(
         disk.total_size += bucket_meta->meta_size;
         if (pending.rotated_buckets.count(bucket_id) > 0) {
             bucket_meta->fifo_seq_ = ++disk.next_fifo_seq;
+        }
+        if (pending.oversized_buckets.count(bucket_id) > 0) {
+            bucket_meta->oversized_skip_until_ = skip_until;
         }
         // Both indexes must be restored. Forgetting fifo_index would leave the
         // bucket invisible to FIFO eviction for the rest of the process's life,

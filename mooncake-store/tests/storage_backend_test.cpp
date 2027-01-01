@@ -5562,6 +5562,109 @@ TEST_F(StorageBackendTest,
     EXPECT_TRUE(ReadsBack(backend, 65));
 }
 
+namespace {
+
+using BucketKeys = std::set<std::string>;
+
+// Each RPC in these tests selects one bucket. Key order within it is arbitrary.
+struct SingleBucketMaster {
+    size_t limit = 1;
+    std::vector<BucketKeys> attempts;
+
+    std::vector<tl::expected<void, ErrorCode>> operator()(
+        const std::vector<std::string>& keys,
+        const std::vector<uint32_t>& ends) {
+        EXPECT_EQ(ends,
+                  (std::vector<uint32_t>{static_cast<uint32_t>(keys.size())}));
+        attempts.emplace_back(keys.begin(), keys.end());
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        if (keys.size() > limit && !results.empty()) {
+            results.front() =
+                tl::make_unexpected(ErrorCode::KEYS_EXCEED_BUCKET_LIMIT);
+        }
+        return results;
+    }
+};
+
+void CheckLongOversizedPrefix(const std::string& data_path,
+                              BucketEvictionPolicy policy) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.eviction_policy = policy;
+    opts.bucket_size_limit = 16 * 1024;
+    // 131 values occupy 786 KiB plus about 6 KiB of keys and metadata.
+    // One more value requires evicting exactly one bucket.
+    opts.max_total_size = 794 * 1024;
+    auto write_prefix = [](BucketStorageBackend& writer) {
+        for (int i = 0; i < 65; ++i) {
+            ASSERT_TRUE(OffloadEvictReadKeys(writer, {i, i + 100}, nullptr))
+                << i;
+        }
+    };
+    if (policy == BucketEvictionPolicy::LRU) {
+        // Restart with a lower key limit. All recovered timestamps are zero,
+        // so every legacy bucket sorts ahead of the new single-key bucket.
+        BucketStorageBackend writer(config, opts);
+        ASSERT_TRUE(writer.Init());
+        ASSERT_NO_FATAL_FAILURE(write_prefix(writer));
+        opts.bucket_keys_limit = 1;
+    }
+
+    std::chrono::steady_clock::time_point now{};
+    SingleBucketMaster master;
+    BucketStorageBackend backend(config, opts);
+    backend.SetEvictionClockForTest([&] { return now; });
+    backend.SetBucketEvictionHandler(std::ref(master));
+    ASSERT_TRUE(backend.Init());
+    if (policy == BucketEvictionPolicy::FIFO) {
+        ASSERT_NO_FATAL_FAILURE(write_prefix(backend));
+    }
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 65, nullptr));
+    ASSERT_TRUE(master.attempts.empty());
+
+    auto first = OffloadEvictReadKey(backend, 66, nullptr);
+    ASSERT_FALSE(first);
+    EXPECT_EQ(first.error(), ErrorCode::NO_AVAILABLE_DISK);
+    ASSERT_EQ(master.attempts.size(), 64u);
+    for (int i = 0; i < 64; ++i) {
+        EXPECT_EQ(master.attempts[i],
+                  (BucketKeys{EvictReadKey(i), EvictReadKey(i + 100)}));
+    }
+
+    // The retry has only one oversized bucket left before the eligible one.
+    master.attempts.clear();
+    now += std::chrono::seconds(29);
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 66, nullptr));
+    EXPECT_EQ(master.attempts,
+              (std::vector<BucketKeys>{{EvictReadKey(64), EvictReadKey(164)},
+                                       {EvictReadKey(65)}}));
+    EXPECT_EQ(LoadError(backend, 65), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 66));
+
+    // At the deadline the original head is eligible again.
+    master.attempts.clear();
+    now += std::chrono::seconds(1);
+    master.limit = 2;
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 67, nullptr));
+    EXPECT_EQ(master.attempts,
+              (std::vector<BucketKeys>{{EvictReadKey(0), EvictReadKey(100)}}));
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    EXPECT_EQ(LoadError(backend, 100), ErrorCode::INVALID_KEY);
+}
+
+}  // namespace
+
+TEST_F(StorageBackendTest,
+       BucketFifoAdvancesPastLongOversizedPrefixAcrossCalls) {
+    CheckLongOversizedPrefix(data_path, BucketEvictionPolicy::FIFO);
+}
+
+TEST_F(StorageBackendTest,
+       BucketLruAdvancesPastLongRecoveredOversizedPrefixAcrossCalls) {
+    CheckLongOversizedPrefix(data_path, BucketEvictionPolicy::LRU);
+}
+
 TEST_F(StorageBackendTest, BucketWriteAndWatermarkSkipBackpressuredFifoHead) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
@@ -5595,6 +5698,124 @@ TEST_F(StorageBackendTest, BucketWriteAndWatermarkSkipBackpressuredFifoHead) {
     EXPECT_EQ(*evicted,
               (std::vector<std::string>{EvictReadKey(2), EvictReadKey(3)}));
     EXPECT_TRUE(ReadsBack(backend, 0));
+}
+
+TEST_F(StorageBackendTest, BucketWriteAndWatermarkSkipOversizedLruBuckets) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.eviction_policy = BucketEvictionPolicy::LRU;
+    opts.bucket_size_limit = 16 * 1024;
+    opts.max_total_size = 39 * 1024;
+    std::chrono::steady_clock::time_point now{};
+    SingleBucketMaster master;
+    BucketStorageBackend backend(config, opts);
+    backend.SetEvictionClockForTest([&] { return now; });
+    backend.SetBucketEvictionHandler(std::ref(master));
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {0, 1}, nullptr));
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {2, 3}, nullptr));
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 4, nullptr));
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 5, nullptr));
+
+    // Six 6 KiB values fit. Both paths need exactly one bucket.
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 6, nullptr));
+    const BucketKeys first{EvictReadKey(0), EvictReadKey(1)};
+    const BucketKeys second{EvictReadKey(2), EvictReadKey(3)};
+    EXPECT_EQ(master.attempts,
+              (std::vector<BucketKeys>{first, second, {EvictReadKey(4)}}));
+    EXPECT_EQ(LoadError(backend, 4), ErrorCode::INVALID_KEY);
+
+    // Watermark eviction shares the write's cooldown.
+    master.attempts.clear();
+    auto evicted = backend.EvictAboveDiskWatermark(0.85, 0.80);
+    ASSERT_TRUE(evicted);
+    EXPECT_EQ(master.attempts, (std::vector<BucketKeys>{{EvictReadKey(5)}}));
+    EXPECT_EQ(*evicted, (std::vector<std::string>{EvictReadKey(5)}));
+
+    // Neither rejection should have made a legacy bucket hot.
+    master.attempts.clear();
+    now += std::chrono::seconds(31);
+    master.limit = 2;
+    evicted = backend.EvictAboveDiskWatermark(0.75, 0.70);
+    ASSERT_TRUE(evicted);
+    EXPECT_EQ(master.attempts, (std::vector<BucketKeys>{first}));
+    EXPECT_EQ(BucketKeys(evicted->begin(), evicted->end()), first);
+    EXPECT_TRUE(ReadsBack(backend, 6));
+    EXPECT_TRUE(ReadsBack(backend, 2));
+    EXPECT_TRUE(ReadsBack(backend, 3));
+}
+
+TEST_F(StorageBackendTest,
+       BucketWriteAndWatermarkBoundBackpressureWithOversizedBuckets) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.eviction_policy = BucketEvictionPolicy::FIFO;
+    opts.bucket_size_limit = 16 * 1024;
+    opts.max_total_size = 58 * 1024;
+    std::chrono::steady_clock::time_point now{};
+    BucketStorageBackend backend(config, opts);
+    backend.SetEvictionClockForTest([&] { return now; });
+    // Keys within one bucket come from an unordered map. Preserve the order
+    // of buckets and RPCs while comparing each bucket as a set.
+    using Bucket = std::set<std::string>;
+    using Round = std::vector<Bucket>;
+    std::vector<Round> rounds;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        auto& round = rounds.emplace_back();
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        uint32_t begin = 0;
+        for (size_t i = 0; i < ends.size(); ++i) {
+            round.emplace_back(keys.begin() + begin, keys.begin() + ends[i]);
+            results[i] = tl::make_unexpected(
+                ends[i] - begin > 1 ? ErrorCode::KEYS_EXCEED_BUCKET_LIMIT
+                                    : ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+            begin = ends[i];
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+    // Alternate 2-key (oversized) and 1-key (throttled) buckets:
+    // nine 6 KiB values (~55 KiB) fit under the 58 KiB cap.
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {0, 1}, nullptr));
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 2, nullptr));
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {3, 4}, nullptr));
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 5, nullptr));
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {6, 7}, nullptr));
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 8, nullptr));
+
+    // Alternating all-oversized and throttled 1-bucket rounds: all-oversized
+    // rounds must preserve throttled_passes so the write stops after two
+    // throttled RPCs instead of scanning the remaining buckets.
+    auto refused = OffloadEvictReadKey(backend, 9, nullptr);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error(), ErrorCode::NO_AVAILABLE_DISK);
+    const Bucket first{EvictReadKey(0), EvictReadKey(1)};
+    const Bucket second{EvictReadKey(2)};
+    const Bucket third{EvictReadKey(3), EvictReadKey(4)};
+    const Bucket fourth{EvictReadKey(5)};
+    EXPECT_EQ(rounds,
+              (std::vector<Round>{{first}, {second}, {third}, {fourth}}));
+
+    // After expiry the same four buckets lead two mixed FIFO rounds.
+    now += std::chrono::seconds(31);
+    rounds.clear();
+    auto evicted = backend.EvictAboveDiskWatermark(0.85, 0.65);
+    ASSERT_TRUE(evicted);
+    EXPECT_TRUE(evicted->empty());
+    EXPECT_EQ(rounds, (std::vector<Round>{{first, second}, {third, fourth}}));
+
+    // Cooldown recorded by watermark eviction also applies to writes, while
+    // throttled buckets stay eligible immediately.
+    rounds.clear();
+    refused = OffloadEvictReadKey(backend, 9, nullptr);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error(), ErrorCode::NO_AVAILABLE_DISK);
+    EXPECT_EQ(rounds, (std::vector<Round>{{second}, {fourth}}));
+    for (int i = 0; i <= 8; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i));
+    }
 }
 
 TEST_F(StorageBackendTest, BucketWriteRetriesThrottledTailAfterProgress) {
