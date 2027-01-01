@@ -54,6 +54,10 @@ class RegisteredPinnedRegion;
 class UdsAcceptor;
 class UdsConnection;
 
+// A non-null environment value overrides the flag, even when invalid.
+tl::expected<int64_t, ErrorCode> ResolveDummyClientLiveTtlSec(
+    int64_t flag_ttl_sec, const char *env_ttl_sec);
+
 // Global resource tracker to handle cleanup on abnormal termination
 class ResourceTracker {
    public:
@@ -1494,7 +1498,12 @@ class RealClient : public PyClient {
 
     // Dummy Client manage related members
     void run_dummy_client_monitor_tick();
-    int start_dummy_client_monitor();
+    // Starts the monitor that unmaps a dummy client's shared memory after its
+    // heartbeat has been silent for live_ttl_sec. Returns -1 and keeps the
+    // current monitor when live_ttl_sec is not a positive number of seconds
+    // that steady_clock can represent.
+    int start_dummy_client_monitor(
+        int64_t live_ttl_sec = DEFAULT_CLIENT_LIVE_TTL_SEC);
     void stop_dummy_client_monitor();
     TimerScheduler dummy_client_monitor_scheduler_{1};
     TimerScheduler::TimerPtr dummy_client_monitor_timer_;
@@ -1514,7 +1523,8 @@ class RealClient : public PyClient {
     std::weak_ptr<Client> dummy_ping_client_;
     std::unordered_map<UUID, size_t, boost::hash<UUID>>
         pending_dummy_registrations_;
-    const int64_t dummy_client_live_ttl_sec_ = DEFAULT_CLIENT_LIVE_TTL_SEC;
+    // Written by start_dummy_client_monitor() while the monitor is stopped.
+    int64_t dummy_client_live_ttl_sec_ = DEFAULT_CLIENT_LIVE_TTL_SEC;
     class DummyRegistrationGuard {
        public:
         DummyRegistrationGuard(RealClient &owner, const UUID &client_id);

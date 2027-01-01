@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <future>
+#include <limits>
 #include <string_view>
 #include <thread>
 
@@ -23,6 +24,9 @@ class RealClientHeartbeatTestPeer {
     static auto& PingClient(RealClient& c) { return c.dummy_ping_client_; }
     static bool TryExpire(RealClient& c, const UUID& id) {
         return c.try_expire_dummy_client(id);
+    }
+    static int64_t LiveTtlSec(RealClient& c) {
+        return c.dummy_client_live_ttl_sec_;
     }
 };
 namespace {
@@ -83,6 +87,48 @@ TEST(RealClientHeartbeatTest, RegistrationProtectsOnlyItsOwnClient) {
         EXPECT_TRUE(RealClientHeartbeatTestPeer::TryExpire(client, stale));
     }
     EXPECT_TRUE(RealClientHeartbeatTestPeer::TryExpire(client, registering));
+}
+
+TEST(RealClientHeartbeatTest, LiveTtlEnvironmentOverridesFlag) {
+    const auto from_default =
+        ResolveDummyClientLiveTtlSec(DEFAULT_CLIENT_LIVE_TTL_SEC, nullptr);
+    ASSERT_TRUE(from_default.has_value());
+    EXPECT_EQ(*from_default, 10);
+    const auto from_flag = ResolveDummyClientLiveTtlSec(90, nullptr);
+    ASSERT_TRUE(from_flag.has_value());
+    EXPECT_EQ(*from_flag, 90);
+    const auto from_env = ResolveDummyClientLiveTtlSec(90, " 120 ");
+    ASSERT_TRUE(from_env.has_value());
+    EXPECT_EQ(*from_env, 120);
+    const auto overrides_invalid_flag = ResolveDummyClientLiveTtlSec(0, "120");
+    ASSERT_TRUE(overrides_invalid_flag.has_value());
+    EXPECT_EQ(*overrides_invalid_flag, 120);
+    EXPECT_FALSE(ResolveDummyClientLiveTtlSec(0, nullptr).has_value());
+}
+
+TEST(RealClientHeartbeatTest, InvalidLiveTtlEnvironmentDoesNotFallBack) {
+    for (const char* invalid :
+         {"", " ", "0", "-5", "12abc", "9999999999", "9223372036854775808"}) {
+        const auto result = ResolveDummyClientLiveTtlSec(90, invalid);
+        ASSERT_FALSE(result.has_value()) << "ttl='" << invalid << "'";
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    }
+}
+
+// A rejected TTL must leave the previous one in place: a value that overflows
+// steady_clock would otherwise expire every dummy client on the first tick.
+TEST(RealClientHeartbeatTest, MonitorRejectsInvalidLiveTtl) {
+    RealClient client;
+    for (int64_t invalid : {int64_t{0}, int64_t{-5}, int64_t{9999999999},
+                            std::numeric_limits<int64_t>::max()}) {
+        EXPECT_EQ(client.start_dummy_client_monitor(invalid), -1)
+            << "ttl=" << invalid;
+        EXPECT_EQ(RealClientHeartbeatTestPeer::LiveTtlSec(client),
+                  DEFAULT_CLIENT_LIVE_TTL_SEC);
+    }
+    ASSERT_EQ(client.start_dummy_client_monitor(90), 0);
+    EXPECT_EQ(RealClientHeartbeatTestPeer::LiveTtlSec(client), 90);
+    client.stop_dummy_client_monitor();
 }
 
 TEST(RealClientHeartbeatTest, InvalidRegistrationDoesNotTrackClient) {
