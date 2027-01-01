@@ -6,6 +6,7 @@
 #include <hip/hip_runtime.h>
 
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -61,8 +62,17 @@ class HipTransport : public Transport {
     int unregisterLocalMemoryBatch(
         const std::vector<void*>& addr_list) override;
 
+    // The published buffer a relocated address fell in, and where it is
+    // mapped here.
+    struct RelocatedBuffer {
+        uint64_t addr = 0;
+        uint64_t length = 0;
+        uint64_t mapped = 0;
+    };
+
     int relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
-                                    uint64_t target_id);
+                                    uint64_t target_id,
+                                    RelocatedBuffer* buffer = nullptr);
 
     const char* getName() const override { return "hip"; }
 
@@ -74,21 +84,56 @@ class HipTransport : public Transport {
         uint64_t length;
     };
 
+    // One request, resolved to the device that runs it and the addresses it
+    // copies between.
+    struct Prepared {
+        Slice* slice = nullptr;
+        int device_id = -1;
+        void* dst = nullptr;
+        const void* src = nullptr;
+        bool device_to_device = false;
+    };
+
+    // Lookups reused across the requests of one submission, which usually
+    // share the same local and remote buffers.
+    struct PrepareCache {
+        uint64_t src_begin = 0;
+        uint64_t src_end = 0;
+        int src_device = -1;
+        int current_device = -1;
+        uint64_t target_id = UINT64_MAX;
+        RelocatedBuffer target;
+    };
+
     // Enqueue the copies without waiting for them; getTransferStatus() polls
     // the recorded events.
     Status submitTasks(
         const std::vector<std::pair<TransferTask*, const TransferRequest*>>&
             tasks);
 
-    // Enqueue one device's copies on one stream, followed by one event.
-    // Slices that could not be enqueued are failed and reported in the
-    // returned status; the others stay tracked by the event.
-    Status submitDeviceCopies(int device_id, const std::vector<Slice*>& slices);
+    // Resolves one request without enqueuing anything.
+    Status prepareRequest(const TransferRequest& request, Prepared& prepared,
+                          PrepareCache& cache);
+
+    // Device owning `source`, or -1 for host memory.
+    int sourceDevice(const void* source, uint64_t length, PrepareCache& cache);
+
+    // Enqueue one device's copies on one stream (hipMemcpyBatchAsync for the
+    // device-to-device ones, hipMemcpyAsync for the rest), followed by one
+    // event. Slices that could not be enqueued are failed and reported in
+    // the returned status; the others stay tracked by the event.
+    Status submitDeviceCopies(int device_id,
+                              const std::vector<Prepared*>& items);
+
+    // Body of registerLocalMemory; callers hold register_mutex_.
+    int registerLocked(void* addr, size_t length, const std::string& location,
+                       bool remote_accessible);
 
     std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
         remap_entries_;
     RWSpinlock remap_lock_;
     bool use_fabric_mem_;
+    bool memcpy_batch_;
 
     std::mutex register_mutex_;
     // Registered sub-range address → its hipMalloc base; base → live alias
@@ -105,6 +150,9 @@ class HipTransport : public Transport {
     // left to other transports), distinguishing them from never-registered
     // ones at unregister time.
     std::unordered_set<uint64_t> skipped_addrs_;
+    // Registered device memory: begin -> (end, device).
+    RWSpinlock local_regions_lock_;
+    std::map<uint64_t, std::pair<uint64_t, int>> local_regions_;
 
     // Stream and event pools for async operations
     StreamPool stream_pool_;
