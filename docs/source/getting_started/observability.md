@@ -40,6 +40,13 @@ The metrics block consists of the following sections:
 | `Mem Storage` | Current memory usage / total memory capacity, with percentage |
 | `SSD Storage` | Current SSD-backed storage usage / total SSD capacity |
 
+The `master_total_file_capacity_bytes` gauge includes the configured finite
+file capacity and the latest capacity reported by each registered local SSD
+client. A new report replaces that client's previous contribution. When the
+master service is destroyed, it releases its contributions so the next
+leadership term starts without them. With an unlimited file quota, the
+`SSD Storage` summary shows the reported SSD capacity when it is positive.
+
 #### Keys and Clients
 
 | Field | Description |

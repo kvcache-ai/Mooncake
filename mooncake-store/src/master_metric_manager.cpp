@@ -53,8 +53,10 @@ MasterMetricManager::MasterMetricManager()
       file_allocated_size_(
           "master_allocated_file_size_bytes",
           "Total bytes currently allocated for file storage in 3fs/nfs"),
-      file_total_capacity_("master_total_file_capacity_bytes",
-                           "Total capacity for file storage in 3fs/nfs"),
+      file_total_capacity_(
+          "master_total_file_capacity_bytes",
+          "Finite file capacity plus reported local SSD capacity in bytes",
+          /*dupli_count=*/1),
       dfs_allocated_size_("master_dfs_allocated_bytes",
                           "Total bytes currently allocated by the DFS "
                           "allocator (shard/bucket mode)"),
@@ -989,19 +991,38 @@ void MasterMetricManager::dec_allocated_file_size(int64_t val) {
     file_allocated_size_.dec(val);
 }
 
-void MasterMetricManager::inc_total_file_capacity(int64_t val) {
-    file_total_capacity_.inc(val);
-}
-void MasterMetricManager::dec_total_file_capacity(int64_t val) {
-    file_total_capacity_.dec(val);
+MasterMetricManager::FileCapacity::FileCapacity(int64_t configured_bytes)
+    : unlimited_(configured_bytes == std::numeric_limits<int64_t>::max()) {
+    if (unlimited_) {
+        ++MasterMetricManager::instance().unlimited_file_capacity_owners_;
+    } else if (configured_bytes > 0) {
+        Adjust(configured_bytes);
+    }
 }
 
-void MasterMetricManager::set_dfs_capacity_unlimited(bool unlimited) {
-    dfs_capacity_unlimited_ = unlimited;
+MasterMetricManager::FileCapacity::~FileCapacity() {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.file_total_capacity_.dec(bytes_.load(std::memory_order_relaxed));
+    if (unlimited_) {
+        --metrics.unlimited_file_capacity_owners_;
+    }
+}
+
+void MasterMetricManager::FileCapacity::Adjust(int64_t delta) {
+    if (delta == 0) return;
+    bytes_.fetch_add(delta, std::memory_order_relaxed);
+    // One atomic change on a single gauge stripe. A reader must not see
+    // either a remove/add gap or a sum of stripes read at different times.
+    auto& capacity = MasterMetricManager::instance().file_total_capacity_;
+    if (delta > 0) {
+        capacity.inc(delta);
+    } else {
+        capacity.dec(-delta);
+    }
 }
 
 bool MasterMetricManager::is_dfs_capacity_unlimited() const {
-    return dfs_capacity_unlimited_;
+    return unlimited_file_capacity_owners_.load(std::memory_order_relaxed) != 0;
 }
 
 int64_t MasterMetricManager::get_allocated_file_size() {
@@ -1009,14 +1030,15 @@ int64_t MasterMetricManager::get_allocated_file_size() {
 }
 
 int64_t MasterMetricManager::get_total_file_capacity() {
-    if (dfs_capacity_unlimited_ && file_total_capacity_.value() == 0) {
+    const auto capacity = file_total_capacity_.value();
+    if (capacity == 0 && is_dfs_capacity_unlimited()) {
         return std::numeric_limits<int64_t>::max();
     }
-    return file_total_capacity_.value();
+    return capacity;
 }
 
 double MasterMetricManager::get_global_file_used_ratio(void) {
-    if (dfs_capacity_unlimited_ && file_total_capacity_.value() == 0) {
+    if (is_dfs_capacity_unlimited() && file_total_capacity_.value() == 0) {
         return 0.0;
     }
     double allocated = file_allocated_size_.value();

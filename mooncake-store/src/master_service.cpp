@@ -896,6 +896,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
           config.restore_repair_durable_timeout_ms),
       cluster_id_(config.cluster_id),
       root_fs_dir_(config.root_fs_dir),
+      file_capacity_(root_fs_dir_.empty() ? 0
+                                          : config.global_file_segment_size),
       enable_disk_eviction_(config.enable_disk_eviction),
       quota_bytes_(config.quota_bytes),
       enable_multi_tenants_(config.enable_multi_tenants),
@@ -1225,13 +1227,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
 
     if (!root_fs_dir_.empty()) {
         use_disk_replica_ = true;
-        if (config.global_file_segment_size ==
-            std::numeric_limits<int64_t>::max()) {
-            MasterMetricManager::instance().set_dfs_capacity_unlimited(true);
-        } else {
-            MasterMetricManager::instance().inc_total_file_capacity(
-                config.global_file_segment_size);
-        }
     }
 
     if (enable_oplog_) {
@@ -3241,8 +3236,6 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
         if (!job.local_ssd_unregistered) {
             if (auto result = UnregisterLocalSsdClient(job.client_id)) {
                 if (result->reported_capacity > 0) {
-                    MasterMetricManager::instance().dec_total_file_capacity(
-                        result->reported_capacity);
                     quota_recompute_needed = true;
                 }
                 if (offload_async_) {
@@ -9440,7 +9433,7 @@ void MasterService::RegisterLocalSsdClient(
     if (auto replaced = local_ssd_manager_.RegisterClient(
             client_id, write_endpoint, std::move(owner_session));
         replaced && *replaced > 0) {
-        MasterMetricManager::instance().dec_total_file_capacity(*replaced);
+        file_capacity_.Adjust(-*replaced);
     }
     local_ssd_task_dispatcher_.RegisterClient(client_id, enable_offloading);
 }
@@ -9449,6 +9442,9 @@ std::optional<MasterService::LocalSsdUnregisterResult>
 MasterService::UnregisterLocalSsdClient(const UUID& client_id) {
     auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
     auto capacity = local_ssd_manager_.UnregisterClient(client_id);
+    if (capacity && *capacity > 0) {
+        file_capacity_.Adjust(-*capacity);
+    }
     auto ended = local_ssd_task_dispatcher_.UnregisterClient(client_id);
     if (!capacity && !ended) {
         return std::nullopt;
@@ -9513,10 +9509,6 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
         // Idempotent, the same way MountLocalDiskSegment treats an
         // already-mounted segment as success.
         return {};
-    }
-    if (unregistered->reported_capacity > 0) {
-        MasterMetricManager::instance().dec_total_file_capacity(
-            unregistered->reported_capacity);
     }
     if (offload_async_ && !unregistered->ended_offloads.empty()) {
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
@@ -9596,33 +9588,32 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
     if (ssd_total_capacity_bytes < 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto retaining_guard =
-        client_sessions_.TryAcquireRetainingSession(client_id);
-    if (!retaining_guard) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    auto capacity =
-        local_ssd_manager_.ReportCapacity(client_id, ssd_total_capacity_bytes);
-    if (!capacity) {
-        if (capacity.error() == ErrorCode::SEGMENT_NOT_FOUND) {
-            LOG(ERROR) << "Local disk segment not found with client id = "
-                       << client_id;
+    ErrorCode error;
+    {
+        auto retaining_guard =
+            client_sessions_.TryAcquireRetainingSession(client_id);
+        if (!retaining_guard) {
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
-        return tl::make_unexpected(capacity.error());
-    }
-    int64_t old_capacity = capacity->previous_bytes;
-    if (ssd_total_capacity_bytes != old_capacity) {
-        if (old_capacity > 0) {
-            MasterMetricManager::instance().dec_total_file_capacity(
-                old_capacity);
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        // Keep the exchange and gauge delta ordered with other reports,
+        // replacement and unmount for this client.
+        auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
+        auto capacity = local_ssd_manager_.ReportCapacity(
+            client_id, ssd_total_capacity_bytes);
+        if (capacity) {
+            file_capacity_.Adjust(capacity->current_bytes -
+                                  capacity->previous_bytes);
+            return {};
         }
-        if (ssd_total_capacity_bytes > 0) {
-            MasterMetricManager::instance().inc_total_file_capacity(
-                ssd_total_capacity_bytes);
-        }
+        error = capacity.error();
     }
-    return {};
+    if (error == ErrorCode::SEGMENT_NOT_FOUND) {
+        LOG(ERROR) << "Local disk segment not found with client id = "
+                   << client_id;
+    }
+    return tl::make_unexpected(error);
 }
 
 auto MasterService::NotifyOffloadSuccess(
