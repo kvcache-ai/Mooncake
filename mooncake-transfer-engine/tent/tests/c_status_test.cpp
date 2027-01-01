@@ -7,6 +7,9 @@
 #include <unistd.h>
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <memory>
 
 #include "tent/runtime/transfer_engine_impl.h"
@@ -102,6 +105,51 @@ TEST_F(CStatus, SuccessAndInvalidArgumentKeepTheirValues) {
     EXPECT_EQ(tent_get_segment_info(engine.get(), LOCAL_SEGMENT_ID, nullptr),
               -1);
     EXPECT_EQ(tent_task_status(engine.get(), 0, 0, nullptr), -1);
+}
+
+TEST(CConfigFile, CreateEngineLoadsTheConfigFile) {
+    char path[] = "/tmp/tent_c_config_XXXXXX";
+    const int fd = ::mkstemp(path);
+    ASSERT_GE(fd, 0);
+    ::close(fd);
+    {
+        std::ofstream file(path);
+        file << R"({
+            "metadata_type": "p2p",
+            "rpc_server_hostname": "127.0.0.1",
+            "rpc_server_port": 0,
+            "enable_progress_worker": false,
+            "enable_runtime_queue": false,
+            "transports": {
+                "tcp": {"enable": true},
+                "rdma": {"enable": false},
+                "shm": {"enable": false},
+                "nvlink": {"enable": false},
+                "mnnvl": {"enable": false},
+                "hp_tcp": {"enable": false},
+                "fabric": {"enable": false},
+                "io_uring": {"enable": false},
+                "gds": {"enable": false}
+            }
+        })";
+        ASSERT_TRUE(file.good());
+    }
+    tent_load_config_from_file(path);
+    const tent_engine_t engine = tent_create_engine();
+    // The path is thread-local and would otherwise leak into every engine
+    // created later on this thread.
+    tent_load_config_from_file("");
+    EXPECT_EQ(std::remove(path), 0);
+    ASSERT_NE(engine, nullptr);
+    EXPECT_EQ(tent_available(engine), 1);
+    std::array<char, 64> address{};
+    uint16_t port = 0;
+    EXPECT_EQ(tent_rpc_server_addr_port(engine, address.data(),
+                                        address.size() - 1, &port),
+              0);
+    // Without the file the hostname is discovered from the local interfaces.
+    EXPECT_STREQ(address.data(), "127.0.0.1");
+    tent_destroy_engine(engine);
 }
 }  // namespace
 }  // namespace mooncake::tent
