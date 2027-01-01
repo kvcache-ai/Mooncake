@@ -313,6 +313,9 @@ option(USE_EVENT_DRIVEN_COMPLETION
        "option for using event-driven completion (store & transfer engine)" OFF)
 
 option(USE_TENT "option for building Mooncake TENT" OFF)
+option(WITH_TOKENSPEED_C_API
+       "build libtokenspeed_transfer_engine.so, the TokenSpeed C entry points"
+       OFF)
 option(ENABLE_MULTI_PROTOCOL
        "option for enabling multi-protocol support in transfer engine" OFF)
 if(ENABLE_MULTI_PROTOCOL)
