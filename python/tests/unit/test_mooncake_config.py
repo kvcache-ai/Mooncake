@@ -60,6 +60,14 @@ class TestMooncakeConfig(unittest.TestCase):
         self.assertEqual(config.enable_client_http_server, True)
         self.assertEqual(config.client_http_port, 19300)
 
+    def test_boolean_sizes_from_file_raise(self) -> None:
+        for field in ("global_segment_size", "local_buffer_size"):
+            for value in (False, True):
+                with self.subTest(field=field, value=value):
+                    self.write_config({**self.valid_config, field: value})
+                    with self.assertRaisesRegex(ValueError, field):
+                        MooncakeConfig.from_file(self.config_file)
+
     def test_load_with_default_values(self):
         """Test loading configuration with default values"""
         minimal_config = {
@@ -453,6 +461,13 @@ class TestMooncakeConfigValidation(unittest.TestCase):
         config = self.make(global_segment_size=0, local_buffer_size=0)
         self.assertEqual(config.global_segment_size, 0)
         self.assertEqual(config.local_buffer_size, 0)
+
+    def test_boolean_sizes_raise(self) -> None:
+        for field in ("global_segment_size", "local_buffer_size"):
+            for value in (False, True):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(ValueError, field):
+                        self.make(**{field: value})
 
     def test_negative_sizes_raise(self):
         with self.assertRaises(ValueError) as cm:
