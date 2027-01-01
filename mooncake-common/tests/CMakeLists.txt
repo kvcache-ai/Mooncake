@@ -42,6 +42,12 @@ target_link_libraries(timer_scheduler_test PUBLIC mooncake_common gtest
                                                   gtest_main pthread)
 add_test(NAME timer_scheduler_test COMMAND timer_scheduler_test)
 
+# Link directly to YLT so unrelated Mooncake libraries cannot supply libaio.
+add_executable(ylt_executor_test ylt_executor_test.cpp)
+target_link_libraries(ylt_executor_test PRIVATE yalantinglibs::yalantinglibs
+                                                pthread)
+add_test(NAME ylt_executor_test COMMAND ylt_executor_test)
+
 if(USE_CUDA)
   add_subdirectory(cuda_driver)
 endif()
