@@ -19,8 +19,10 @@
 #include <hiredis/hiredis.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <mutex>
+#include <string>
 
 #include "tent/runtime/metastore.h"
 #include "tent/common/utils/ip.h"
@@ -33,6 +35,9 @@ constexpr uint8_t REDIS_MAX_DB_INDEX = 255;
 constexpr uint8_t REDIS_DEFAULT_DB_INDEX = 0;
 constexpr int REDIS_DEFAULT_PORT = 6379;
 
+// A write of the store can raise SIGPIPE. The store takes that signal itself,
+// so an application does not have to ignore SIGPIPE to use this class (see
+// SigpipeBlock in redis.cpp).
 class RedisMetaStore : public MetaStore {
    public:
     RedisMetaStore();
@@ -60,25 +65,59 @@ class RedisMetaStore : public MetaStore {
     // fake that fabricates replies without a live server.
     virtual redisReply *runCommand(const char *format, va_list ap);
 
+    // connect() has succeeded and disconnect() has not been called since. Stays
+    // true while the connection is down.
     std::atomic<bool> connected_;
 
    private:
-    // Variadic forwarder to runCommand().
+    // Variadic forwarder to runCommand(). If there is no reply, it reconnects
+    // and sends the command once more, so only use it for idempotent commands.
     redisReply *command(const char *format, ...);
 
+    // Opens client_ and sends AUTH and SELECT as needed.
+    Status openConnection(bool reconnecting);
+
+    // Replaces client_ after a failed command. Returns false if that did not
+    // work or if the pause after the last failure is not over yet.
+    bool reconnect();
+
+    // Starts the next pause, which is twice as long as the one before, from
+    // 1 s up to 30 s.
+    void startPause();
+
+    // Closes client_ and starts the next pause.
+    void deferReconnect(const Status &reason);
+
+    // Null when the connection is closed.
     redisContext *client_;
     // hiredis' synchronous redisContext is NOT thread-safe: concurrent
     // redisCommand() calls corrupt its shared command/reply buffers. tent's
     // RDMA workers call get() concurrently, so serialize client_ with this
-    // lock.
+    // lock. It also guards the members below.
     std::mutex client_mutex_;
+
+    // Arguments of connect(), for reconnecting.
+    std::string endpoint_;
+    std::string username_;
+    std::string password_;
+    uint8_t db_index_{REDIS_DEFAULT_DB_INDEX};
+
+    // get() runs on the transfer path. Without a pause between reconnects,
+    // every caller would wait for the timeouts in turn while Redis is away.
+    // reconnect_delay_ is the length of the last pause and next_reconnect_ its
+    // end. A reply that is not an error ends the pause and sets the length
+    // back to 0, so that the next pause is the shortest one again.
+    std::chrono::seconds reconnect_delay_{0};
+    std::chrono::steady_clock::time_point next_reconnect_;
+    // A reconnect has replaced client_, and no command has succeeded on the new
+    // connection yet.
+    bool reconnect_unconfirmed_{false};
 
     // Helper function for handling Redis replies
     Status handleRedisReply(redisReply *reply,
                             const std::string &operation) const;
 
-    // Helper function for cleaning up failed connections
-    void cleanupFailedConnection();
+    void closeConnection();
 };
 }  // namespace tent
 }  // namespace mooncake
