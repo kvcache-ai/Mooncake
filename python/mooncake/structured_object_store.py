@@ -1569,6 +1569,10 @@ class MooncakeBundleTransfer:
                         )
                     )
                 destination_item += count
+            if metadata.get("ndarray_rows") is not None:
+                metadata["ndarray_rows"] = [
+                    metadata["ndarray_rows"][index] for index in indices
+                ]
             return {
                 "data": read_data_ranges("data", ranges, dtype),
                 "offsets": gathered_offsets,
@@ -1758,6 +1762,8 @@ class MooncakeBundleTransfer:
             base = int(offsets[0])
             limit = int(offsets[-1])
             offsets = offsets - base
+            if metadata.get("ndarray_rows") is not None:
+                metadata["ndarray_rows"] = metadata["ndarray_rows"][start:end]
             return {
                 "data": read_member("data", base, limit),
                 "offsets": offsets,
