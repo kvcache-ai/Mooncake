@@ -87,6 +87,9 @@ class HaJournal {
     bool IsActive() const noexcept {
         return config_.enabled && ordered_oplog_writer_ != nullptr;
     }
+    bool CanRetryAdmission() const {
+        return IsActive() && ordered_oplog_writer_->IsRunning();
+    }
 
     // Prepare fences the producer and installs the writer without starting
     // threads. Call before publishing the journal to concurrent users.

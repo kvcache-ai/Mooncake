@@ -789,6 +789,31 @@ class MasterServiceTestPeer {
         const std::vector<Segment>& segments, const UUID& client_id,
         const std::function<void()>& after_import_before_commit);
 
+    void RetireExpiredOrphanedSegmentsForTesting(
+        std::chrono::steady_clock::time_point now) {
+        service_.RetireExpiredOrphanedSegments(now);
+    }
+
+    void SetOrphanRetiredHookForTesting(
+        std::function<void(const std::string&)> hook) {
+        service_.orphan_retired_hook_ = std::move(hook);
+    }
+
+    void SetGracefulUnmountBeforeAwaitHookForTesting(
+        std::function<void(const UUID&, std::chrono::milliseconds)> hook) {
+        service_.graceful_unmount_before_await_hook_ = std::move(hook);
+    }
+
+    uint64_t GracefulUnmountBackpressureRetriesForTesting() const {
+        return service_.graceful_unmount_backpressure_retries_.load(
+            std::memory_order_relaxed);
+    }
+
+    bool HasOrphanedSegmentForTesting(const std::string& name) const {
+        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
+        return service_.orphaned_segments_.FindByName(name) != nullptr;
+    }
+
    private:
     MasterService& service_;
 };

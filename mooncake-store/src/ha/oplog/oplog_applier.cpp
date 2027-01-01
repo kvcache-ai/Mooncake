@@ -643,6 +643,7 @@ void OpLogApplier::ApplySegmentUpdate(const OpLogEntry& entry) {
     info.capacity = op.capacity;
     info.is_memory_segment = op.is_memory_segment;
     info.file_path = op.file_path;
+    info.gracefully_unmounting = op.gracefully_unmounting;
     segment_registry_.OnSegmentUpdate(info);
 }
 

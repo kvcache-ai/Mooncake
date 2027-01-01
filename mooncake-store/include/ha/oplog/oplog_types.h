@@ -96,9 +96,10 @@ struct SegmentUpdateOp {
     uint64_t capacity{0};
     bool is_memory_segment{false};
     std::string file_path;
+    struct_pack::compatible<bool, 1> gracefully_unmounting{};
 
     YLT_REFL(SegmentUpdateOp, segment_name, transport_endpoint, capacity,
-             is_memory_segment, file_path);
+             is_memory_segment, file_path, gracefully_unmounting);
 };
 
 struct OpLogEntry {

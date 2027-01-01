@@ -454,6 +454,11 @@ class RejectOnceOrderedOpLogWriter : public OrderedOpLogWriter {
 class MasterServiceHATest : public ::testing::Test {
    protected:
     void CheckDurableWeightUpsertReplay(WeightUpsertMode mode);
+    void PromoteGracefulUnmount(MasterService&, std::shared_ptr<HaKvBackend>,
+                                const Segment&, const UUID&);
+    void RestoreExpiryPair(MasterService& m, const Segment& keep, bool delayed);
+    void PauseWithStaleDeadlines(MasterService&, FailingBatchHaKvBackend&,
+                                 Segment& reuse, const Segment& live);
 
     static WeightMetadataSnapshot ReadyWeightLeaseDeletionBaseline() {
         const WeightRevisionIdentity identity{
@@ -10473,6 +10478,118 @@ struct GatedOpLogGuard {
     }
 };
 
+using namespace std::chrono_literals;
+using enum OpType;
+constexpr auto kGuCluster = "gu";
+const auto kGone = tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+const auto kNotReady = tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+constexpr auto kUnmounting = SegmentStatus::GRACEFULLY_UNMOUNTING;
+using Clock = std::chrono::steady_clock;
+
+bool WaitUntil(auto&& ready, std::chrono::seconds timeout = 5s) {
+    const auto end = Clock::now() + timeout;
+    while (Clock::now() < end) {
+        if (ready()) return true;
+        std::this_thread::sleep_for(10ms);
+    }
+    return ready();
+}
+
+using Ops = std::vector<OpType>;
+using Log = OpLogBatchStorage;
+Ops OpSeqs(Log& log, const std::string& key) {
+    Ops ops;
+    std::vector<OpLogBatchRecord> batches;
+    EXPECT_EQ(ErrorCode::OK, log.ReadBatchesAfter(0, 0, batches));
+    for (const auto& batch : batches) {
+        for (const auto& e : batch.entries) {
+            if (e.object_key == key) ops.push_back(e.op_type);
+        }
+    }
+    return ops;
+}
+bool HasDurableOp(Log& log, OpType type, const std::string& key, int min = 1) {
+    return std::ranges::count(OpSeqs(log, key), type) >= min;
+}
+bool WaitForOp(Log& log, OpType type, const std::string& key, int count = 1) {
+    return WaitUntil([&] { return HasDurableOp(log, type, key, count); });
+}
+
+bool Removed(MasterService& m, Log& log, const std::string& key) {
+    auto missing = tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    return WaitForOp(log, REMOVE, key) && WaitUntil([&] {
+               return m.GetReplicaList(key, TenantId::Default()) == missing;
+           });
+}
+
+BatchOpLogPromotionHandoff ReplayIntoHandoff(HaKvBackend& backend,
+                                             const std::string& ep, bool flag) {
+    BatchOpLogPromotionHandoff h;
+    h.metadata_store = std::make_unique<StandbyMetadataStore>();
+    OpLogApplier applier(h.metadata_store.get(), kGuCluster);
+    OpLogBatchStandbyReader reader(kGuCluster, backend, applier);
+    const auto replay = reader.PollOnce();
+    EXPECT_EQ(ErrorCode::OK, replay.error);
+    EXPECT_TRUE(replay.durable_prefix_present);
+    h.applied_cursor = replay.durable_prefix;
+    h.segments = applier.GetSegmentRegistry().GetAllSegments();
+    auto info = applier.GetSegmentRegistry().GetSegment(ep);
+    EXPECT_TRUE(info && info->gracefully_unmounting.value_or(false) == flag);
+    EXPECT_TRUE(h.metadata_store->ValidateReplicaIds(h.max_replica_id));
+    return h;
+}
+
+MasterServiceConfig MakeHaGuConfig(uint32_t entries = 16, int64_t active = 10,
+                                   int64_t suspicion = 20,
+                                   uint64_t timeout_ms = 0) {
+    auto builder = MasterServiceConfig::builder();
+    builder.set_enable_ha(true)
+        .set_enable_oplog(true)
+        .set_cluster_id(kGuCluster)
+        .set_oplog_batch_max_entries(entries)
+        .set_client_active_ttl_sec(active)
+        .set_client_suspicion_ttl_sec(suspicion);
+    if (timeout_ms) builder.set_restore_repair_durable_timeout_ms(timeout_ms);
+    return builder.build();
+}
+
+struct ResetTxnError {
+    FailingBatchHaKvBackend& backend;
+    ~ResetTxnError() { backend.SetTxnError(ErrorCode::OK); }
+};
+
+void StartWithDurableMount(MasterService& m,
+                           std::shared_ptr<HaKvBackend> backend,
+                           const Segment& s, const UUID& owner) {
+    MasterServiceTestPeer peer(m);
+    Log log(kGuCluster, *backend);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    ASSERT_EQ(ErrorCode::OK, m.Start());
+    ASSERT_TRUE(m.MountSegment(s, owner));
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_MOUNT, s.name));
+}
+
+void CheckSurvivor(const auto& obj, const Segment& s2) {
+    ASSERT_TRUE(obj && obj->replicas.size() == 1);
+    const auto& mem = obj->replicas.front().get_memory_descriptor();
+    EXPECT_EQ(s2.te_endpoint, mem.buffer_descriptor.transport_endpoint_);
+}
+
+void BlockFirstUpdate(MasterService& m, BlockingBatchHaKvBackend& backend,
+                      const Segment& s, const UUID& owner, uint64_t grace,
+                      int& awaits) {
+    MasterServiceTestPeer(m).SetGracefulUnmountBeforeAwaitHookForTesting(
+        [&](const UUID& id, auto) {
+            EXPECT_EQ(s.id, id);
+            ++awaits;
+        });
+    backend.BlockTxn();
+    ASSERT_TRUE(m.GracefulUnmountSegment(s.id, owner, grace));
+    ASSERT_TRUE(backend.WaitForBlockedTxn());
+    EXPECT_EQ(1, awaits);
+    Log log(kGuCluster, backend);
+    EXPECT_FALSE(HasDurableOp(log, SEGMENT_UPDATE, s.name));
+}
 }  // namespace
 
 TEST_F(MasterServiceHATest,
@@ -10840,6 +10957,590 @@ TEST_F(MasterServiceHATest, ColdReattachCannotLeaveUnpublishedDurableLineage) {
     if (primary && replayed) EXPECT_EQ(*primary, *replayed);
 }
 
+TEST_F(MasterServiceHATest, GracefulUnmountTimeoutAcceptsWithoutRetry) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    MasterService m(MakeHaGuConfig(16, 10, 20, 10));
+    GatedOpLogGuard release{backend.get(), nullptr};
+    const auto owner = generate_uuid();
+    const auto s = MakeSegment();
+    ASSERT_NO_FATAL_FAILURE(StartWithDurableMount(m, backend, s, owner));
+    PutObjectOnSegment(m, owner, "key", s.name);
+    ASSERT_TRUE(WaitForOp(log, PUT_END, "key"));
+    backend->BlockTxn();
+    const auto result = m.GracefulUnmountSegment(s.id, owner, 1);
+    EXPECT_TRUE(result) << toString(result.error());
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+    EXPECT_EQ(kUnmounting, m.QuerySegmentStatusById(s.id));
+    EXPECT_TRUE(m.GetReplicaList("key", kDefaultTenant));
+    EXPECT_EQ(Ops{SEGMENT_MOUNT}, OpSeqs(log, s.name));
+    backend->AllowTxn();
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, s.name));
+    EXPECT_EQ(kGone, m.QuerySegmentStatusById(s.id));
+    EXPECT_TRUE(Removed(m, log, "key"));
+    EXPECT_EQ((Ops{SEGMENT_MOUNT, SEGMENT_UPDATE, SEGMENT_UNMOUNT}),
+              OpSeqs(log, s.name));
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountWaitIsBoundedWithZeroOrLongRepair) {
+    for (auto [value, expected] :
+         {std::pair{10000, 50ms}, std::pair{0, 50ms}, std::pair{7, 7ms}}) {
+        SCOPED_TRACE(value);
+        auto cfg = MakeHaGuConfig();
+        cfg.restore_repair_durable_timeout_ms = value;
+        auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+        Log log(kGuCluster, *backend);
+        MasterService m(cfg);
+        MasterServiceTestPeer peer(m);
+        std::chrono::milliseconds observed{};
+        peer.SetGracefulUnmountBeforeAwaitHookForTesting(
+            [&](const UUID&, auto timeout) { observed = timeout; });
+        const auto owner = generate_uuid();
+        const auto s = MakeSegment();
+        ASSERT_NO_FATAL_FAILURE(StartWithDurableMount(m, backend, s, owner));
+        std::future<tl::expected<void, ErrorCode>> rpc;
+        GatedOpLogGuard release{backend.get(), nullptr};
+        backend->BlockTxn();
+        rpc = std::async(std::launch::async, [&] {
+            return m.GracefulUnmountSegment(s.id, owner, 10000);
+        });
+        ASSERT_TRUE(backend->WaitForBlockedTxn());
+        const auto ready = rpc.wait_for(1s);
+        EXPECT_FALSE(HasDurableOp(log, SEGMENT_UPDATE, s.name));
+        backend->AllowTxn();
+        EXPECT_EQ(std::future_status::ready, ready);
+        EXPECT_TRUE(rpc.get());
+        EXPECT_EQ(expected, observed);
+        EXPECT_TRUE(WaitForOp(log, SEGMENT_UPDATE, s.name));
+    }
+}
+
+TEST_F(MasterServiceHATest,
+       GracefulUnmountRetryingWriterAcceptsPendingDuplicate) {
+    for (auto err :
+         {ErrorCode::ETCD_OPERATION_ERROR, ErrorCode::ETCD_CTX_CANCELLED}) {
+        SCOPED_TRACE(toString(err));
+        auto backend = std::make_shared<FailingBatchHaKvBackend>();
+        Log log(kGuCluster, *backend);
+        MasterService m(MakeHaGuConfig());
+        MasterServiceTestPeer peer(m);
+        const auto owner = generate_uuid();
+        const auto s = MakeSegment("pending");
+        const auto fresh = MakeSegment("fresh", s.base + s.size);
+        ASSERT_NO_FATAL_FAILURE(StartWithDurableMount(m, backend, s, owner));
+        ASSERT_TRUE(m.MountSegment(fresh, owner));
+        ASSERT_TRUE(WaitForOp(log, SEGMENT_MOUNT, fresh.name));
+        ResetTxnError reset{*backend};
+        backend->SetTxnError(err);
+        int awaits = 0;
+        peer.SetGracefulUnmountBeforeAwaitHookForTesting(
+            [&](const UUID& id, auto) {
+                EXPECT_EQ(s.id, id);
+                ASSERT_TRUE(backend->WaitForTxnCalls(2, 5s));
+                ++awaits;
+            });
+        ASSERT_TRUE(m.GracefulUnmountSegment(s.id, owner, 1));
+        const auto* writer = MasterServiceTestPeer::OrderedOplogWriter(m);
+        ASSERT_NE(nullptr, writer);
+        EXPECT_TRUE(writer->IsRunning());
+        EXPECT_FALSE(writer->IsAccepting());
+        EXPECT_TRUE(m.GracefulUnmountSegment(s.id, owner, 1));
+        EXPECT_EQ(2, awaits);
+        EXPECT_EQ(tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS),
+                  m.GracefulUnmountSegment(fresh.id, owner, 1));
+        EXPECT_EQ(SegmentStatus::OK, m.QuerySegmentStatusById(fresh.id));
+        EXPECT_EQ(kUnmounting, m.QuerySegmentStatusById(s.id));
+        EXPECT_EQ(Ops{SEGMENT_MOUNT}, OpSeqs(log, s.name));
+        backend->SetTxnError(ErrorCode::OK);
+        ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, s.name));
+        EXPECT_EQ((Ops{SEGMENT_MOUNT, SEGMENT_UPDATE, SEGMENT_UNMOUNT}),
+                  OpSeqs(log, s.name));
+    }
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountTerminalRetryErrorIsNotAccepted) {
+    using Reason = OrderedOpLogWriterTerminalReason;
+    for (auto [err, reason] :
+         {std::pair{ErrorCode::PERSISTENT_FAIL, Reason::kRetryTimeout},
+          std::pair{ErrorCode::ETCD_TRANSACTION_FAIL, Reason::kFenced}}) {
+        SCOPED_TRACE(toString(err));
+        auto backend = std::make_shared<FailingBatchHaKvBackend>();
+        MasterService m(MakeHaGuConfig());
+        MasterServiceTestPeer peer(m);
+        peer.SetBatchOpLogWriterFactoryForTesting(
+            [](OrderedOpLogWriterConfig cfg,
+               OrderedOpLogWriter::WriteBatchFn write) {
+                cfg.retry_timeout = 1ms;
+                return std::make_unique<OrderedOpLogWriter>(std::move(cfg),
+                                                            std::move(write));
+            });
+        const auto s = MakeSegment();
+        const auto owner = generate_uuid();
+        ASSERT_NO_FATAL_FAILURE(StartWithDurableMount(m, backend, s, owner));
+        ResetTxnError reset{*backend};
+        backend->SetTxnError(err);
+        peer.SetGracefulUnmountBeforeAwaitHookForTesting(
+            [&](const UUID&, auto) {
+                ASSERT_TRUE(WaitUntil([&] {
+                    return GetWriterTerminalStateForTesting(m).has_value();
+                }));
+            });
+        EXPECT_EQ(tl::make_unexpected(err),
+                  m.GracefulUnmountSegment(s.id, owner, 1));
+        const auto terminal = GetWriterTerminalStateForTesting(m);
+        ASSERT_TRUE(terminal);
+        EXPECT_EQ(reason, terminal->reason);
+        EXPECT_EQ(err, terminal->error);
+    }
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountStopRejectsUncoveredSequence) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    MasterService m(MakeHaGuConfig());
+    MasterServiceTestPeer peer(m);
+    const auto s = MakeSegment();
+    const auto owner = generate_uuid();
+    ASSERT_NO_FATAL_FAILURE(StartWithDurableMount(m, backend, s, owner));
+    GatedOpLogGuard release{backend.get(), nullptr};
+    backend->BlockTxn();
+    peer.SetGracefulUnmountBeforeAwaitHookForTesting([&](const UUID&, auto) {
+        ASSERT_TRUE(backend->WaitForBlockedTxn());
+        m.RequestStop();
+    });
+    EXPECT_EQ(tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS),
+              m.GracefulUnmountSegment(s.id, owner, 1));
+    backend->AllowTxn();
+    m.Stop();
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountLostMarkerExpiresAfterPromotion) {
+    auto backend = std::make_shared<FailingBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    MasterService m(MakeHaGuConfig());
+    MasterServiceTestPeer peer(m);
+    const auto s = MakeSegment();
+    const auto owner = generate_uuid();
+    ASSERT_NO_FATAL_FAILURE(StartWithDurableMount(m, backend, s, owner));
+    PutObjectOnSegment(m, owner, "key", s.name);
+    ASSERT_TRUE(WaitForOp(log, PUT_END, "key"));
+    ResetTxnError reset{*backend};
+    backend->SetTxnError(ErrorCode::ETCD_OPERATION_ERROR);
+    peer.SetGracefulUnmountBeforeAwaitHookForTesting([&](const UUID&, auto) {
+        ASSERT_TRUE(backend->WaitForTxnCalls(2, 5s));
+    });
+    ASSERT_TRUE(m.GracefulUnmountSegment(s.id, owner, 1));
+    m.Stop();
+    ASSERT_FALSE(HasDurableOp(log, SEGMENT_UPDATE, s.name));
+    backend->SetTxnError(ErrorCode::OK);
+    auto handoff = ReplayIntoHandoff(*backend, s.name, false);
+    MasterService promoted(MakeHaGuConfig());
+    MasterServiceTestPeer next(promoted);
+    ASSERT_EQ(ErrorCode::OK, next.SetBatchOpLogBackendForTesting(backend));
+    ASSERT_TRUE(promoted.RestoreFromBatchOpLogPromotion(handoff, 16));
+    ASSERT_EQ(ErrorCode::OK, promoted.Start());
+    EXPECT_EQ(kNotReady, promoted.GetReplicaList("key", kDefaultTenant));
+    ASSERT_TRUE(next.HasOrphanedSegmentForTesting(s.name));
+    next.RetireExpiredOrphanedSegmentsForTesting(Clock::now() + 31s);
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, s.name));
+    ASSERT_TRUE(Removed(promoted, log, "key"));
+    EXPECT_FALSE(next.HasOrphanedSegmentForTesting(s.name));
+}
+
+void MasterServiceHATest::PromoteGracefulUnmount(
+    MasterService& m2, std::shared_ptr<HaKvBackend> backend, const Segment& s2,
+    const UUID& other) {
+    Log log(kGuCluster, *backend);
+    const auto owner = generate_uuid();
+    auto s1 = MakeSegment("s1");
+    MasterService m1(MakeHaGuConfig());
+    MasterServiceTestPeer peer(m2);
+    ASSERT_NO_FATAL_FAILURE(StartWithDurableMount(m1, backend, s1, owner));
+    ASSERT_TRUE(m1.MountSegment(s2, other));
+    PutObjectOnSegment(m1, owner, "k_only", s1.name);
+    ReplicateConfig cfg;
+    cfg.replica_num = 2;
+    cfg.preferred_segments = {s1.name, s2.name};
+    ASSERT_TRUE(m1.PutStart(owner, "k_dual", kDefaultTenant, 1024, cfg));
+    ASSERT_TRUE(
+        m1.PutEnd(owner, "k_dual", kDefaultTenant, ReplicaType::MEMORY));
+    ASSERT_TRUE(m1.GracefulUnmountSegment(s1.id, owner, 10000));
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UPDATE, s1.name));
+    m1.Stop();
+    auto handoff = ReplayIntoHandoff(*backend, s1.name, true);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    ASSERT_TRUE(m2.RestoreFromBatchOpLogPromotion(handoff, 16));
+    EXPECT_EQ(MasterService::LifecycleState::kInit, m2.GetLifecycleState());
+    EXPECT_TRUE(peer.HasOrphanedSegmentForTesting(s1.name));
+    ASSERT_EQ(ErrorCode::OK, m2.Start());
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountPromotionRetiresOnlyCopy) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    const auto other = generate_uuid();
+    auto s2 = MakeSegment("s2", kDefaultSegmentBase + kDefaultSegmentSize);
+    MasterService m2(MakeHaGuConfig());
+    ASSERT_NO_FATAL_FAILURE(PromoteGracefulUnmount(m2, backend, s2, other));
+    MasterServiceTestPeer peer(m2);
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, "s1"));
+    ASSERT_TRUE(Removed(m2, log, "k_only"));
+    EXPECT_FALSE(peer.HasOrphanedSegmentForTesting("s1"));
+    ASSERT_TRUE(m2.ReMountSegment({s2}, other));
+    PutObjectOnSegment(m2, other, "k_only", s2.name);
+    ASSERT_TRUE(WaitForOp(log, PUT_END, "k_only", 2));
+    m2.Stop();
+    auto h3 = ReplayIntoHandoff(*backend, s2.name, false);
+    ASSERT_EQ(1u, h3.segments.size());
+    CheckSurvivor(h3.metadata_store->GetMetadata("default", "k_only"), s2);
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountPromotionKeepsDualSurvivor) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    const auto other = generate_uuid();
+    auto s2 = MakeSegment("s2", kDefaultSegmentBase + kDefaultSegmentSize);
+    MasterService m2(MakeHaGuConfig());
+    ASSERT_NO_FATAL_FAILURE(PromoteGracefulUnmount(m2, backend, s2, other));
+    ASSERT_TRUE(WaitForOp(log, PUT_END, "k_dual", 2));
+    ASSERT_TRUE(m2.ReMountSegment({s2}, other));
+    CheckSurvivor(m2.GetReplicaList("k_dual", kDefaultTenant), s2);
+}
+
+void MasterServiceHATest::RestoreExpiryPair(MasterService& m,
+                                            const Segment& keep, bool delayed) {
+    auto first = MakeStandbyMemorySegment("expire");
+    first.gracefully_unmounting = delayed;
+    auto obj = MakeStandbyObject("k_keep", keep.name);
+    auto& replica = obj.metadata.replicas.front();
+    replica.id = 2;
+    replica.get_memory_descriptor().buffer_descriptor.buffer_address_ =
+        keep.base;
+    ASSERT_TRUE(m.RestoreFromStandbySnapshot(
+        {MakeStandbyObject("k_exp", "expire"), obj}, 0,
+        {first, MakeStandbyMemorySegment(keep.name)}));
+    ASSERT_EQ(ErrorCode::OK, m.Start());
+    EXPECT_EQ(kNotReady, m.GetReplicaList("k_exp", kDefaultTenant));
+    EXPECT_EQ(kNotReady, m.GetReplicaList("k_keep", kDefaultTenant));
+}
+
+TEST_F(MasterServiceHATest, OrphanExpiryPreservesReadoptedSegment) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    MasterService m(MakeHaGuConfig(16, 5, 7));
+    MasterServiceTestPeer peer(m);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    auto keep = MakeSegment("keep");
+    ASSERT_NO_FATAL_FAILURE(RestoreExpiryPair(m, keep, false));
+    auto get = [&](auto k) { return m.GetReplicaList(k, kDefaultTenant); };
+    auto owner = generate_uuid();
+    ASSERT_TRUE(m.ReMountSegment({keep}, owner));
+    ASSERT_TRUE(get("k_keep"));
+    peer.RetireExpiredOrphanedSegmentsForTesting(Clock::now() + 13s);
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, "expire"));
+    ASSERT_TRUE(Removed(m, log, "k_exp"));
+    EXPECT_FALSE(peer.HasOrphanedSegmentForTesting("expire"));
+    peer.RetireExpiredOrphanedSegmentsForTesting(Clock::now() + 60s);
+    ASSERT_TRUE(get("k_keep"));
+    PutObjectOnSegment(m, owner, "k_exp", keep.name);
+    ASSERT_TRUE(get("k_exp"));
+    ASSERT_TRUE(m.GracefulUnmountSegment(keep.id, owner, 120));
+    EXPECT_EQ(kUnmounting, m.QuerySegmentStatusById(keep.id));
+    EXPECT_TRUE(get("k_keep"));
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UPDATE, keep.name));
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, keep.name));
+    ASSERT_TRUE(Removed(m, log, "k_keep"));
+    EXPECT_EQ(kGone, m.QuerySegmentStatusById(keep.id));
+}
+
+TEST_F(MasterServiceHATest, OrphanExpiryDelayedMarkerBeatsSaturation) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    constexpr int64_t large = 5000000000LL;
+    MasterService m(MakeHaGuConfig(16, large, large));
+    MasterServiceTestPeer peer(m);
+    ASSERT_NO_FATAL_FAILURE(RestoreExpiryPair(m, MakeSegment("keep"), true));
+    ASSERT_TRUE(peer.HasOrphanedSegmentForTesting("expire"));
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, "expire"));
+    ASSERT_TRUE(Removed(m, log, "k_exp"));
+    EXPECT_FALSE(peer.HasOrphanedSegmentForTesting("expire"));
+    peer.RetireExpiredOrphanedSegmentsForTesting(Clock::now() + 24h * 365);
+    EXPECT_TRUE(peer.HasOrphanedSegmentForTesting("keep"));
+    EXPECT_EQ(kNotReady, m.GetReplicaList("k_keep", kDefaultTenant));
+}
+
+TEST_F(MasterServiceHATest, OrphanExpirySkipsDirectlyMountedEndpoint) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    auto direct = MakeSegment("direct");
+    auto owner = generate_uuid();
+    MasterService m(MakeHaGuConfig());
+    MasterServiceTestPeer peer(m);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    auto stale = MakeStandbyObject("k_dir_stale", direct.name);
+    stale.metadata.replicas.front().id = 2;
+    ASSERT_TRUE(m.RestoreFromStandbySnapshot(
+        {stale}, 0, {MakeStandbyMemorySegment(direct.name)}));
+    ASSERT_EQ(ErrorCode::OK, m.Start());
+    ASSERT_TRUE(m.MountSegment(direct, owner));
+    peer.RetireExpiredOrphanedSegmentsForTesting(Clock::now() + 60s);
+    EXPECT_EQ(SegmentStatus::OK, m.QuerySegmentStatusById(direct.id));
+    ASSERT_TRUE(Removed(m, log, "k_dir_stale"));
+    m.Stop();
+    EXPECT_EQ(Ops{SEGMENT_MOUNT}, OpSeqs(log, direct.name));
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountReplacementPreservesFreshReplay) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    auto owner = generate_uuid(), next = generate_uuid();
+    auto race = MakeSegment("race");
+    auto old = MakeSegment("gu", race.base + race.size);
+    auto replacement = MakeSegment("gu", old.base + old.size);
+    MasterService m(MakeHaGuConfig());
+    MasterServiceTestPeer peer(m);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    ASSERT_TRUE(
+        m.RestoreFromStandbySnapshot({MakeStandbyObject("k_old", race.name)}, 0,
+                                     {MakeStandbyMemorySegment(race.name)}));
+    ASSERT_EQ(ErrorCode::OK, m.Start());
+    peer.SetOrphanRetiredHookForTesting([&](const std::string& name) {
+        if (name != race.name) return;
+        std::jthread mount([&] {
+            ASSERT_TRUE(m.MountSegment(race, next));
+            PutObjectOnSegment(m, next, "fresh1", race.name);
+        });
+    });
+    peer.RetireExpiredOrphanedSegmentsForTesting(Clock::now() + 60s);
+    peer.SetOrphanRetiredHookForTesting({});
+    ASSERT_TRUE(m.MountSegment(old, owner));
+    PutObjectOnSegment(m, owner, "old_key", old.name);
+    ASSERT_TRUE(WaitForOp(log, PUT_END, "old_key"));
+    peer.SetGracefulUnmountBeforeAwaitHookForTesting(
+        [&](const UUID& segment, auto) {
+            ASSERT_EQ(old.id, segment);
+            ASSERT_TRUE(WaitUntil(
+                [&] { return m.QuerySegmentStatusById(segment) == kGone; }));
+            ASSERT_TRUE(m.MountSegment(replacement, next));
+            PutObjectOnSegment(m, next, "fresh2", replacement.name);
+        });
+    ASSERT_TRUE(m.GracefulUnmountSegment(old.id, owner, 1));
+    peer.SetGracefulUnmountBeforeAwaitHookForTesting({});
+    for (auto key : {"k_old", "old_key"}) {
+        ASSERT_TRUE(Removed(m, log, key));
+    }
+    m.Stop();
+    EXPECT_EQ((Ops{SEGMENT_UNMOUNT, SEGMENT_MOUNT}), OpSeqs(log, race.name));
+    EXPECT_EQ(
+        (Ops{SEGMENT_MOUNT, SEGMENT_UPDATE, SEGMENT_UNMOUNT, SEGMENT_MOUNT}),
+        OpSeqs(log, old.name));
+    auto h = ReplayIntoHandoff(*backend, old.name, false);
+    EXPECT_EQ(2u, h.metadata_store->GetKeyCount());
+    EXPECT_TRUE(h.metadata_store->GetMetadata("default", "fresh1"));
+    EXPECT_TRUE(h.metadata_store->GetMetadata("default", "fresh2"));
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountDuplicateReleasesReservedSlot) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    auto o1 = generate_uuid(), o2 = generate_uuid();
+    auto s1 = MakeSegment("s1"), s2 = MakeSegment("s2", s1.base + s1.size);
+    MasterService m(MakeHaGuConfig(1, 10, 20, 50));
+    MasterServiceTestPeer peer(m);
+    GatedOpLogGuard release{backend.get(), nullptr};
+    ASSERT_NO_FATAL_FAILURE(StartWithDurableMount(m, backend, s1, o1));
+    OpLogBatchRecord batch;
+    ReadBatchEventually(log, 1, batch);
+    int awaits = 0;
+    ASSERT_NO_FATAL_FAILURE(BlockFirstUpdate(m, *backend, s1, o1, 40, awaits));
+    EXPECT_EQ(kUnmounting, m.QuerySegmentStatusById(s1.id));
+    EXPECT_FALSE(HasDurableOp(log, SEGMENT_UNMOUNT, s1.name));
+    // The duplicate must release its slot before awaiting durability.
+    peer.SetGracefulUnmountBeforeAwaitHookForTesting([&](const UUID& id, auto) {
+        EXPECT_EQ(s1.id, id);
+        ++awaits;
+        ASSERT_TRUE(m.MountSegment(s2, o2));
+    });
+    ASSERT_TRUE(m.GracefulUnmountSegment(s1.id, o1, 40));
+    EXPECT_EQ(2, awaits);
+    EXPECT_FALSE(HasDurableOp(log, SEGMENT_UPDATE, s1.name));
+    peer.SetGracefulUnmountBeforeAwaitHookForTesting({});
+    EXPECT_EQ(tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED),
+              m.GracefulUnmountSegment(s2.id, o2, 10000));
+    EXPECT_EQ(SegmentStatus::OK, m.QuerySegmentStatusById(s2.id));
+    EXPECT_TRUE(m.GracefulUnmountSegment(generate_uuid(), o2, 100));
+    backend->AllowTxn();
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, s1.name));
+    EXPECT_TRUE(HasDurableOp(log, SEGMENT_MOUNT, s2.name));
+    EXPECT_EQ(kGone, m.QuerySegmentStatusById(s1.id));
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountRequeuesFullDeadline) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    auto s2 = MakeSegment("s2");
+    auto o2 = generate_uuid();
+    MasterService m(MakeHaGuConfig(1, 10, 20, 50));
+    MasterServiceTestPeer peer(m);
+    auto* writer = InstallGatedWriter(m, backend);
+    ASSERT_NE(nullptr, writer);
+    GatedOpLogGuard release{backend.get(), writer};
+    ASSERT_EQ(ErrorCode::OK, m.Start());
+    ASSERT_TRUE(m.MountSegment(s2, o2));
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_MOUNT, s2.name));
+    writer->HoldCallbacks();
+    ASSERT_TRUE(m.GracefulUnmountSegment(s2.id, o2, 60));
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UPDATE, s2.name));
+    backend->BlockTxn();
+    PrepareSimpleSegment(m, "inflight");
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+    PrepareSimpleSegment(m, "queued");
+    writer->ResumeCallbacks();
+    ASSERT_TRUE(WaitUntil([&] {
+        return peer.GracefulUnmountBackpressureRetriesForTesting() >= 1;
+    }));
+    EXPECT_EQ(kUnmounting, m.QuerySegmentStatusById(s2.id));
+    EXPECT_FALSE(HasDurableOp(log, SEGMENT_UNMOUNT, s2.name));
+    backend->AllowTxn();
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, s2.name));
+    EXPECT_EQ(kGone, m.QuerySegmentStatusById(s2.id));
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountPendingFenceSurvivesSiblingMount) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    MasterService m(MakeHaGuConfig(16, 10, 20, 50));
+    MasterServiceTestPeer peer(m);
+    GatedOpLogGuard release{backend.get(), nullptr};
+    auto owner = generate_uuid();
+    auto a = MakeSegment("a"), b = MakeSegment("b", a.base + a.size);
+    b.te_endpoint = a.te_endpoint;
+    ASSERT_NO_FATAL_FAILURE(StartWithDurableMount(m, backend, a, owner));
+    int awaits = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        BlockFirstUpdate(m, *backend, a, owner, 10, awaits));
+    ASSERT_TRUE(m.MountSegment(b, owner));
+    EXPECT_TRUE(m.GracefulUnmountSegment(a.id, owner, 10));
+    EXPECT_EQ(2, awaits);
+    EXPECT_FALSE(HasDurableOp(log, SEGMENT_UPDATE, a.name));
+    peer.SetGracefulUnmountBeforeAwaitHookForTesting({});
+    backend->AllowTxn();
+    ASSERT_TRUE(m.GracefulUnmountSegment(a.id, owner, 10));
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, a.name));
+    EXPECT_EQ(kGone, m.QuerySegmentStatusById(a.id));
+    EXPECT_EQ(SegmentStatus::OK, m.QuerySegmentStatusById(b.id));
+    EXPECT_TRUE(m.GracefulUnmountSegment(a.id, owner, 10));
+    EXPECT_EQ(
+        (Ops{SEGMENT_MOUNT, SEGMENT_UPDATE, SEGMENT_MOUNT, SEGMENT_UNMOUNT}),
+        OpSeqs(log, a.name));
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountPendingFenceUsesNewGeneration) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    MasterService m(MakeHaGuConfig(16, 10, 20, 50));
+    MasterServiceTestPeer peer(m);
+    GatedOpLogGuard release{backend.get(), nullptr};
+    auto owner = generate_uuid();
+    auto v = MakeSegment("reuse");
+    ASSERT_NO_FATAL_FAILURE(StartWithDurableMount(m, backend, v, owner));
+    int awaits = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        BlockFirstUpdate(m, *backend, v, owner, 50, awaits));
+    ASSERT_TRUE(m.UnmountSegment(v.id, owner));
+    v.base += v.size;
+    ASSERT_TRUE(m.MountSegment(v, owner));
+    ASSERT_TRUE(m.GracefulUnmountSegment(v.id, owner, 50));
+    EXPECT_EQ(kUnmounting, m.QuerySegmentStatusById(v.id));
+    EXPECT_EQ(2, awaits);
+    EXPECT_FALSE(HasDurableOp(log, SEGMENT_UPDATE, v.name));
+    peer.SetGracefulUnmountBeforeAwaitHookForTesting({});
+    backend->AllowTxn();
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, v.name, 2));
+    EXPECT_EQ(kGone, m.QuerySegmentStatusById(v.id));
+    EXPECT_EQ((Ops{SEGMENT_MOUNT, SEGMENT_UPDATE, SEGMENT_UNMOUNT,
+                   SEGMENT_MOUNT, SEGMENT_UPDATE, SEGMENT_UNMOUNT}),
+              OpSeqs(log, v.name));
+}
+
+void MasterServiceHATest::PauseWithStaleDeadlines(
+    MasterService& m, FailingBatchHaKvBackend& backend, Segment& reuse,
+    const Segment& live) {
+    Log log(kGuCluster, backend);
+    MasterServiceTestPeer peer(m);
+    ASSERT_EQ(ErrorCode::OK, m.Start());
+    StopClientSessionsForTesting(m);
+    auto owner = generate_uuid();
+    auto absent = MakeSegment("absent");
+    ASSERT_TRUE(m.MountSegment(live, owner));
+    PutObjectOnSegment(m, owner, "k_live", live.name);
+    const auto stale = Clock::now();
+    for (const auto& s : {absent, reuse}) {
+        ASSERT_TRUE(m.MountSegment(s, owner));
+        ASSERT_TRUE(m.GracefulUnmountSegment(s.id, owner, 250));
+        ASSERT_TRUE(m.UnmountSegment(s.id, owner));
+    }
+    reuse.base = live.base + live.size;
+    ASSERT_TRUE(m.MountSegment(reuse, owner));
+    ASSERT_TRUE(m.GracefulUnmountSegment(live.id, owner, 700));
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_MOUNT, reuse.name, 2));
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_UPDATE, live.name));
+    ASSERT_EQ(2, std::ranges::count(OpSeqs(log, reuse.name), SEGMENT_MOUNT));
+    backend.SetTxnError(ErrorCode::ETCD_OPERATION_ERROR);
+    PrepareSimpleSegment(m, "trigger");
+    ASSERT_TRUE(backend.WaitForTxnCalls(2, 5s));
+    ASSERT_TRUE(WaitUntil([&] { return Clock::now() >= stale + 450ms; }));
+    EXPECT_EQ(0u, peer.GracefulUnmountBackpressureRetriesForTesting());
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountDropsStalePausedDeadlines) {
+    auto backend = std::make_shared<FailingBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    MasterService m(MakeHaGuConfig());
+    MasterServiceTestPeer peer(m);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    auto reuse = MakeSegment("reuse");
+    reuse.base += reuse.size;
+    auto live = MakeSegment("live", reuse.base + reuse.size);
+    ResetTxnError reset{*backend};
+    ASSERT_NO_FATAL_FAILURE(PauseWithStaleDeadlines(m, *backend, reuse, live));
+    backend->SetTxnError(ErrorCode::OK);
+    ASSERT_TRUE(WaitForOp(log, SEGMENT_MOUNT, "trigger"));
+    EXPECT_EQ(SegmentStatus::OK, m.QuerySegmentStatusById(reuse.id));
+}
+
+TEST_F(MasterServiceHATest, OrphanExpiryAndLiveDeadlineResumeTogether) {
+    auto backend = std::make_shared<FailingBatchHaKvBackend>();
+    Log log(kGuCluster, *backend);
+    MasterService m(MakeHaGuConfig(16, 1, 1));
+    MasterServiceTestPeer peer(m);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    ASSERT_TRUE(
+        m.RestoreFromStandbySnapshot({MakeStandbyObject("k_orphan", "orphan")},
+                                     0, {MakeStandbyMemorySegment("orphan")}));
+    const auto restored = Clock::now();
+    auto reuse = MakeSegment("reuse");
+    reuse.base += reuse.size;
+    auto live = MakeSegment("live", reuse.base + reuse.size);
+    ResetTxnError reset{*backend};
+    ASSERT_NO_FATAL_FAILURE(PauseWithStaleDeadlines(m, *backend, reuse, live));
+    ASSERT_TRUE(WaitUntil([&] {
+        return peer.GracefulUnmountBackpressureRetriesForTesting() >= 1 &&
+               Clock::now() >= restored + 2200ms;
+    }));
+    EXPECT_TRUE(peer.HasOrphanedSegmentForTesting("orphan"));
+    EXPECT_EQ(kUnmounting, m.QuerySegmentStatusById(live.id));
+    EXPECT_FALSE(HasDurableOp(log, SEGMENT_UNMOUNT, "orphan"));
+    EXPECT_FALSE(HasDurableOp(log, SEGMENT_UNMOUNT, live.name));
+    backend->SetTxnError(ErrorCode::OK);
+    for (std::string name : {"orphan", "live"}) {
+        ASSERT_TRUE(WaitForOp(log, SEGMENT_UNMOUNT, name));
+        ASSERT_TRUE(Removed(m, log, "k_" + name));
+    }
+    EXPECT_FALSE(peer.HasOrphanedSegmentForTesting("orphan"));
+    EXPECT_EQ(kGone, m.QuerySegmentStatusById(live.id));
+    EXPECT_EQ(SegmentStatus::OK, m.QuerySegmentStatusById(reuse.id));
+}
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {
