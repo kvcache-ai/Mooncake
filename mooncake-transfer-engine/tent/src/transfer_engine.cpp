@@ -65,6 +65,8 @@ TransferEngine::~TransferEngine() {
     if (batch_submit_executor_) batch_submit_executor_->shutdown();
 }
 
+bool TransferEngine::isTcpOnly() const { return impl_ && impl_->isTcpOnly(); }
+
 bool TransferEngine::supportsParallelBatchSubmit(SegmentID peer) const {
     return impl_->supportsParallelBatchSubmit(peer);
 }

@@ -302,6 +302,18 @@ class TransferEngineImpl {
    public:
     bool available() const { return available_; }
 
+    // True when TCP is loaded and every other loaded transport is SHM (as in
+    // classic MultiTransport::isTcpOnly) or a file transport.
+    bool isTcpOnly() const {
+        if (!available_ || !transport_list_[TCP]) return false;
+        for (int i = 1; i < kSupportedTransportTypes; ++i) {
+            if (transport_list_[i] && i != TCP && i != SHM && i != IOURING &&
+                i != GDS)
+                return false;
+        }
+        return true;
+    }
+
     const std::string getSegmentName() const;
 
     const std::string getRpcServerAddress() const;

@@ -1359,9 +1359,7 @@ device::NcclTransport* TransferEngine::getOrCreateNcclTransport() {
 
 bool TransferEngine::isTcpOnly() const {
     if (use_tent_)
-        // TENT already rejects TCP loopback transfers when MC_STORE_MEMCPY
-        // is disabled, so auto-enabling memcpy is unnecessary in TENT mode.
-        return false;
+        return impl_tent_ && impl_tent_->isTcpOnly();
     else
         return impl_->isTcpOnly();
 }
