@@ -1142,13 +1142,15 @@ namespace {
 // gate_first, the first lookup waits until open() is called.
 class SequenceRegistry : public SegmentRegistry {
    public:
-    explicit SequenceRegistry(bool gate_first) : gated_(gate_first) {}
+    explicit SequenceRegistry(bool gate_first, bool fail_first = false)
+        : gated_(gate_first), fail_first_(fail_first) {}
 
     Status getSegmentDesc(SegmentDescRef& desc, const std::string&) override {
         const int n = calls.fetch_add(1) + 1;
         if (n == 1) {
             std::unique_lock<std::mutex> lock(mu_);
             cv_.wait(lock, [this] { return !gated_; });
+            if (fail_first_) return Status::RpcServiceError("stale failure");
         }
         auto result = std::make_shared<SegmentDesc>();
         result->name = "v" + std::to_string(n);
@@ -1174,6 +1176,7 @@ class SequenceRegistry : public SegmentRegistry {
     std::mutex mu_;
     std::condition_variable cv_;
     bool gated_;
+    bool fail_first_;
 };
 
 std::string cachedName(SegmentManager& manager, SegmentID id) {
@@ -1295,6 +1298,100 @@ TEST(SegmentManagerTest, OlderFetchDoesNotReplaceNewerSharedEntry) {
     EXPECT_NE(first.get(), second.get());
     EXPECT_NE(first.get(), mine.get());
     EXPECT_EQ(registry->calls.load(), 2);
+}
+
+TEST(SegmentManagerTest, FailedFetchHoldClearedByPublishAndInvalidation) {
+    auto owned = std::make_unique<GatedRegistry>();
+    auto* registry = owned.get();
+    registry->fail = true;
+    registry->open();
+    SegmentManager manager(std::move(owned));
+    SegmentID id;
+    ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+
+    std::string name;
+    ASSERT_TRUE(waitNoWait(manager, id, name).IsRpcServiceError());
+    ASSERT_EQ(registry->calls.load(), 1);
+
+    // Blocking publish clears the hold so a NeedsRefreshCache miss refetches.
+    registry->fail = false;
+    std::thread([&] { EXPECT_EQ(cachedName(manager, id), "peer"); }).join();
+    ASSERT_EQ(registry->calls.load(), 2);
+
+    std::thread([&] {
+        const uint64_t fresh_since = getCurrentTimeInNano();
+        SegmentDescRef pin;
+        bool pending = false, refreshed = false;
+        auto res = manager.withCachedSegmentNoWait(
+            id, pin, pending, fresh_since, [&](SegmentDesc*) {
+                if (!refreshed) {
+                    refreshed = true;
+                    return Status::NeedsRefreshCache("missing new buffer");
+                }
+                return Status::OK();
+            });
+        EXPECT_TRUE(pending) << res.ToString();
+    }).join();
+    EXPECT_TRUE(waitNoWait(manager, id, name).ok());
+    EXPECT_EQ(registry->calls.load(), 3);
+
+    // Explicit invalidateRemote() and proactive invalidateAllCacheForRemote()
+    // must both drop an active failure hold immediately.
+    for (bool global_invalidation : {false, true}) {
+        ASSERT_TRUE(manager.invalidateRemote(id).ok());
+        registry->fail = true;
+        ASSERT_TRUE(waitNoWait(manager, id, name).IsRpcServiceError());
+        registry->fail = false;
+        if (global_invalidation)
+            ASSERT_TRUE(manager.invalidateAllCacheForRemote("peer").ok());
+        else
+            ASSERT_TRUE(manager.invalidateRemote(id).ok());
+        EXPECT_TRUE(waitNoWait(manager, id, name).ok());
+        EXPECT_EQ(name, "peer");
+    }
+    EXPECT_EQ(registry->calls.load(), 7);
+}
+
+TEST(SegmentManagerTest, OlderFailedBackgroundFetchDoesNotArmHoldAfterPublish) {
+    auto owned = std::make_unique<SequenceRegistry>(true, true);
+    auto* registry = owned.get();
+    SegmentManager manager(std::move(owned));
+    SegmentID id;
+    ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+
+    SegmentDescRef pin;
+    bool pending = false;
+    ASSERT_TRUE(
+        (manager.withCachedSegmentNoWait(
+             id, pin, pending, 0, [](SegmentDesc*) { return Status::OK(); }),
+         pending));
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (registry->calls.load() == 0 &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_EQ(registry->calls.load(), 1);
+
+    std::thread([&] { EXPECT_EQ(cachedName(manager, id), "v2"); }).join();
+    ASSERT_EQ(registry->calls.load(), 2);
+    registry->open();
+
+    const uint64_t fresh_since = getCurrentTimeInNano();
+    std::string name;
+    Status status;
+    while (std::chrono::steady_clock::now() < deadline) {
+        status = manager.withCachedSegmentNoWait(
+            id, pin, pending, fresh_since, [&](SegmentDesc* desc) {
+                if (desc->name == "v2")
+                    return Status::NeedsRefreshCache("v2 missing new buffer");
+                name = desc->name;
+                return Status::OK();
+            });
+        if (!pending) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(status.ok()) << status.ToString();
+    EXPECT_EQ(name, "v3");
+    EXPECT_EQ(registry->calls.load(), 3);
 }
 
 }  // namespace tent
