@@ -22,6 +22,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <new>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -95,7 +96,20 @@ struct Batch {
     size_t runtime_refs{0};
     bool free_requested{false};
     bool sealed_for_stream_wait{false};
-    uint64_t queue_token{0};
+    // Under progress_mutex_. A queued owner contributes once, even when
+    // several public tasks were merged or a different poll settled it.
+    struct QueueProgress {
+        explicit QueueProgress(uint64_t token) : token(token) {}
+        uint64_t token;
+        size_t public_tasks{0};
+        size_t pending_owners{0};
+        size_t completed_bytes{0};
+        // Lowered by synchronous failures during a batch poll's refill.
+        size_t refill_cursor{0};
+        TransferStatusEnum outcome{COMPLETED};
+    };
+    // Keep the direct-submit batch small when the runtime queue is off.
+    std::unique_ptr<QueueProgress> queue_progress;
     // Consecutive lazyFreeBatch passes that failed to reclaim this batch
     // (poll error or queue retire error). Reset when a pass observes the
     // batch healthy (PENDING). At kMaxReclaimAttempts the batch is marked
@@ -522,6 +536,14 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
          runtime_queue_config_.max_dispatch_bytes == 0)) {
         return Status::InvalidArgument(
             "runtime queue dispatch window must be non-zero" LOC_MARK);
+    }
+    if (runtime_queue_config_.enabled) {
+        try {
+            dispatch_window_ = std::make_unique<DispatchWindow>();
+        } catch (const std::bad_alloc&) {
+            return Status::InternalError(
+                "cannot allocate dispatch window" LOC_MARK);
+        }
     }
     runtime_queue_ = std::make_unique<LocalTransferAdmissionQueue>(
         runtime_queue_config_.limits);
@@ -2026,7 +2048,7 @@ Status TransferEngineImpl::freeBatch(BatchID batch_id) {
             // We marked free_requested; another thread already reaped it.
             return Status::OK();
         }
-        if (runtime_queue_config_.enabled && batch->queue_token != 0) {
+        if (runtime_queue_config_.enabled && batch->queue_progress) {
             auto retire_status = retireQueueForBatch(batch);
             if (!retire_status.ok() && !retire_status.IsInvalidEntry()) {
                 return retire_status;
@@ -2089,7 +2111,7 @@ Status TransferEngineImpl::lazyFreeBatch() {
                 continue;
             }
             if (status.ok() && runtime_queue_config_.enabled &&
-                batch->queue_token != 0) {
+                batch->queue_progress) {
                 status = retireQueueForBatch(batch);
             }
             if (!status.ok()) {
@@ -2100,7 +2122,7 @@ Status TransferEngineImpl::lazyFreeBatch() {
                     // owners would keep their dispatch-window slots for
                     // good. Give those back; the batch stays quarantined.
                     if (runtime_queue_config_.enabled &&
-                        batch->queue_token != 0) {
+                        batch->queue_progress) {
                         if (auto detach =
                                 detachQueuedOwnersOfBatch(batch, CANCELED);
                             !detach.ok()) {
@@ -2198,7 +2220,7 @@ void TransferEngineImpl::adoptDeferredStageTeardown(
         // queue bytes until process exit -- enough of them and nothing is
         // dispatched again. Settle them as CANCELED and retire the batch's
         // queue records; the batch itself is still parked below.
-        if (runtime_queue_config_.enabled && batch->queue_token != 0) {
+        if (runtime_queue_config_.enabled && batch->queue_progress) {
             // Retire only once every owner is terminal; retireBatch() would
             // refuse otherwise, and the detach failure is the message.
             if (auto status = detachQueuedOwnersOfBatch(batch, CANCELED);
@@ -4550,10 +4572,7 @@ Status TransferEngineImpl::enqueuePreparedSubmit(Batch* batch,
             "batch public task capacity exceeded" LOC_MARK);
     }
 
-    const uint64_t batch_token =
-        batch->queue_token != 0 ? batch->queue_token : nextBatchToken();
     QueueSubmit submit;
-    submit.batch_token = batch_token;
     submit.batch_slots_left = batch->max_size - batch->task_list.size();
     submit.owners.reserve(prepared.owners.size());
     for (const auto& owner : prepared.owners) {
@@ -4579,9 +4598,24 @@ Status TransferEngineImpl::enqueuePreparedSubmit(Batch* batch,
         submit.owners.push_back(std::move(input));
     }
 
+    // Allocate before admission and publish only after it succeeds.
+    std::unique_ptr<Batch::QueueProgress> new_progress;
+    if (!batch->queue_progress) {
+        try {
+            new_progress =
+                std::make_unique<Batch::QueueProgress>(nextBatchToken());
+        } catch (const std::bad_alloc&) {
+            return Status::InternalError(
+                "cannot allocate queue progress" LOC_MARK);
+        }
+    }
+    submit.batch_token =
+        new_progress ? new_progress->token : batch->queue_progress->token;
     std::vector<QueueOwnerId> admitted_owner_ids;
     CHECK_STATUS(runtime_queue_->tryAdmit(submit, admitted_owner_ids));
-    batch->queue_token = batch_token;
+    if (new_progress) batch->queue_progress = std::move(new_progress);
+    batch->queue_progress->public_tasks += prepared.tasks.size();
+    batch->queue_progress->pending_owners += admitted_owner_ids.size();
 
     batch->task_list.insert(batch->task_list.end(), prepared.tasks.size(),
                             TaskInfo{});
@@ -4628,25 +4662,18 @@ Status TransferEngineImpl::enqueuePreparedSubmit(Batch* batch,
     return Status::OK();
 }
 
-Status TransferEngineImpl::finishQueuedOwner(
-    QueueOwnerId owner_id, TransferStatusEnum terminal_status) {
-    auto queued_it = queued_owners_.find(owner_id);
-    if (queued_it == queued_owners_.end()) {
-        return Status::InvalidEntry("queued owner not found" LOC_MARK);
-    }
-    auto& queued = queued_it->second;
-    if (queued.in_dispatch_window) {
-        if (dispatch_inflight_owners_ == 0 ||
-            dispatch_inflight_bytes_ < queued.byte_charge) {
-            return Status::InternalError(
-                "runtime dispatch window accounting underflow" LOC_MARK);
-        }
-    }
-    CHECK_STATUS(runtime_queue_->complete(owner_id, terminal_status));
-    if (queued.in_dispatch_window) {
-        --dispatch_inflight_owners_;
-        dispatch_inflight_bytes_ -= queued.byte_charge;
-        queued.in_dispatch_window = false;
+void TransferEngineImpl::publishQueuedCompletion(
+    const QueuedOwnerState& queued, TransferStatusEnum terminal_status) {
+    auto& totals = *queued.batch->queue_progress;
+    --totals.pending_owners;
+    if (terminal_status == COMPLETED) {
+        totals.completed_bytes += queued.byte_charge;
+    } else {
+        totals.refill_cursor =
+            std::min(totals.refill_cursor, queued.owner_task_id);
+        if (transferStatusSeverity(terminal_status) >
+            transferStatusSeverity(totals.outcome))
+            totals.outcome = terminal_status;
     }
     for (const auto task_id : queued.public_task_ids) {
         queued.batch->task_list[task_id].status = terminal_status;
@@ -4655,6 +4682,32 @@ Status TransferEngineImpl::finishQueuedOwner(
         recordTaskCompletionMetrics(queued.batch->task_list[task_id], PENDING,
                                     terminal_status);
     }
+}
+
+Status TransferEngineImpl::finishQueuedOwner(
+    QueueOwnerId owner_id, TransferStatusEnum terminal_status) {
+    auto queued_it = queued_owners_.find(owner_id);
+    if (queued_it == queued_owners_.end()) {
+        return Status::InvalidEntry("queued owner not found" LOC_MARK);
+    }
+    auto& queued = queued_it->second;
+    auto slot = dispatch_window_->end();
+    if (queued.in_dispatch_window) {
+        slot = dispatch_window_->find(
+            {queued.batch->queue_progress->token, queued.owner_task_id});
+        if (slot == dispatch_window_->end() || slot->second != owner_id ||
+            dispatch_inflight_bytes_ < queued.byte_charge) {
+            return Status::InternalError(
+                "runtime dispatch window accounting mismatch" LOC_MARK);
+        }
+    }
+    CHECK_STATUS(runtime_queue_->complete(owner_id, terminal_status));
+    if (queued.in_dispatch_window) {
+        dispatch_window_->erase(slot);
+        dispatch_inflight_bytes_ -= queued.byte_charge;
+        queued.in_dispatch_window = false;
+    }
+    publishQueuedCompletion(queued, terminal_status);
     queued_owners_.erase(queued_it);
     return Status::OK();
 }
@@ -4670,14 +4723,9 @@ Status TransferEngineImpl::cancelQueuedOwner(QueueOwnerId owner_id) {
     }
     CHECK_STATUS(runtime_queue_->cancel(owner_id));
     for (const auto task_id : queued_it->second.public_task_ids) {
-        auto& task = queued_it->second.batch->task_list[task_id];
-        task.cancel_requested = true;
-        task.status = CANCELED;
+        queued_it->second.batch->task_list[task_id].cancel_requested = true;
     }
-    for (const auto task_id : queued_it->second.public_task_ids) {
-        recordTaskCompletionMetrics(queued_it->second.batch->task_list[task_id],
-                                    PENDING, CANCELED);
-    }
+    publishQueuedCompletion(queued_it->second, CANCELED);
     queued_owners_.erase(queued_it);
     return Status::OK();
 }
@@ -4694,13 +4742,7 @@ Status TransferEngineImpl::finishDroppedOwner(QueueOwnerId owner_id) {
     }
     // No complete(): the queue turned the owner terminal when it dropped it,
     // and complete() only accepts a dispatching owner.
-    for (const auto task_id : queued.public_task_ids) {
-        queued.batch->task_list[task_id].status = CANCELED;
-    }
-    for (const auto task_id : queued.public_task_ids) {
-        recordTaskCompletionMetrics(queued.batch->task_list[task_id], PENDING,
-                                    CANCELED);
-    }
+    publishQueuedCompletion(queued, CANCELED);
     queued_owners_.erase(queued_it);
     return Status::OK();
 }
@@ -4748,24 +4790,10 @@ Status TransferEngineImpl::detachQueuedOwnersOfBatch(
 }
 
 Status TransferEngineImpl::retireQueueForBatch(Batch* batch) {
-    if (!batch || batch->queue_token == 0) return Status::OK();
-    auto status = runtime_queue_->retireBatch(batch->queue_token);
+    if (!batch || !batch->queue_progress) return Status::OK();
+    auto status = runtime_queue_->retireBatch(batch->queue_progress->token);
     if (!status.ok()) return status;
-    batch->queue_token = 0;
-    return Status::OK();
-}
-
-Status TransferEngineImpl::markQueuedOwnerSubmitted(QueueOwnerId owner_id) {
-    auto queued_it = queued_owners_.find(owner_id);
-    if (queued_it == queued_owners_.end()) {
-        return Status::InternalError("queued owner metadata missing" LOC_MARK);
-    }
-    auto& queued = queued_it->second;
-    if (!queued.in_dispatch_window) {
-        queued.in_dispatch_window = true;
-        ++dispatch_inflight_owners_;
-        dispatch_inflight_bytes_ += queued.byte_charge;
-    }
+    batch->queue_progress.reset();
     return Status::OK();
 }
 
@@ -4774,11 +4802,28 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
     if (queued_it == queued_owners_.end()) {
         return Status::InternalError("queued owner metadata missing" LOC_MARK);
     }
-    const auto queued = queued_it->second;
+    auto& queued = queued_it->second;
     auto* batch = queued.batch;
-    auto& task = batch->task_list[queued.owner_task_id];
+    const auto task_id = queued.owner_task_id;
+    auto& task = batch->task_list[task_id];
     task.dispatch_time = metricsNow();
     if (queued.unreachable) return finishQueuedOwner(owner_id, FAILED);
+
+    // Reserve the slot before a transport can accept work. A synchronous
+    // rejection releases it through finishQueuedOwner just like completion.
+    try {
+        const auto key = std::make_pair(batch->queue_progress->token, task_id);
+        if (!dispatch_window_->emplace(key, owner_id).second) {
+            return Status::InternalError(
+                "duplicate dispatch window entry" LOC_MARK);
+        }
+    } catch (const std::bad_alloc&) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Cannot reserve dispatch slot for owner " << owner_id;
+        return finishQueuedOwner(owner_id, FAILED);
+    }
+    queued.in_dispatch_window = true;
+    dispatch_inflight_bytes_ += queued.byte_charge;
     auto route = resolveRoute(task.request, task.staged_route.get(), 0);
     task.type = route.transport;
     task.device_mask = route.device_mask;
@@ -4805,7 +4850,7 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
                                        hopRoute(route, task.request));
             if (!status.ok()) return finishQueuedOwner(owner_id, FAILED);
             task.post_time = metricsNow();
-            return markQueuedOwnerSubmitted(owner_id);
+            return Status::OK();
         }
     }
 
@@ -4836,12 +4881,10 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
         // Submit-stage failover: walk the remaining candidate transports
         // before giving up (the queued path dispatches one owner task at a
         // time, so there are no derived aliases to mirror here).
-        if (attemptSubmitStageFailover(batch, queued.owner_task_id)) {
-            return markQueuedOwnerSubmitted(owner_id);
-        }
-        return finishQueuedOwner(owner_id, FAILED);
+        if (!attemptSubmitStageFailover(batch, task_id))
+            return finishQueuedOwner(owner_id, FAILED);
     }
-    return markQueuedOwnerSubmitted(owner_id);
+    return Status::OK();
 }
 
 void TransferEngineImpl::linkBoundedWait(BoundedWait& wait) {
@@ -4882,14 +4925,13 @@ Status TransferEngineImpl::refillDispatchWindow() {
             CHECK_STATUS(cancelQueuedOwners(wait->batch_id));
         }
     }
-    if (dispatch_inflight_owners_ >=
-            runtime_queue_config_.max_dispatch_owners ||
+    if (dispatch_window_->size() >= runtime_queue_config_.max_dispatch_owners ||
         dispatch_inflight_bytes_ >= runtime_queue_config_.max_dispatch_bytes) {
         return Status::OK();
     }
 
     const size_t owner_budget =
-        runtime_queue_config_.max_dispatch_owners - dispatch_inflight_owners_;
+        runtime_queue_config_.max_dispatch_owners - dispatch_window_->size();
     const size_t byte_budget =
         runtime_queue_config_.max_dispatch_bytes - dispatch_inflight_bytes_;
     std::vector<QueueOwnerId> dropped;
@@ -4919,12 +4961,12 @@ Status TransferEngineImpl::progressRuntimeQueue() {
     CHECK_STATUS(refillDispatchWindow());
 
     std::vector<QueueOwnerId> owner_ids;
-    owner_ids.reserve(queued_owners_.size());
-    for (const auto& entry : queued_owners_) {
-        if (entry.second.in_dispatch_window) owner_ids.push_back(entry.first);
-    }
+    owner_ids.reserve(dispatch_window_->size());
+    for (const auto& entry : *dispatch_window_)
+        owner_ids.push_back(entry.second);
 
     bool released_window = false;
+    Status first_poll_error = Status::OK();
     for (const auto owner_id : owner_ids) {
         auto queued_it = queued_owners_.find(owner_id);
         if (queued_it == queued_owners_.end()) continue;
@@ -4939,7 +4981,13 @@ Status TransferEngineImpl::progressRuntimeQueue() {
         }
 
         TransferStatus task_status;
-        CHECK_STATUS(pollTaskStatus(batch, queued.owner_task_id, task_status));
+        auto status = pollTaskStatus(batch, queued.owner_task_id, task_status);
+        if (!status.ok()) {
+            // The snapshot has a stable order. Keep this slot for retry, but
+            // don't let a persistent poll error starve the rest of the window.
+            if (first_poll_error.ok()) first_poll_error = std::move(status);
+            continue;
+        }
         updateTaskStatusAfterPoll(batch, queued.owner_task_id, task_status,
                                   true);
 
@@ -4952,7 +5000,7 @@ Status TransferEngineImpl::progressRuntimeQueue() {
     }
 
     if (released_window) CHECK_STATUS(refillDispatchWindow());
-    return Status::OK();
+    return first_poll_error;
 }
 
 bool TransferEngineImpl::hasActiveRuntimeQueue() {
@@ -5177,16 +5225,16 @@ Status TransferEngineImpl::cancelTransfer(BatchID batch_id, size_t task_id) {
 
     size_t owner_task_id = task_id;
     bool queued_owner_resolved = false;
-    if (runtime_queue_config_.enabled && batch->queue_token != 0) {
+    if (runtime_queue_config_.enabled && batch->queue_progress) {
         QueueOwnerId owner_id = 0;
-        auto resolve_status =
-            runtime_queue_->resolveOwner(batch->queue_token, task_id, owner_id);
+        auto resolve_status = runtime_queue_->resolveOwner(
+            batch->queue_progress->token, task_id, owner_id);
         if (resolve_status.ok()) {
             auto queued_it = queued_owners_.find(owner_id);
             if (queued_it == queued_owners_.end()) {
                 TransferStatusEnum public_status = PENDING;
                 CHECK_STATUS(runtime_queue_->getPublicStatus(
-                    batch->queue_token, task_id, public_status));
+                    batch->queue_progress->token, task_id, public_status));
                 return public_status != PENDING
                            ? Status::OK()
                            : Status::InvalidEntry(
@@ -5699,14 +5747,14 @@ Status TransferEngineImpl::getTransferStatus(BatchID batch_id, size_t task_id,
     const auto& public_task = batch->task_list[public_task_id];
     bool queued_owner_resolved = false;
     CHECK_STATUS(refillDispatchWindow());
-    if (runtime_queue_config_.enabled && batch->queue_token != 0) {
+    if (runtime_queue_config_.enabled && batch->queue_progress) {
         QueueOwnerId owner_id = 0;
         auto resolve_status = runtime_queue_->resolveOwner(
-            batch->queue_token, public_task_id, owner_id);
+            batch->queue_progress->token, public_task_id, owner_id);
         if (resolve_status.ok()) {
             TransferStatusEnum public_status = PENDING;
             CHECK_STATUS(runtime_queue_->getPublicStatus(
-                batch->queue_token, public_task_id, public_status));
+                batch->queue_progress->token, public_task_id, public_status));
             auto queued_it = queued_owners_.find(owner_id);
             if (public_status != PENDING ||
                 (queued_it != queued_owners_.end() &&
@@ -5738,11 +5786,11 @@ Status TransferEngineImpl::getTransferStatus(BatchID batch_id, size_t task_id,
     updateTaskStatusAfterPoll(batch, poll_task_id, task_status,
                               task.runtime_policy.enable_auto_failover_on_poll);
     bool settled_queued_owner = false;
-    if (runtime_queue_config_.enabled && batch->queue_token != 0 &&
+    if (runtime_queue_config_.enabled && batch->queue_progress &&
         task_status.s != PENDING) {
         QueueOwnerId owner_id = 0;
         auto resolve_status = runtime_queue_->resolveOwner(
-            batch->queue_token, public_task_id, owner_id);
+            batch->queue_progress->token, public_task_id, owner_id);
         if (resolve_status.ok()) {
             CHECK_STATUS(finishQueuedOwner(owner_id, task_status.s));
             settled_queued_owner = true;
@@ -5780,6 +5828,62 @@ Status TransferEngineImpl::getTransferStatus(
     return Status::OK();
 }
 
+Status TransferEngineImpl::pollQueuedBatch(Batch* batch,
+                                           TransferStatus& overall_status,
+                                           bool force_failover) {
+    // Preserve the public task order of a full poll. Completing an owner can
+    // refill the window with a later task in this batch, or with an earlier
+    // one under deadline scheduling. Only the former belongs in this pass.
+    const auto token = batch->queue_progress->token;
+    size_t next_task = 0;
+    auto& totals = *batch->queue_progress;
+    bool saw_pending = false;
+    // Previously settled owners contribute their logical length. As in a
+    // full poll, use the transport's byte count for this pass's completions.
+    overall_status.transferred_bytes = totals.completed_bytes;
+    for (;;) {
+        auto it = dispatch_window_->lower_bound({token, next_task});
+        if (it == dispatch_window_->end() || it->first.first != token) break;
+        const auto task_id = it->first.second;
+        const auto owner_id = it->second;
+        next_task = task_id + 1;
+
+        TransferStatus task_status;
+        auto status = pollTaskStatus(batch, task_id, task_status);
+        if (status.ok()) {
+            if (task_status.s == PENDING) continue;
+            const auto& policy = batch->task_list[task_id].runtime_policy;
+            updateTaskStatusAfterPoll(
+                batch, task_id, task_status,
+                force_failover || policy.enable_auto_failover_on_poll);
+            if (task_status.s == PENDING) continue;
+            status = finishQueuedOwner(owner_id, task_status.s);
+        }
+        if (status.ok()) {
+            // A drop or synchronous rejection can settle an earlier task
+            // during refill. A forward walk already saw it as pending.
+            totals.refill_cursor = task_id;
+            status = refillDispatchWindow();
+            if (totals.refill_cursor < task_id) saw_pending = true;
+        }
+        if (!status.ok()) {
+            // A failed forward walk reports only the prefix. Remove already
+            // settled owners beyond the error from the cached byte count.
+            for (size_t i = next_task; i < batch->task_list.size(); ++i) {
+                const auto& later = batch->task_list[i];
+                if (!later.derived && later.status == COMPLETED)
+                    overall_status.transferred_bytes -= later.request.length;
+            }
+            return status;
+        }
+        if (task_status.s == COMPLETED)
+            overall_status.transferred_bytes += task_status.transferred_bytes;
+    }
+    overall_status.s =
+        (totals.pending_owners || saw_pending) ? PENDING : totals.outcome;
+    return Status::OK();
+}
+
 Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
                                           TransferStatus& overall_status,
                                           bool force_failover) {
@@ -5787,13 +5891,31 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
     std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
     if (!isBatchAlive(batch_id))
         return Status::InvalidArgument("Batch is not alive" LOC_MARK);
-    CHECK_STATUS(refillDispatchWindow());
+    if (runtime_queue_config_.enabled) CHECK_STATUS(refillDispatchWindow());
     Batch* batch = (Batch*)(batch_id);
     // A poll can resubmit a task through failover and still return early;
     // until it reaches the end, nothing is known to be terminal.
     batch->all_terminal_tasks = 0;
     overall_status.s = PENDING;
     overall_status.transferred_bytes = 0;
+    const auto finish_poll = [&] {
+        if (overall_status.s != PENDING)
+            batch->all_terminal_tasks = batch->task_list.size();
+        // A hook belongs to its own submit interval. Other intervals can still
+        // be pending or failed without withholding this interval's
+        // notification.
+        return maybeFireSubmitHooks(batch);
+    };
+
+    // A staged or cancellation-sensitive submit can bypass the queue even
+    // when it is enabled. Mixed batches still need the full walk below.
+    const auto* queued = batch->queue_progress.get();
+    // A single public task has no scan to skip.
+    if (queued && queued->public_tasks > 1 &&
+        queued->public_tasks == batch->task_list.size()) {
+        CHECK_STATUS(pollQueuedBatch(batch, overall_status, force_failover));
+        return finish_poll();
+    }
     size_t success_tasks = 0;
     size_t failed_tasks = 0;
     size_t total_tasks = 0;
@@ -5805,14 +5927,14 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
         auto& task = batch->task_list[task_id];
         if (task.derived) continue;  // This task is performed by other tasks
         total_tasks++;
-        if (runtime_queue_config_.enabled && batch->queue_token != 0) {
+        if (queued) {
             QueueOwnerId owner_id = 0;
-            auto resolve_status = runtime_queue_->resolveOwner(
-                batch->queue_token, task_id, owner_id);
+            auto resolve_status =
+                runtime_queue_->resolveOwner(queued->token, task_id, owner_id);
             if (resolve_status.ok()) {
                 TransferStatusEnum public_status = PENDING;
                 CHECK_STATUS(runtime_queue_->getPublicStatus(
-                    batch->queue_token, task_id, public_status));
+                    queued->token, task_id, public_status));
                 auto queued_it = queued_owners_.find(owner_id);
                 if (public_status == PENDING) {
                     if (queued_it != queued_owners_.end() &&
@@ -5847,15 +5969,17 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
         }
         auto prev_status = task.status;
         CHECK_STATUS(pollTaskStatus(batch, task_id, task_status));
+        // A pending owner has no transition to publish. Keep polling the
+        // rest of the batch without dirtying unchanged task state.
+        if (task_status.s == PENDING) continue;
         updateTaskStatusAfterPoll(
             batch, task_id, task_status,
             force_failover || task.runtime_policy.enable_auto_failover_on_poll);
         bool settled_queued_owner = false;
-        if (runtime_queue_config_.enabled && batch->queue_token != 0 &&
-            task_status.s != PENDING) {
+        if (queued && task_status.s != PENDING) {
             QueueOwnerId owner_id = 0;
-            auto resolve_status = runtime_queue_->resolveOwner(
-                batch->queue_token, task_id, owner_id);
+            auto resolve_status =
+                runtime_queue_->resolveOwner(queued->token, task_id, owner_id);
             if (resolve_status.ok()) {
                 CHECK_STATUS(finishQueuedOwner(owner_id, task_status.s));
                 settled_queued_owner = true;
@@ -5887,12 +6011,7 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
         overall_status.s = worst_failure;
     }
     // else: some tasks still PENDING → overall_status.s stays PENDING
-    if (overall_status.s != PENDING)
-        batch->all_terminal_tasks = batch->task_list.size();
-    // A hook belongs to its own submit interval. Other intervals can still
-    // be pending or failed without withholding this interval's notification.
-    CHECK_STATUS(maybeFireSubmitHooks(batch));
-    return Status::OK();
+    return finish_poll();
 }
 
 Status TransferEngineImpl::getTransferStatus(BatchID batch_id,
@@ -5926,10 +6045,10 @@ void TransferEngineImpl::notifyRuntimeQueueReady() {
     if (progress_worker_) progress_worker_->notifyRuntimeQueueReady();
 }
 
+// Cover fast completions before sleeping.
+constexpr uint64_t kHotPolls = 128;
+
 std::chrono::microseconds nextPollDelay(uint64_t poll_count) {
-    // Covers a fast completion, so short transfers usually finish before the
-    // sleeping phase.
-    constexpr uint64_t kHotPolls = 128;
     constexpr auto kMaxDelay = std::chrono::microseconds(200);
     if (poll_count < kHotPolls) return std::chrono::microseconds(0);
     const uint64_t shift = std::min<uint64_t>(poll_count - kHotPolls, 20);
@@ -6010,7 +6129,7 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
             return Status::InvalidArgument(
                 "Cannot wait on an empty batch" LOC_MARK);
         }
-        if (runtime_queue_config_.enabled || b->queue_token != 0) {
+        if (runtime_queue_config_.enabled || b->queue_progress) {
             return Status::InvalidArgument(
                 "waitBatchOnStream is not supported with runtime queue "
                 "enabled" LOC_MARK);
@@ -6105,10 +6224,19 @@ Status TransferEngineImpl::waitTransfer(
     [[maybe_unused]] WaitDeadlineGuard deadline_guard{*this, bounded_wait};
 
     TransferStatus overall_status{};
+    bool extended_hot_polling = false;
     for (uint64_t poll_count = 0;; ++poll_count) {
         CHECK_STATUS(progressBatch(batch_id, overall_status));
         if (overall_status.s != PENDING) break;
         if (!timed_out()) {
+            // A shorter queue walk can reach the first sleep while a burst
+            // is still completing. Allow one more round of yields if bytes
+            // have arrived. A slow stream of completions cannot rearm it.
+            if (poll_count == kHotPolls && runtime_queue_config_.enabled &&
+                !extended_hot_polling && overall_status.transferred_bytes) {
+                extended_hot_polling = true;
+                poll_count = 0;
+            }
             waitBeforeNextPoll(poll_count);
             continue;
         }

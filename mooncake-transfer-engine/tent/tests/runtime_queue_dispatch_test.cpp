@@ -31,6 +31,7 @@
 #include "tent/common/types.h"
 #include "tent/runtime/segment.h"
 #include "tent/runtime/control_plane.h"
+#include "tent/runtime/progress_worker.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
 
@@ -40,11 +41,23 @@ namespace mooncake {
 // left the normal lifecycle still holds.
 class TransferEngineImplTestPeer {
    public:
+    // Keep single-step poll assertions independent of background wakes.
+    static void stopProgress(tent::TransferEngineImpl& engine) {
+        engine.progress_worker_->stop();
+    }
+    static auto progressQueue(tent::TransferEngineImpl& engine) {
+        return engine.progressRuntimeQueue();
+    }
+    static auto submitDirect(tent::TransferEngineImpl& engine, tent::BatchID id,
+                             const tent::Request& request) {
+        return engine.submitTransferRequiringPostSubmitCancellation(id,
+                                                                    {request});
+    }
     static size_t queuedOwners(tent::TransferEngineImpl& engine) {
         return engine.queued_owners_.size();
     }
     static size_t windowOwners(tent::TransferEngineImpl& engine) {
-        return engine.dispatch_inflight_owners_;
+        return engine.dispatch_window_ ? engine.dispatch_window_->size() : 0;
     }
     static size_t windowBytes(tent::TransferEngineImpl& engine) {
         return engine.dispatch_inflight_bytes_;
@@ -776,6 +789,302 @@ TEST(RuntimeQueueDispatch, DispatchesOnlyOneWindowOnSubmit) {
         engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
 }
 
+TEST(RuntimeQueueDispatch, BatchPollVisitsOnlyForwardRefills) {
+    auto cfg = makeRuntimeQueueConfig(1, 1024);
+    cfg->set("runtime_queue/deadline_aware", true);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    TransferEngineImplTestPeer::stopProgress(engine);
+    auto fake = std::make_shared<FakeTransport>(RDMA);
+    installFakeRdma(engine, fake);
+    std::vector<uint8_t> buffer(128);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    auto batch = engine.allocateBatch(4);
+    ASSERT_NE(batch, BatchID{0});
+    auto first = makeLocalWrite(buffer.data(), 8);
+    auto second = makeLocalWrite(buffer.data() + 16, 16);
+    auto third = makeLocalWrite(buffer.data() + 32, 32);
+    // Order by deadline: 1, 2, 0. Refilling after task 2 posts task 0,
+    // whose turn in the public task order has already passed.
+    second.deadline_ns = 1;
+    third.deadline_ns = 2;
+    ASSERT_TRUE(engine.submitTransfer(batch, {first, second, third}).ok());
+    TransferStatus status{};
+    ASSERT_TRUE(engine.getTransferStatus(batch, status).ok());
+    EXPECT_EQ(status.s, PENDING);
+    EXPECT_EQ(status.transferred_bytes, 48u);
+    EXPECT_EQ(fake->submit_calls.load(), 3);
+    EXPECT_EQ(fake->status_calls.load(), 2);
+    ASSERT_TRUE(engine.progressBatch(batch, status).ok());
+    EXPECT_EQ(status.s, COMPLETED);
+    EXPECT_EQ(status.transferred_bytes, 56u);
+
+    // A completed batch may still grow. A scalar poll can also settle the
+    // appended owner before the next whole-batch poll.
+    ASSERT_TRUE(engine.submitTransfer(batch, {first}).ok());
+    ASSERT_TRUE(engine.getTransferStatus(batch, 3, status).ok());
+    EXPECT_EQ(status.s, COMPLETED);
+    ASSERT_TRUE(engine.getTransferStatus(batch, status).ok());
+    EXPECT_EQ(status.s, COMPLETED);
+    EXPECT_EQ(status.transferred_bytes, 64u);
+    EXPECT_EQ(fake->status_calls.load(), 4);
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+class FailOnePoll final : public FakeTransport {
+   public:
+    explicit FailOnePoll(int id, PollStatusFactory factory = {})
+        : FakeTransport(RDMA, std::move(factory)), fail_id_(id) {}
+    Status getTransferStatus(SubBatchRef batch, int id,
+                             TransferStatus& status) override {
+        if (id == fail_id_) {
+            fail_id_ = -1;
+            return Status::InternalError("injected poll error");
+        }
+        return FakeTransport::getTransferStatus(batch, id, status);
+    }
+
+   private:
+    int fail_id_;
+};
+
+TEST(RuntimeQueueDispatch, PollErrorKeepsWindowAndSettledBytes) {
+    auto cfg = makeRuntimeQueueConfig(4, 1024);
+    cfg->set("enable_auto_failover_on_poll", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    TransferEngineImplTestPeer::stopProgress(engine);
+    auto fake = std::make_shared<FailOnePoll>(1, [](const Request& req, int) {
+        if (req.length == 8) return TransferStatus{COMPLETED, 5};
+        if (req.length == 16) return TransferStatus{TIMEOUT, 0};
+        if (req.length == 32) return TransferStatus{FAILED, 0};
+        return TransferStatus{COMPLETED, req.length};
+    });
+    installFakeRdma(engine, fake);
+    std::vector<uint8_t> buffer(144);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    auto batch = engine.allocateBatch(5);
+    ASSERT_NE(batch, BatchID{0});
+    ASSERT_TRUE(
+        engine
+            .submitTransfer(batch, {makeLocalWrite(buffer.data(), 8),
+                                    makeLocalWrite(buffer.data() + 16, 16),
+                                    makeLocalWrite(buffer.data() + 32, 32),
+                                    makeLocalWrite(buffer.data() + 64, 64),
+                                    makeLocalWrite(buffer.data() + 128, 16)})
+            .ok());
+    ASSERT_TRUE(engine.cancelTransfer(batch, 4).ok());
+    TransferStatus status{};
+    ASSERT_TRUE(engine.getTransferStatus(batch, 3, status).ok());
+    ASSERT_EQ(status.s, COMPLETED);
+    // Poll 0 completes short, 1 errors. The forward walk hasn't reached
+    // the previously completed task 3 yet.
+    ASSERT_TRUE(engine.getTransferStatus(batch, status).IsInternalError());
+    EXPECT_EQ(status.s, PENDING);
+    EXPECT_EQ(status.transferred_bytes, 5u);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 2u);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowBytes(engine), 48u);
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(engine.getTransferStatus(batch, status).ok());
+        EXPECT_EQ(status.s, FAILED);
+        EXPECT_EQ(status.transferred_bytes, 72u);
+    }
+    EXPECT_EQ(fake->submit_calls.load(), 4);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowBytes(engine), 0u);
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(RuntimeQueueDispatch, WorkerPollErrorDoesNotBlockOtherBatches) {
+    TransferEngineImpl engine(makeRuntimeQueueConfig(2, 32));
+    ASSERT_TRUE(engine.available());
+    TransferEngineImplTestPeer::stopProgress(engine);
+    auto fake = std::make_shared<FailOnePoll>(0);
+    installFakeRdma(engine, fake);
+    std::vector<uint8_t> buffer(48);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    BatchID batches[3];
+    for (size_t i = 0; i < 3; ++i) {
+        batches[i] = engine.allocateBatch(1);
+        ASSERT_NE(batches[i], BatchID{0});
+        ASSERT_TRUE(
+            engine
+                .submitTransfer(batches[i],
+                                {makeLocalWrite(buffer.data() + 16 * i, 16)})
+                .ok());
+    }
+    // Whichever poll fails first, the other slot must refill in this pass.
+    ASSERT_EQ(fake->submit_calls.load(), 2);
+    EXPECT_TRUE(
+        TransferEngineImplTestPeer::progressQueue(engine).IsInternalError());
+    EXPECT_EQ(fake->status_calls.load(), 1);
+    EXPECT_EQ(fake->submit_calls.load(), 3);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowBytes(engine), 32u);
+    EXPECT_TRUE(TransferEngineImplTestPeer::progressQueue(engine).ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 0u);
+    for (auto id : batches) {
+        TransferStatus status{};
+        ASSERT_TRUE(engine.getTransferStatus(id, status).ok());
+        EXPECT_EQ(status.s, COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, 16u);
+        EXPECT_TRUE(engine.freeBatch(id).ok());
+    }
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(RuntimeQueueDispatch, RejectedDispatchReleasesSlotForMergedAppend) {
+    class RejectSmall final : public FakeTransport {
+       public:
+        RejectSmall() : FakeTransport(RDMA) {}
+        Status submitTransferTasks(
+            SubBatchRef batch, const std::vector<Request>& requests) override {
+            if (requests.front().length == 8)
+                return Status::InternalError("injected submit error");
+            return FakeTransport::submitTransferTasks(batch, requests);
+        }
+    };
+    auto cfg = makeRuntimeQueueConfig(1, 32, true);
+    cfg->set("max_failover_attempts", 0);
+    cfg->set("runtime_queue/deadline_aware", true);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    TransferEngineImplTestPeer::stopProgress(engine);
+    auto fake = std::make_shared<RejectSmall>();
+    installFakeRdma(engine, fake);
+    std::vector<uint8_t> buffer(64);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    auto batch = engine.allocateBatch(3);
+    ASSERT_NE(batch, BatchID{0});
+    ASSERT_TRUE(engine
+                    .submitTransfer(batch, {makeLocalWrite(buffer.data(), 8)},
+                                    {"rejected", "ignored"})
+                    .ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowBytes(engine), 0u);
+    ASSERT_TRUE(engine
+                    .submitTransfer(batch,
+                                    {makeLocalWrite(buffer.data() + 16, 16),
+                                     makeLocalWrite(buffer.data() + 32, 16)},
+                                    {"merged", "ready"})
+                    .ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::windowBytes(engine), 32u);
+    for (int i = 0; i < 2; ++i) {
+        TransferStatus status{};
+        ASSERT_TRUE(engine.getTransferStatus(batch, status).ok());
+        EXPECT_EQ(status.s, FAILED);
+        EXPECT_EQ(status.transferred_bytes, 32u);
+    }
+    EXPECT_EQ(fake->status_calls.load(), 1);
+    std::vector<Notification> messages;
+    ASSERT_TRUE(engine.receiveNotification(messages).ok());
+    ASSERT_EQ(messages.size(), 1u);
+    EXPECT_EQ(messages.front().name, "merged");
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+
+    // Now reject on refill, after the poll has passed the waiting task.
+    // The rejection frees its slot immediately but is visible next pass.
+    batch = engine.allocateBatch(2);
+    ASSERT_NE(batch, BatchID{0});
+    auto urgent = makeLocalWrite(buffer.data() + 16, 16);
+    urgent.deadline_ns = 1;
+    ASSERT_TRUE(
+        engine.submitTransfer(batch, {makeLocalWrite(buffer.data(), 8), urgent})
+            .ok());
+    TransferStatus status{};
+    ASSERT_TRUE(engine.getTransferStatus(batch, status).ok());
+    EXPECT_EQ(status.s, PENDING);
+    EXPECT_EQ(status.transferred_bytes, 16u);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 0u);
+    ASSERT_TRUE(engine.getTransferStatus(batch, status).ok());
+    EXPECT_EQ(status.s, FAILED);
+    EXPECT_EQ(status.transferred_bytes, 16u);
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(RuntimeQueueDispatch, PendingOwnerDoesNotHideCompletedSibling) {
+    for (bool queued : {false, true}) {
+        SCOPED_TRACE(queued);
+        auto cfg = makeRuntimeQueueConfig(2, 1024);
+        cfg->set("enable_runtime_queue", queued);
+        cfg->set("enable_progress_worker", false);
+        TransferEngineImpl engine(cfg);
+        ASSERT_TRUE(engine.available());
+        if (queued) TransferEngineImplTestPeer::stopProgress(engine);
+        auto fake = std::make_shared<FakeTransport>(
+            RDMA, [](const Request& req, int poll) {
+                if (req.length == 32 && poll < 3)
+                    return TransferStatus{PENDING, 7};
+                return TransferStatus{COMPLETED, req.length};
+            });
+        installFakeRdma(engine, fake);
+        std::vector<uint8_t> buffer(64);
+        ASSERT_TRUE(
+            engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+        auto batch = engine.allocateBatch(2);
+        ASSERT_NE(batch, BatchID{0});
+        ASSERT_TRUE(
+            engine
+                .submitTransfer(batch, {makeLocalWrite(buffer.data(), 32),
+                                        makeLocalWrite(buffer.data() + 48, 16)})
+                .ok());
+        TransferStatus status{};
+        // Only terminal owners contribute bytes, even when a pending
+        // transport reports partial progress. Poll the ready sibling once.
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_TRUE(engine.getTransferStatus(batch, status).ok());
+            EXPECT_EQ(status.s, PENDING);
+            EXPECT_EQ(status.transferred_bytes, 16u);
+            EXPECT_EQ(fake->status_calls.load(), 2 + i);
+        }
+        ASSERT_TRUE(engine.progressBatch(batch, status).ok());
+        EXPECT_EQ(status.s, COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, 48u);
+        EXPECT_EQ(fake->status_calls.load(), 4);
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+        EXPECT_TRUE(
+            engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+    }
+}
+
+TEST(RuntimeQueueDispatch, BatchWithDirectAppendStillPollsBothSubmits) {
+    auto cfg = makeRuntimeQueueConfig(1, 1024);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    TransferEngineImplTestPeer::stopProgress(engine);
+    auto fake =
+        std::make_shared<FakeTransport>(RDMA, [](const Request& r, int poll) {
+            if (r.length == 32 && poll == 1) return TransferStatus{PENDING, 0};
+            return TransferStatus{COMPLETED, r.length};
+        });
+    installFakeRdma(engine, fake);
+    std::vector<uint8_t> buffer(64);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    auto batch = engine.allocateBatch(2);
+    ASSERT_NE(batch, BatchID{0});
+    ASSERT_TRUE(
+        engine.submitTransfer(batch, {makeLocalWrite(buffer.data(), 16)}).ok());
+    ASSERT_TRUE(TransferEngineImplTestPeer::submitDirect(
+                    engine, batch, makeLocalWrite(buffer.data() + 32, 32))
+                    .ok());
+    TransferStatus status{};
+    ASSERT_TRUE(engine.progressBatch(batch, status).ok());
+    EXPECT_EQ(status.s, PENDING);
+    EXPECT_EQ(status.transferred_bytes, 16u);
+    ASSERT_TRUE(engine.progressBatch(batch, status).ok());
+    EXPECT_EQ(status.s, COMPLETED);
+    EXPECT_EQ(status.transferred_bytes, 48u);
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
 TEST(RuntimeQueueDispatch, KeepsDispatchWindowUntilOwnerIsTerminal) {
     auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
     TransferEngineImpl engine(cfg);
@@ -866,6 +1175,9 @@ TEST(RuntimeQueueDispatch, DroppedOwnerLeavesNoImplRecord) {
     TransferStatus status{};
     ASSERT_TRUE(engine.getTransferStatus(batch, 0, status).ok());
     EXPECT_EQ(status.s, TransferStatusEnum::CANCELED);
+    ASSERT_TRUE(engine.getTransferStatus(batch, status).ok());
+    EXPECT_EQ(status.s, CANCELED);
+    EXPECT_EQ(status.transferred_bytes, 0u);
 
     // And nothing of it is left on either side.
     EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), 0u);
@@ -935,6 +1247,15 @@ TEST(RuntimeQueueDispatch, DeferredStagingBatchReleasesItsDispatchWindow) {
 
     // `stranded` is parked for teardown and cannot be freed through the API.
     EXPECT_FALSE(engine.freeBatch(stranded).ok());
+    // The replacement still owns its slot and must settle independently.
+    ASSERT_TRUE(engine.cancelTransfer(next, 0).ok());
+    TransferStatus status{};
+    ASSERT_TRUE(engine.getTransferStatus(next, status).ok());
+    EXPECT_EQ(status.s, CANCELED);
+    EXPECT_EQ(status.transferred_bytes, 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowBytes(engine), 0u);
+    EXPECT_TRUE(engine.freeBatch(next).ok());
     EXPECT_TRUE(
         engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
 }

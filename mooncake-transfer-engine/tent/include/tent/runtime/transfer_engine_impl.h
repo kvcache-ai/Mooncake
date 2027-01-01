@@ -21,12 +21,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "batch_submit.h"
@@ -630,13 +632,14 @@ class TransferEngineImpl {
 
     Status progressRuntimeQueue();
 
+    Status pollQueuedBatch(Batch* batch, TransferStatus& overall_status,
+                           bool force_failover);
+
     bool hasActiveRuntimeQueue();
 
     void notifyRuntimeQueueReady();
 
     Status dispatchQueuedOwner(QueueOwnerId owner_id);
-
-    Status markQueuedOwnerSubmitted(QueueOwnerId owner_id);
 
     Status finishQueuedOwner(QueueOwnerId owner_id,
                              TransferStatusEnum terminal_status);
@@ -880,6 +883,9 @@ class TransferEngineImpl {
         bool unreachable{false};
     };
 
+    void publishQueuedCompletion(const QueuedOwnerState& queued,
+                                 TransferStatusEnum terminal_status);
+
    private:
     std::shared_ptr<Config> conf_;
     BatchSubmitExecutor::Config batch_submit_config_;
@@ -921,7 +927,10 @@ class TransferEngineImpl {
     RuntimeQueueConfig runtime_queue_config_;
     std::unique_ptr<LocalTransferAdmissionQueue> runtime_queue_;
     std::unordered_map<QueueOwnerId, QueuedOwnerState> queued_owners_;
-    size_t dispatch_inflight_owners_{0};
+    // Owners in the dispatch window, ordered by (batch token, owner task id).
+    // Protected by progress_mutex_, like the byte charge and queued_owners_.
+    using DispatchWindow = std::map<std::pair<uint64_t, size_t>, QueueOwnerId>;
+    std::unique_ptr<DispatchWindow> dispatch_window_;
     size_t dispatch_inflight_bytes_{0};
     uint64_t next_batch_token_{1};
 
