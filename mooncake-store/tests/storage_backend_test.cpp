@@ -915,6 +915,51 @@ TEST_F(BucketRecoveryOwnershipTest,
     ExpectValue(restarted_child, "foreign", value);
 }
 
+TEST_F(BucketRecoveryOwnershipTest,
+       RecoveryIgnoresNonCanonicalBucketFilenames) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    std::string value(1024, 'V');
+    int64_t bucket_id = 0;
+    {
+        BucketStorageBackend backend(config, bucket_config);
+        ASSERT_TRUE(backend.Init());
+        auto id = Offload(backend, "local", value);
+        ASSERT_TRUE(id);
+        bucket_id = *id;
+        ExpectValue(backend, "local", value);
+    }
+
+    const fs::path root(data_path);
+    const auto stem = std::to_string(bucket_id);
+    for (const auto& alias :
+         {stem + ".backup", "0" + stem, "+" + stem, std::string("backup")}) {
+        for (const auto* suffix : {".meta", ".bucket"}) {
+            fs::copy_file(root / (stem + suffix), root / (alias + suffix));
+        }
+    }
+    const auto files = Snapshot(root);
+    const auto orphan = root / (std::to_string(bucket_id + 1) + ".bucket");
+    std::ofstream(orphan, std::ios::binary) << "orphan";
+
+    BucketStorageBackend restarted(config, bucket_config);
+    ASSERT_TRUE(restarted.Init());
+    ExpectUnchanged(files);
+    EXPECT_FALSE(fs::exists(orphan));
+    auto exists = restarted.IsExist("local");
+    ASSERT_TRUE(exists);
+    EXPECT_TRUE(*exists);
+    ExpectValue(restarted, "local", value);
+    std::vector<std::string> recovered_keys;
+    ASSERT_TRUE(restarted.ScanMeta([&](const std::vector<std::string>& keys,
+                                       std::vector<StorageObjectMetadata>&) {
+        recovered_keys.insert(recovered_keys.end(), keys.begin(), keys.end());
+        return ErrorCode::OK;
+    }));
+    EXPECT_EQ(recovered_keys, (std::vector<std::string>{"local"}));
+}
+
 TEST_F(BucketRecoveryOwnershipTest, LocalIdentityIgnoresNestedDuplicateIds) {
     FileStorageConfig root_config;
     root_config.storage_filepath = data_path;
