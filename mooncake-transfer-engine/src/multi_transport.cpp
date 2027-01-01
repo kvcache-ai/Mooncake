@@ -215,7 +215,8 @@ Status MultiTransport::freeBatchID(BatchID batch_id) {
 }
 
 Status MultiTransport::freeBatchID(BatchID batch_id,
-                                   const std::function<void()>& before_delete) {
+                                   const std::function<void()>& before_delete,
+                                   bool defer_if_busy) {
     if (!Transport::isValidBatchID(batch_id)) {
         return Status::InvalidArgument("Invalid batch ID");
     }
@@ -230,6 +231,8 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
 
     bool pin_pending = false;
     Status status = tryFreeBatchID(batch_id, before_delete, &pin_pending);
+    // Prepared polls must neither wait for a callback pin nor defer cleanup.
+    if (!defer_if_busy) return status;
     if (status.IsBatchBusy() && pin_pending) {
         // Every task already published a terminal status; only the CQ
         // thread's CompletionCallbackPin is still unwinding. The pin is
@@ -801,6 +804,18 @@ Status MultiTransport::submitTransfer(
     std::vector<Transport*> transports;
     auto select_status = selectTransports(entries, transports);
     if (!select_status.ok()) return select_status;
+
+    if (batch_desc.prepared_submission) {
+        auto* heterogeneous_rdma = getTransport("ascend");
+        if (heterogeneous_rdma &&
+            std::find(transports.begin(), transports.end(),
+                      heterogeneous_rdma) != transports.end()) {
+            // A failed staging copy can leave earlier ACL work in flight
+            // before the transport has created slices to track its drain.
+            return Status::NotSupportedTransport(
+                "Prepared batches do not support Ascend heterogeneous RDMA");
+        }
+    }
 
     if (entries.empty()) return Status::OK();
     auto& task_list = batch_desc.task_list;
