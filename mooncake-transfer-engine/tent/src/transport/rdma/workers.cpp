@@ -437,6 +437,7 @@ Status Workers::submit(RdmaSliceList& slice_list, int worker_id) {
     // A worker may finish immediately after queue publication.
     const auto previous =
         worker.inflight_slices.fetch_add(slice_list.num_slices);
+    slice_list.in_queue_ts = getCurrentTimeInNano();
     worker.queues[priority].push(slice_list);
     if (!previous) {
         std::lock_guard<std::mutex> lock(worker.mutex);
@@ -462,8 +463,9 @@ void Workers::submitFromTick(WorkerContext& worker, RdmaSlice* slice) {
     slice_list.first = slice;
     slice_list.num_slices = 1;
     int priority = PRIO_HIGH;
-    if (slice && slice->task) {
-        priority = slice->priority;
+    if (slice) {
+        slice_list.in_queue_ts = slice->in_queue_ts;
+        priority = slice->queue_level;
     }
     // This lane's queue and counter are about to account for the slice, so
     // move the count here before it is visible on the queue. With a shared
@@ -957,7 +959,8 @@ bool Workers::asyncPostSend() {
         if (!pass_ts) pass_ts = getCurrentTimeInNano();
         return pass_ts;
     };
-    for (int prio = PRIO_HIGH; prio < kNumPriorityLevels; ++prio) {
+    int prio = PRIO_HIGH;  // the level `result` came from, once non-empty
+    for (; prio < kNumPriorityLevels; ++prio) {
         if (shared_quota && !shared_quota->canSend(prio)) continue;
         for (auto it = overflow.begin();
              it != overflow.end() &&
@@ -1011,6 +1014,8 @@ bool Workers::asyncPostSend() {
                 slice = next_slice;
                 continue;
             }
+            slice->in_queue_ts = slice_list.in_queue_ts;
+            slice->queue_level = prio;
             bool pending = false;
             if (slice->not_before_ts) {
                 if (slice->not_before_ts > now())
@@ -1278,18 +1283,18 @@ void Workers::promoteTimedOutRequests(WorkerContext& worker) {
             }
         };
 
-        std::vector<uint64_t> enqueue_ts;
-        enqueue_ts.reserve(drained.size());
+        std::vector<uint64_t> in_queue_ts;
+        in_queue_ts.reserve(drained.size());
         for (auto& slice_list : drained) {
             auto* slice = slice_list.first;
-            enqueue_ts.push_back(slice ? slice->enqueue_ts : 0);
+            in_queue_ts.push_back(slice ? slice_list.in_queue_ts : 0);
         }
 
         PromotionDecision decision =
             priority_promotion_per_entry_
-                ? DecidePromotionPerEntry(enqueue_ts, current_ts,
+                ? DecidePromotionPerEntry(in_queue_ts, current_ts,
                                           priority_promotion_timeout_ns_)
-                : DecidePromotionHeadOnly(enqueue_ts, current_ts,
+                : DecidePromotionHeadOnly(in_queue_ts, current_ts,
                                           priority_promotion_timeout_ns_);
 
         if (!decision.promoted_any()) {
@@ -1302,6 +1307,7 @@ void Workers::promoteTimedOutRequests(WorkerContext& worker) {
             if (idx < drained.size()) promote[idx] = true;
         }
         for (size_t i = 0; i < drained.size(); ++i) {
+            if (promote[i]) drained[i].in_queue_ts = getCurrentTimeInNano();
             requeue(promote[i] ? to : from, drained[i]);
         }
         return true;

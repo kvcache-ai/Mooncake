@@ -104,8 +104,10 @@ class RdmaTransportTestPeer {
 
     // The transport config is private; rail settings reach a RailMonitor only
     // through load(conf), so tests must edit it before the first path.
+    // Keeps the value's type: a bool setting does not read back from an int.
+    template <typename T>
     static void setTransportConf(RdmaTransport& transport, const char* key,
-                                 int value) {
+                                 T value) {
         transport.conf_->set(key, value);
     }
 
@@ -459,6 +461,12 @@ class RdmaTransportTestPeer {
     static void expireTimedOutSlices(Workers& workers, WorkerContext& ctx,
                                      uint64_t now_ns) {
         workers.expireTimedOutSlices(ctx, now_ns);
+    }
+    // One promotion pass, without waiting out the 1 ms between passes.
+    static void promoteTimedOutRequests(Workers& workers,
+                                        WorkerContext& worker) {
+        worker.next_promotion_check_ns = 0;
+        workers.promoteTimedOutRequests(worker);
     }
     static uint64_t unpostableEpoch(const Workers& workers) {
         return workers.unpostableEpoch();
@@ -4815,6 +4823,120 @@ TEST_F(RdmaWorkersArbitrationTest, QueueAheadCountsWorkOutsideTheBatch) {
     EXPECT_EQ(slices[0], small);
     EXPECT_EQ(slices[1], big);
     selector_->notePostEnded(kDev, 200'000, kNow);
+}
+
+// A request climbs one priority level per timeout spent on that level, however
+// long ago it was enqueued. Parameter: per-entry or head-only promotion.
+class RdmaWorkersPromotionTest : public ::testing::TestWithParam<bool> {
+   protected:
+    // Far longer than a test run, so only expireWait() can make a wait expire.
+    static constexpr uint64_t kTimeoutNs = 10'000'000'000;
+
+    void SetUp() override {
+        RdmaTransportTestPeer::bindTopology(transport_,
+                                            std::make_shared<Topology>());
+        RdmaTransportTestPeer::setTransportConf(
+            transport_, "transports/rdma/priority_promotion_timeout_us",
+            kTimeoutNs / 1000);
+        RdmaTransportTestPeer::setTransportConf(
+            transport_, "transports/rdma/priority_promotion_per_entry",
+            GetParam());
+        workers_ = RdmaTransportTestPeer::makeWorkers(transport_);
+        RdmaTransportTestPeer::makeWorkerContexts(*workers_, 1,
+                                                  /*accept_submits=*/true);
+
+        slice_.task = &task_;
+        slice_.word = PENDING;
+        slice_.priority = PRIO_LOW;
+        // Overdue by its total age from the start.
+        slice_.enqueue_ts = getCurrentTimeInNano() - kTimeoutNs;
+    }
+
+    void TearDown() override {
+        RdmaTransportTestPeer::destroyWorkerContexts(*workers_);
+    }
+
+    RdmaTransportTestPeer::WorkerContext& lane() {
+        return RdmaTransportTestPeer::workerContext(*workers_, 0);
+    }
+
+    void promote() {
+        RdmaTransportTestPeer::promoteTimedOutRequests(*workers_, lane());
+    }
+
+    // The level the only queued list is on, or -1 if it is on none.
+    int level() {
+        for (int prio = PRIO_HIGH; prio <= PRIO_LOW; ++prio) {
+            auto& queue = lane().queues[prio];
+            if (queue.head.load() != queue.tail.load()) return prio;
+        }
+        return -1;
+    }
+
+    // Backdates the queued list as if it had waited out its current level.
+    void expireWait() {
+        auto& queue = lane().queues[level()];
+        auto list = queue.pop();
+        ASSERT_NE(list.in_queue_ts, 0u);  // 0 would never be promoted
+        list.in_queue_ts = getCurrentTimeInNano() - kTimeoutNs;
+        ASSERT_TRUE(queue.try_push(list));
+    }
+
+    uint64_t queuedSince() {
+        auto& queue = lane().queues[level()];
+        auto list = queue.pop();
+        EXPECT_TRUE(queue.try_push(list));
+        return list.in_queue_ts;
+    }
+
+    // A posting pass pops the slice, finds it not ready and puts it back.
+    void expectRetryKeepsItsPlace() {
+        const int level_before = level();
+        const uint64_t since_before = queuedSince();
+        slice_.not_before_ts = std::numeric_limits<uint64_t>::max();
+        ASSERT_TRUE(RdmaTransportTestPeer::postSend(*workers_, 0));
+        ASSERT_EQ(level(), level_before);
+        EXPECT_EQ(queuedSince(), since_before);
+    }
+
+    RdmaTransport transport_;
+    std::unique_ptr<Workers> workers_;
+    RdmaTask task_;
+    RdmaSlice slice_;
+};
+
+INSTANTIATE_TEST_SUITE_P(HeadOnlyAndPerEntry, RdmaWorkersPromotionTest,
+                         ::testing::Bool());
+
+TEST_P(RdmaWorkersPromotionTest, SubmittedSliceWaitsAFullTimeoutPerLevel) {
+    ASSERT_TRUE(workers_->submit(&slice_).ok());
+    promote();
+    ASSERT_EQ(level(), PRIO_LOW);
+
+    expireWait();
+    promote();
+    ASSERT_EQ(level(), PRIO_MEDIUM);
+    promote();
+    ASSERT_EQ(level(), PRIO_MEDIUM);
+
+    expireWait();
+    promote();
+    EXPECT_EQ(level(), PRIO_HIGH);
+}
+
+TEST_P(RdmaWorkersPromotionTest, RetriedSliceKeepsItsLevelAndWait) {
+    ASSERT_TRUE(workers_->submit(&slice_).ok());
+    expectRetryKeepsItsPlace();
+
+    expireWait();
+    promote();
+    ASSERT_EQ(level(), PRIO_MEDIUM);
+    expectRetryKeepsItsPlace();
+
+    expireWait();
+    promote();
+    ASSERT_EQ(level(), PRIO_HIGH);
+    expectRetryKeepsItsPlace();
 }
 
 // Two RDMA NICs, both reachable from the host buffer, and a Workers whose
