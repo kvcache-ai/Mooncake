@@ -29,7 +29,11 @@ class RuntimeAccelerator {
 
     // Copies the ranges in order; false at the first range that fails.
     // Consecutive device ranges with the same accelerator, device and
-    // direction go out as one CopyBatch().
+    // direction go out as one CopyBatch(). Because CopyBatch() may execute on
+    // a non-blocking device stream without implicit synchronization against
+    // the legacy default stream, callers must synchronize any producer or
+    // consumer device streams touching the source or destination buffers
+    // before calling this overload.
     bool CopyAuto(std::span<const CopyRange> ranges) const;
 
    private:

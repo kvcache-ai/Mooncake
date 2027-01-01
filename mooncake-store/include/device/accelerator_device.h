@@ -62,6 +62,11 @@ class AcceleratorDevice {
                       CopyDirection direction) const = 0;
     // Copies the ranges in order and returns after all of them completed;
     // false if any failed. The default calls Copy() once per range.
+    // Implementations may execute the batch on a non-blocking device stream
+    // that does not implicitly synchronize with the legacy default stream (or
+    // other caller streams); callers must synchronize any producer or consumer
+    // device streams touching the source or destination buffers before
+    // invoking CopyBatch().
     virtual bool CopyBatch(std::span<const CopyRange> ranges,
                            CopyDirection direction) const {
         for (const auto& range : ranges) {
