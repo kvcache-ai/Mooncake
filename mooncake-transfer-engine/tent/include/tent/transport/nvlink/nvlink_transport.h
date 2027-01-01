@@ -43,6 +43,9 @@ struct NVLinkTask {
     volatile size_t transferred_bytes;
     uint64_t target_addr = 0;
     bool is_cuda_ipc;
+    // Held through submission and stream drain, including failed submissions
+    // that may already have enqueued work. TLS only keeps weak references.
+    std::shared_ptr<void> mapping;
     cudaEvent_t completion_event = nullptr;
 };
 
@@ -52,6 +55,7 @@ struct NVLinkSubBatch : public Transport::SubBatch {
     CUDAStreamHandle sync_stream;
     CUDAStreamHandle async_stream;
     int stream_device_id = -1;
+    bool retry_sync_drain = false;
     // Completion events created in startTransfer (one per submit). Destroyed by
     // the destructor (RAII); Slab<T>::deallocate() invokes ~NVLinkSubBatch()
     // before reusing the storage, so this runs on every free.
@@ -109,11 +113,14 @@ class NVLinkTransport : public Transport {
 
     Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
                                        uint64_t target_id, int src_device,
+                                       std::shared_ptr<void> *mapping = nullptr,
                                        bool fixed_address = false);
 
-    void retireMissingLocked(SegmentID peer, const MemorySegmentDesc &segment);
+    void retireMissingLocked(SegmentID peer, const MemorySegmentDesc &segment,
+                             const std::string &publication);
     Status mapVmmLocked(const BufferDesc &buffer, SegmentID peer,
                         bool fixed_address, int device,
+                        const std::string &publication,
                         std::shared_ptr<CudaSharedMemory> &memory);
 
     Status setPeerAccess();
@@ -128,6 +135,12 @@ class NVLinkTransport : public Transport {
     CudaPlatform *platform_;
 
     struct OpenedShmEntry {
+        OpenedShmEntry() = default;
+        OpenedShmEntry(const OpenedShmEntry &) = delete;
+        OpenedShmEntry &operator=(const OpenedShmEntry &) = delete;
+        ~OpenedShmEntry();
+        Status close();
+
         void *shm_addr = nullptr;
         uint64_t length = 0;
         int cuda_id = -1;
@@ -141,20 +154,18 @@ class NVLinkTransport : public Transport {
     // opening device (cuda_id).
     using HashMap = std::unordered_map<
         SegmentID,
-        std::unordered_map<uint64_t, std::unordered_map<int, OpenedShmEntry>>>;
+        std::unordered_map<
+            uint64_t,
+            std::unordered_map<int, std::shared_ptr<OpenedShmEntry>>>>;
 
     // CUDA mapping operations can block. Never hold this mutex across RPC.
     std::mutex relocate_lock_;
     HashMap relocate_map_;
-    // Superseded IPC mappings stay open until uninstall() so copies already
-    // queued on async_stream never hit use-after-unmap.
-    std::unordered_map<SegmentID, std::vector<OpenedShmEntry>>
-        retired_shm_entries_;
-
     struct PeerState {
         std::atomic<uint64_t> generation{0};
-        // Protected by relocate_lock_.
-        std::weak_ptr<const SegmentDesc> snapshot;
+        // Both fields below are protected by relocate_lock_.
+        std::string publication;
+        std::weak_ptr<const SegmentDesc> legacy_snapshot;
     };
     std::unordered_map<SegmentID, std::shared_ptr<PeerState>> peer_states_;
 
@@ -188,15 +199,13 @@ class NVLinkTransport : public Transport {
     struct OpenedVmmEntry {
         std::shared_ptr<CudaSharedMemory> memory;
         std::string exported_handle;
+        std::string publication;
         bool fixed_address;
     };
     using VmmMap =
         std::unordered_map<SegmentID,
                            std::unordered_map<uint64_t, OpenedVmmEntry>>;
     VmmMap vmm_mappings_;
-    // Superseded VMM mappings stay mapped until uninstall() so copies already
-    // queued on async_stream never hit use-after-unmap.
-    std::vector<std::shared_ptr<CudaSharedMemory>> retired_vmm_entries_;
 
     struct RegisteredSegment {
         uint64_t alloc_size = 0;

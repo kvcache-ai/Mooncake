@@ -74,10 +74,10 @@ bool sameSnapshot(const std::weak_ptr<const SegmentDesc>& cached,
     return cur && !cached.owner_before(cur) && !cur.owner_before(cached);
 }
 
-// Two threads can fetch distinct
+// Legacy publishers have no NVLink version. Two threads can fetch distinct
 // copies of the same descriptor. Compare logical ranges too: unregistering a
 // sub-buffer can invalidate a TLS hit without retiring the parent allocation.
-bool samePublishedRanges(const SegmentDesc& a, const SegmentDesc& b) {
+bool sameLegacyRanges(const SegmentDesc& a, const SegmentDesc& b) {
     if (a.machine_id != b.machine_id) return false;
     const auto& lhs = a.getMemory().buffers;
     const auto& rhs = b.getMemory().buffers;
@@ -346,6 +346,15 @@ Status NVLinkTransport::install(std::string& local_segment_name,
     local_topology_ = local_topology;
     conf_ = conf;
     machine_id_ = metadata->segmentManager().getLocal()->machine_id;
+    // Version the segment, leaving the per-buffer pid-fd format compatible
+    // with older importers. updateLocal also advances it on unregister.
+    CHECK_STATUS(
+        metadata_->segmentManager().updateLocal([](SegmentDesc& segment) {
+            if (segment.type == SegmentType::Memory)
+                std::get<MemorySegmentDesc>(segment.detail)
+                    .transport_attrs.try_emplace(NVLINK);
+            return Status::OK();
+        }));
     installed_ = true;
     // Single-copy threshold in KiB. Zero disables the synchronous fast path.
     async_memcpy_threshold_ =
@@ -357,6 +366,23 @@ Status NVLinkTransport::install(std::string& local_segment_name,
     return setPeerAccess();
 }
 
+Status NVLinkTransport::OpenedShmEntry::close() {
+    if (!shm_addr) return Status::OK();
+    int saved = -1;
+    CHECK_CUDA(cudaGetDevice(&saved));
+    if (saved != cuda_id) CHECK_CUDA(cudaSetDevice(cuda_id));
+    auto result = cudaIpcCloseMemHandle(shm_addr);
+    if (result == cudaSuccess) shm_addr = nullptr;
+    if (saved != cuda_id) CHECK_CUDA(cudaSetDevice(saved));
+    CHECK_CUDA(result);
+    return Status::OK();
+}
+
+NVLinkTransport::OpenedShmEntry::~OpenedShmEntry() {
+    auto status = close();
+    if (!status.ok()) LOG(WARNING) << status.ToString();
+}
+
 Status NVLinkTransport::uninstall() {
     if (installed_) {
         std::lock_guard<std::mutex> allocations(allocate_mutex_);
@@ -364,32 +390,35 @@ Status NVLinkTransport::uninstall() {
             return Status::InvalidArgument(
                 "Free GVA allocations before uninstall" LOC_MARK);
         std::lock_guard<std::mutex> guard(relocate_lock_);
-        for (auto& peer : vmm_mappings_)
-            for (auto& entry : peer.second)
-                CHECK_STATUS(entry.second.memory->release());
+        relocate_generation_.fetch_add(1, std::memory_order_release);
+        // Drop cache ownership. A task may still hold a mapping until its
+        // batch drains. Erase closed entries even if a later close fails.
+        for (auto& [peer, regions] : vmm_mappings_) {
+            while (!regions.empty()) {
+                auto it = regions.begin();
+                auto& memory = it->second.memory;
+                if (memory.use_count() == 1) CHECK_STATUS(memory->release());
+                regions.erase(it);
+            }
+        }
         vmm_mappings_.clear();
-        for (auto& memory : retired_vmm_entries_)
-            CHECK_STATUS(memory->release());
-        retired_vmm_entries_.clear();
-        metadata_.reset();
-        for (auto& relocate_map : relocate_map_) {
-            for (auto& by_addr : relocate_map.second) {
-                for (auto& by_dev : by_addr.second) {
-                    CHECK_CUDA(cudaIpcCloseMemHandle(by_dev.second.shm_addr));
+        for (auto& [peer, bases] : relocate_map_) {
+            for (auto& [base, devices] : bases) {
+                while (!devices.empty()) {
+                    auto it = devices.begin();
+                    if (it->second.use_count() == 1) {
+                        auto status = it->second->close();
+                        if (!it->second->shm_addr) devices.erase(it);
+                        if (!status.ok()) return status;
+                    } else {
+                        devices.erase(it);
+                    }
                 }
             }
         }
         relocate_map_.clear();
-        for (auto& retired : retired_shm_entries_) {
-            for (auto& entry : retired.second) {
-                CHECK_CUDA(cudaIpcCloseMemHandle(entry.shm_addr));
-            }
-        }
-        retired_shm_entries_.clear();
         peer_states_.clear();
-        // Invalidate thread-local relocate caches that still alias the
-        // mappings closed above (see relocateSharedMemoryAddress).
-        relocate_generation_.fetch_add(1, std::memory_order_release);
+        metadata_.reset();
         {
             std::lock_guard<std::mutex> lock(register_mutex_);
             registered_base_addrs_.clear();
@@ -435,8 +464,9 @@ Status NVLinkTransport::freeSubBatch(SubBatchRef& batch) {
                     "cleanup" LOC_MARK);
             }
         }
-        const auto sync_err =
-            cudaStreamSynchronize(shm_batch->async_stream.get());
+        auto sync_err = cudaStreamSynchronize(shm_batch->async_stream.get());
+        if (sync_err == cudaSuccess && shm_batch->retry_sync_drain)
+            sync_err = cudaStreamSynchronize(shm_batch->sync_stream.get());
         if (saved_device != shm_batch->stream_device_id &&
             shm_batch->stream_device_id >= 0) {
             const auto restore_err = cudaSetDevice(saved_device);
@@ -528,7 +558,8 @@ Status NVLinkTransport::submitTransferTasks(
             // being routed through whatever device the calling thread happens
             // to be on (issue #4986).
             auto status = relocateSharedMemoryAddress(
-                target_addr, request.length, request.target_id, device_id);
+                target_addr, request.length, request.target_id, device_id,
+                &task.mapping);
             if (!status.ok()) {
                 rollback_tasks();
                 return status;
@@ -605,6 +636,7 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
                                    cudaMemcpyDefault, stream);
         if (err == cudaSuccess) {
             err = cudaStreamSynchronize(stream);
+            batch->retry_sync_drain = err != cudaSuccess;
         }
         if (saved_device >= 0 && saved_device != batch->stream_device_id) {
             cudaSetDevice(saved_device);
@@ -984,11 +1016,9 @@ Status NVLinkTransport::removeMemoryBuffer(BufferDesc& desc) {
     return Status::OK();
 }
 
-Status NVLinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
-                                                    uint64_t length,
-                                                    uint64_t target_id,
-                                                    int src_device,
-                                                    bool fixed_address) {
+Status NVLinkTransport::relocateSharedMemoryAddress(
+    uint64_t& dest_addr, uint64_t length, uint64_t target_id, int src_device,
+    std::shared_ptr<void>* mapping, bool fixed_address) {
     if (length > UINT64_MAX - dest_addr) {
         return Status::InvalidArgument(
             "Requested range overflows address space" LOC_MARK);
@@ -1008,6 +1038,7 @@ Status NVLinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
     struct CachedRange {
         uint64_t addr, length, mapped;
         int device;
+        std::weak_ptr<void> mapping;
     };
     struct PeerCache {
         std::shared_ptr<PeerState> state;
@@ -1044,9 +1075,13 @@ Status NVLinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                 if (range.device != src_device ||
                     !rangeWithin(dest_addr, length, range.addr, range.length))
                     continue;
-                if (state.generation.load(std::memory_order_acquire) !=
-                    generation)
+                auto owner = range.mapping.lock();
+                // Acquire ownership before validating the epoch. A concurrent
+                // retirement after this check cannot invalidate our pointer.
+                if (!owner || state.generation.load(
+                                  std::memory_order_acquire) != generation)
                     break;
+                if (mapping) *mapping = std::move(owner);
                 dest_addr = range.mapped + (dest_addr - range.addr);
                 return Status::OK();
             }
@@ -1086,14 +1121,18 @@ Status NVLinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
         if (generation != state.generation.load(std::memory_order_relaxed) ||
             (target_id == LOCAL_SEGMENT_ID && pin != manager.getLocal()))
             continue;
-        bool changed = false;
-        if (!known || !sameSnapshot(peer.snapshot, pin)) {
-            auto prior = state.snapshot.lock();
-            changed = !prior || !samePublishedRanges(*prior, *pin);
-            state.snapshot = pin;
+        const auto* version = pin->getMemory().getTransportAttrs(NVLINK);
+        const std::string publication = version ? *version : "";
+        bool changed = !generation || state.publication != publication;
+        if (publication.empty() &&
+            (!known || !sameSnapshot(peer.snapshot, pin))) {
+            auto prior = state.legacy_snapshot.lock();
+            changed |= !prior || !sameLegacyRanges(*prior, *pin);
+            state.legacy_snapshot = pin;
         }
         if (changed) {
-            retireMissingLocked(target_id, pin->getMemory());
+            retireMissingLocked(target_id, pin->getMemory(), publication);
+            state.publication = publication;
             state.generation.fetch_add(1, std::memory_order_release);
         }
         peer.generation = state.generation.load(std::memory_order_relaxed);
@@ -1102,6 +1141,7 @@ Status NVLinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
             peer.ranges.clear();
         }
         CHECK_STATUS(lookup);
+        std::shared_ptr<void> owner;
         uint64_t mapped = 0;
         if (kind == NvlinkAttrKind::kVmm) {
             if (fixed_address && dest_addr != buffer->addr)
@@ -1112,53 +1152,42 @@ Status NVLinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                     "NVLink requires a same-host peer" LOC_MARK);
             std::shared_ptr<CudaSharedMemory> memory;
             CHECK_STATUS(mapVmmLocked(*buffer, target_id, fixed_address,
-                                      src_device, memory));
+                                      src_device, publication, memory));
             mapped = memory->address();
+            owner = std::move(memory);
         } else {
             auto& bases = relocate_map_[target_id];
             auto base = bases.find(ipc.base_ptr);
-            OpenedShmEntry entry{};
+            std::shared_ptr<OpenedShmEntry> entry;
             if (base != bases.end()) {
                 auto dev = base->second.find(src_device);
                 if (dev != base->second.end()) entry = dev->second;
             }
-            if (!entry.shm_addr) {
-                // A handle may be legitimately published again. Reuse its
-                // retired mapping only after validating this snapshot.
-                auto& retired = retired_shm_entries_[target_id];
-                auto prior = std::find_if(
-                    retired.begin(), retired.end(),
-                    [&](const OpenedShmEntry& candidate) {
-                        return candidate.cuda_id == src_device &&
-                               candidate.length == ipc.alloc_size &&
-                               sameIpcHandle(candidate.handle, ipc.handle);
-                    });
-                if (prior != retired.end()) {
-                    entry = *prior;
-                    retired.erase(prior);
-                } else {
-                    entry.cuda_id = src_device;
-                    entry.length = ipc.alloc_size;
-                    entry.handle = ipc.handle;
-                    int saved = -1;
-                    CHECK_CUDA(cudaGetDevice(&saved));
-                    if (saved != src_device)
-                        CHECK_CUDA(cudaSetDevice(src_device));
-                    auto result =
-                        cudaIpcOpenMemHandle(&entry.shm_addr, ipc.handle,
-                                             cudaIpcMemLazyEnablePeerAccess);
-                    if (saved != src_device) cudaSetDevice(saved);
-                    CHECK_CUDA(result);
-                }
+            if (!entry) {
+                entry = std::make_shared<OpenedShmEntry>();
+                entry->cuda_id = src_device;
+                entry->length = ipc.alloc_size;
+                entry->handle = ipc.handle;
+                int saved = -1;
+                CHECK_CUDA(cudaGetDevice(&saved));
+                if (saved != src_device) CHECK_CUDA(cudaSetDevice(src_device));
+                void* addr = nullptr;
+                auto result = cudaIpcOpenMemHandle(
+                    &addr, ipc.handle, cudaIpcMemLazyEnablePeerAccess);
+                if (result == cudaSuccess) entry->shm_addr = addr;
+                if (saved != src_device) CHECK_CUDA(cudaSetDevice(saved));
+                CHECK_CUDA(result);
                 bases[ipc.base_ptr][src_device] = entry;
             }
-            mapped = reinterpret_cast<uint64_t>(entry.shm_addr) +
+            mapped = reinterpret_cast<uint64_t>(entry->shm_addr) +
                      (buffer->addr - ipc.base_ptr);
+            owner = std::move(entry);
         }
 
         if (!fixed_address)
             peer.ranges.push_back(
-                {buffer->addr, buffer->length, mapped, src_device});
+                {buffer->addr, buffer->length, mapped, src_device, owner});
+        if (mapping) *mapping = std::move(owner);
         dest_addr = mapped + (dest_addr - buffer->addr);
         return Status::OK();
     }
@@ -1204,7 +1233,8 @@ Status NVLinkTransport::freeLocalMemory(void* addr, size_t size) {
 }
 
 void NVLinkTransport::retireMissingLocked(SegmentID peer,
-                                          const MemorySegmentDesc& segment) {
+                                          const MemorySegmentDesc& segment,
+                                          const std::string& publication) {
     auto ipc = relocate_map_.find(peer);
     auto vmm = vmm_mappings_.find(peer);
     if (ipc == relocate_map_.end() && vmm == vmm_mappings_.end()) return;
@@ -1220,38 +1250,33 @@ void NVLinkTransport::retireMissingLocked(SegmentID peer,
             auto base = ipc->second.find(attr.base_ptr);
             if (base == ipc->second.end() || base->second.empty()) continue;
             const auto& entry = base->second.begin()->second;
-            if (entry.length == attr.alloc_size &&
-                sameIpcHandle(entry.handle, attr.handle))
+            if (entry->length == attr.alloc_size &&
+                sameIpcHandle(entry->handle, attr.handle))
                 live_ipc.insert(attr.base_ptr);
         } else if (kind == NvlinkAttrKind::kVmm && vmm != vmm_mappings_.end()) {
             auto region = vmm->second.find(buffer.addr);
             if (region == vmm->second.end()) continue;
             const auto& entry = region->second;
-            if (entry.exported_handle == buffer.transport_attrs.at(NVLINK) &&
+            if (entry.publication == publication &&
+                entry.exported_handle == buffer.transport_attrs.at(NVLINK) &&
                 entry.memory->size() == buffer.length)
                 live_vmm.insert(buffer.addr);
         }
     }
     if (ipc != relocate_map_.end())
         std::erase_if(ipc->second, [&](const auto& pair) {
-            if (live_ipc.count(pair.first)) return false;
-            for (const auto& [device, entry] : pair.second)
-                retired_shm_entries_[peer].push_back(entry);
-            return true;
+            return !live_ipc.count(pair.first);
         });
     if (vmm != vmm_mappings_.end())
         std::erase_if(vmm->second, [&](const auto& pair) {
             // Explicit GVA mappings belong to the caller until unmap.
-            if (pair.second.fixed_address || live_vmm.count(pair.first))
-                return false;
-            retired_vmm_entries_.push_back(pair.second.memory);
-            return true;
+            return !pair.second.fixed_address && !live_vmm.count(pair.first);
         });
 }
 
 Status NVLinkTransport::mapVmmLocked(
     const BufferDesc& buffer, SegmentID peer, bool fixed_address, int device,
-    std::shared_ptr<CudaSharedMemory>& memory) {
+    const std::string& publication, std::shared_ptr<CudaSharedMemory>& memory) {
     const auto& exported = buffer.transport_attrs.at(NVLINK);
     std::vector<CUmemAccessDesc> access{CudaSharedMemory::deviceAccess(device)};
     auto& regions = vmm_mappings_[peer];
@@ -1274,8 +1299,8 @@ Status NVLinkTransport::mapVmmLocked(
         &imported));
     CHECK_STATUS(imported->map(access, fixed_address ? buffer.addr : 0));
     memory = std::move(imported);
-    regions.emplace(buffer.addr,
-                    OpenedVmmEntry{memory, exported, fixed_address});
+    regions.emplace(buffer.addr, OpenedVmmEntry{memory, exported, publication,
+                                                fixed_address});
     return Status::OK();
 }
 
@@ -1286,7 +1311,7 @@ Status NVLinkTransport::mapRemoteMemory(SegmentID peer, void* address,
     uint64_t value = (uint64_t)address;
     if (!installed_ || !value || !size)
         return Status::InvalidArgument("Invalid VMM range" LOC_MARK);
-    return relocateSharedMemoryAddress(value, size, peer, -1, true);
+    return relocateSharedMemoryAddress(value, size, peer, -1, nullptr, true);
 }
 
 Status NVLinkTransport::unmapRemoteMemory(SegmentID peer, void* address) {
@@ -1297,7 +1322,8 @@ Status NVLinkTransport::unmapRemoteMemory(SegmentID peer, void* address) {
         return Status::InvalidArgument("VMM mapping does not exist" LOC_MARK);
     auto region = remote->second.find((uint64_t)address);
     peer_states_.at(peer)->generation.fetch_add(1, std::memory_order_release);
-    CHECK_STATUS(region->second.memory->release());
+    if (region->second.memory.use_count() == 1)
+        CHECK_STATUS(region->second.memory->release());
     remote->second.erase(region);
     if (remote->second.empty()) vmm_mappings_.erase(remote);
     return Status::OK();
