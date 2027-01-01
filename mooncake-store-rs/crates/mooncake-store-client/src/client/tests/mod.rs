@@ -1,4 +1,16 @@
+use super::{
+    cold_tier, refresh_cold_tier_device_cache, AllocationIdentity, AllocationLifecycleOwnerMode,
+    AllocationReleaseRequest, BatchPutItem, CasResult, ClockEntryId, ColdRestoreFlightKey,
+    ColdRestoreFlightRegistration, ColdRestoreIoTracker, ColdRestoreSingleflight,
+    ExplicitMigrationMode, ExplicitMigrationPlan, PendingAllocation, PendingDelete,
+    PendingPublication, ReplicaReadSelector, ReplicaTier, RestorePromotionKey,
+    RestorePromotionPushOutcome, RestorePromotionQueue, RestorePromotionTask, Result, RouteState,
+    StorageRuntimeReservationRequest, ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY,
+    DEFAULT_PENDING_DELETE_GC_BATCH, PENDING_DELETE_MAX_ENTRIES,
+};
+use mooncake_store_core::RouteStore;
 use mooncake_store_lifecycle::NodeLifecycle;
+use mooncake_store_route::policy::effective_route_policy;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::fs;
@@ -12,14 +24,14 @@ use mooncake_store_core::{
     AllocationRouteIdentity, AllocationRouteReference, ClientEndpointSet, ClientEpoch, ClientLease,
     ClientLifecycleState, ClientRuntimeId, ClientStableId, CompatibilityDescriptor, HandoffKind,
     HandoffPlan, LogicalObjectId, MetadataBackend, NamespaceScope, ObjectKey, ObjectRoute,
-    ReplicaRoute, RouteCasRequest, RouteDirectory, RoutePolicy, RoutePolicyDomain,
-    RouteReplicaReference, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    SegmentReservation, SegmentTargetChunk, StoreError, TenantBandwidthShapingPolicy,
-    TenantExecutionFairnessPolicy, TenantObjectAccounting, TenantPlacementPolicy, TenantPolicy,
-    TenantPolicyScope, TenantPolicySpec, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
-    TenantQuotaPolicy, TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaState,
-    TenantRoutePolicy,
+    ReplicaRoute, RoutePolicy, RoutePolicyDomain, RouteUpdate as RouteCasRequest, RouteVersion,
+    SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentReservation,
+    SegmentTargetChunk, StoreError, TenantBandwidthShapingPolicy, TenantExecutionFairnessPolicy,
+    TenantObjectAccounting, TenantPlacementPolicy, TenantPolicy, TenantPolicyScope,
+    TenantPolicySpec, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaPolicy,
+    TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaState, TenantRoutePolicy,
 };
+use mooncake_store_route::{RouteDirectory, RouteReplicaReference};
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_rs_transport::{Opcode, TransferPacingMode};
 use parking_lot::Mutex;
@@ -27,12 +39,12 @@ use parking_lot::Mutex;
 use super::{
     align_up_u64, backend_store_cold_payload_batch, bootstrap_route_policy,
     cached_live_client_snapshot, compatibility_matches, control_bind_host, copy_into_region,
-    decode_backend_payload, effective_route_policy, encode_backend_component,
-    encode_backend_payload, flatten_slices, now_ms, payload_checksum, record_success_metric,
-    refresh_live_client_cache, restore_payload_from_cold_backing, route_topk_from_tenant_spec,
-    run_bounded_parallel_jobs, scatter_into_buffers, shared_cold_tier_device_cache,
-    shared_suspect_runtime_cache, stable_debug_log_sample, startup_prewarm_delay, AllocationSpan,
-    ColdObjectRead, ColdObjectWrite, ColdTierBackendResolver, ColdTierKind, ColdTierOffloadMode,
+    decode_backend_payload, encode_backend_component, encode_backend_payload, flatten_slices,
+    now_ms, payload_checksum, record_success_metric, refresh_live_client_cache,
+    restore_payload_from_cold_backing, route_topk_from_tenant_spec, run_bounded_parallel_jobs,
+    scatter_into_buffers, shared_cold_tier_device_cache, shared_suspect_runtime_cache,
+    stable_debug_log_sample, startup_prewarm_delay, AllocationSpan, ColdObjectRead,
+    ColdObjectWrite, ColdTierBackendResolver, ColdTierKind, ColdTierOffloadMode,
     ColdTierOffloadPriorityConfig, ColdTierRateLimitConfig, ColdTierTargetConfig,
     ColdTierWatermarkConfig, DeletePendingEntry, LiveClientCache, LocalAllocatorAdapter,
     LocalAllocatorState, LocalAuthorityAdapter, LocalDirPersistentStorageBackend,
@@ -827,6 +839,42 @@ impl BlockingCasMetadataBackend {
     }
 }
 
+impl RouteStore for RecoverableMetadataBackend {
+    fn compare_exchange(
+        &self,
+        key: &ObjectKey,
+        expected: Option<mooncake_store_core::RouteVersion>,
+        next: Option<&mooncake_store_core::ObjectRoute>,
+    ) -> mooncake_store_core::Result<mooncake_store_core::RouteWriteResult> {
+        self.inner.compare_exchange(key, expected, next)
+    }
+
+    fn get_object_route(
+        &self,
+        key: &ObjectKey,
+    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
+        if self
+            .state
+            .lock()
+            .expect("recoverable metadata state lock should succeed")
+            .failed_route_reads
+            .contains(key)
+        {
+            return Err(StoreError::Metadata(format!(
+                "simulated route read outage for {}",
+                key.0
+            )));
+        }
+        self.inner.get_object_route(key)
+    }
+
+    fn list_object_routes(
+        &self,
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
+        self.inner.list_object_routes()
+    }
+}
+
 impl MetadataBackend for RecoverableMetadataBackend {
     fn put_cold_tier_device_if_absent(
         &self,
@@ -1009,41 +1057,6 @@ impl MetadataBackend for RecoverableMetadataBackend {
         self.inner.update_segment_state(owner, segment, next)
     }
 
-    fn get_object_route(
-        &self,
-        key: &ObjectKey,
-    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
-        if self
-            .state
-            .lock()
-            .expect("recoverable metadata state lock should succeed")
-            .failed_route_reads
-            .contains(key)
-        {
-            return Err(StoreError::Metadata(format!(
-                "simulated route read outage for {}",
-                key.0
-            )));
-        }
-        self.inner.get_object_route(key)
-    }
-
-    fn list_object_routes(
-        &self,
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
-        self.inner.list_object_routes()
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<mooncake_store_core::RouteVersion>,
-        next: Option<&mooncake_store_core::ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
-        self.inner
-            .compare_and_swap_object_route(key, expected, next)
-    }
-
     fn get_route_policy(
         &self,
         domain: &RoutePolicyDomain,
@@ -1202,6 +1215,36 @@ impl MetadataBackend for RecoverableMetadataBackend {
     }
 }
 
+impl RouteStore for NoHotPathMetadataBackend {
+    fn compare_exchange(
+        &self,
+        _key: &ObjectKey,
+        _expected: Option<mooncake_store_core::RouteVersion>,
+        _next: Option<&mooncake_store_core::ObjectRoute>,
+    ) -> mooncake_store_core::Result<mooncake_store_core::RouteWriteResult> {
+        Err(StoreError::Unsupported(
+            "metadata route hot path is disabled in this test".to_string(),
+        ))
+    }
+
+    fn get_object_route(
+        &self,
+        _key: &ObjectKey,
+    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
+        Err(StoreError::Unsupported(
+            "metadata route hot path is disabled in this test".to_string(),
+        ))
+    }
+
+    fn list_object_routes(
+        &self,
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
+        Err(StoreError::Unsupported(
+            "metadata route listing hot path is disabled in this test".to_string(),
+        ))
+    }
+}
+
 impl MetadataBackend for NoHotPathMetadataBackend {
     fn route_namespace(&self) -> String {
         self.inner.route_namespace()
@@ -1288,34 +1331,6 @@ impl MetadataBackend for NoHotPathMetadataBackend {
         next: SegmentLifecycleState,
     ) -> mooncake_store_core::Result<()> {
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn get_object_route(
-        &self,
-        _key: &ObjectKey,
-    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
-        Err(StoreError::Unsupported(
-            "metadata route hot path is disabled in this test".to_string(),
-        ))
-    }
-
-    fn list_object_routes(
-        &self,
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
-        Err(StoreError::Unsupported(
-            "metadata route listing hot path is disabled in this test".to_string(),
-        ))
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        _key: &ObjectKey,
-        _expected: Option<mooncake_store_core::RouteVersion>,
-        _next: Option<&mooncake_store_core::ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
-        Err(StoreError::Unsupported(
-            "metadata route hot path is disabled in this test".to_string(),
-        ))
     }
 
     fn get_route_policy(
@@ -1465,6 +1480,32 @@ impl MetadataBackend for NoHotPathMetadataBackend {
     }
 }
 
+impl RouteStore for HotPathBlockedMetadataBackend {
+    fn compare_exchange(
+        &self,
+        key: &ObjectKey,
+        expected: Option<mooncake_store_core::RouteVersion>,
+        next: Option<&mooncake_store_core::ObjectRoute>,
+    ) -> mooncake_store_core::Result<mooncake_store_core::RouteWriteResult> {
+        self.hot_path_error("compare_and_swap_object_route")?;
+        self.inner.compare_exchange(key, expected, next)
+    }
+
+    fn get_object_route(
+        &self,
+        key: &ObjectKey,
+    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
+        self.hot_path_error("get_object_route")?;
+        self.inner.get_object_route(key)
+    }
+
+    fn list_object_routes(
+        &self,
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
+        self.inner.list_object_routes()
+    }
+}
+
 impl MetadataBackend for HotPathBlockedMetadataBackend {
     fn route_namespace(&self) -> String {
         self.inner.route_namespace()
@@ -1529,31 +1570,6 @@ impl MetadataBackend for HotPathBlockedMetadataBackend {
         next: SegmentLifecycleState,
     ) -> mooncake_store_core::Result<()> {
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn get_object_route(
-        &self,
-        key: &ObjectKey,
-    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
-        self.hot_path_error("get_object_route")?;
-        self.inner.get_object_route(key)
-    }
-
-    fn list_object_routes(
-        &self,
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
-        self.inner.list_object_routes()
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<mooncake_store_core::RouteVersion>,
-        next: Option<&mooncake_store_core::ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
-        self.hot_path_error("compare_and_swap_object_route")?;
-        self.inner
-            .compare_and_swap_object_route(key, expected, next)
     }
 
     fn get_route_policy(
@@ -1703,6 +1719,50 @@ impl MetadataBackend for HotPathBlockedMetadataBackend {
     }
 }
 
+impl RouteStore for CountingMetadataBackend {
+    fn compare_exchange(
+        &self,
+        key: &ObjectKey,
+        expected: Option<mooncake_store_core::RouteVersion>,
+        next: Option<&mooncake_store_core::ObjectRoute>,
+    ) -> mooncake_store_core::Result<mooncake_store_core::RouteWriteResult> {
+        self.inner.compare_exchange(key, expected, next)
+    }
+
+    fn get_object_route(
+        &self,
+        key: &ObjectKey,
+    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
+        self.get_object_route_calls.fetch_add(1, Ordering::Relaxed);
+        let hook = {
+            let mut pending = self.before_route_read.lock();
+            if pending.as_ref().is_some_and(|(target, _)| target == key) {
+                pending.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+        self.inner.get_object_route(key)
+    }
+
+    fn get_object_routes(
+        &self,
+        keys: &[ObjectKey],
+    ) -> mooncake_store_core::Result<Vec<Option<ObjectRoute>>> {
+        self.get_object_routes_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_object_routes(keys)
+    }
+
+    fn list_object_routes(
+        &self,
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
+        self.inner.list_object_routes()
+    }
+}
+
 impl MetadataBackend for CountingMetadataBackend {
     fn route_namespace(&self) -> String {
         self.inner.route_namespace()
@@ -1786,49 +1846,6 @@ impl MetadataBackend for CountingMetadataBackend {
         next: SegmentLifecycleState,
     ) -> mooncake_store_core::Result<()> {
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn get_object_route(
-        &self,
-        key: &ObjectKey,
-    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
-        self.get_object_route_calls.fetch_add(1, Ordering::Relaxed);
-        let hook = {
-            let mut pending = self.before_route_read.lock();
-            if pending.as_ref().is_some_and(|(target, _)| target == key) {
-                pending.take()
-            } else {
-                None
-            }
-        };
-        if let Some((_, hook)) = hook {
-            hook();
-        }
-        self.inner.get_object_route(key)
-    }
-
-    fn get_object_routes(
-        &self,
-        keys: &[ObjectKey],
-    ) -> mooncake_store_core::Result<Vec<Option<ObjectRoute>>> {
-        self.get_object_routes_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.get_object_routes(keys)
-    }
-
-    fn list_object_routes(
-        &self,
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
-        self.inner.list_object_routes()
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<mooncake_store_core::RouteVersion>,
-        next: Option<&mooncake_store_core::ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
-        self.inner
-            .compare_and_swap_object_route(key, expected, next)
     }
 
     fn get_route_policy(
@@ -2064,7 +2081,7 @@ impl RouteDirectory for CountingRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         self.single_cas_calls.fetch_add(1, Ordering::Relaxed);
         self.inner
             .compare_and_swap_object_route(observer, key, expected, next)
@@ -2074,8 +2091,7 @@ impl RouteDirectory for CountingRouteDirectory {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<mooncake_store_core::CasResult>>>
-    {
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
         self.batch_cas_calls.fetch_add(1, Ordering::Relaxed);
         self.max_cas_batch_size
             .fetch_max(requests.len(), Ordering::Relaxed);
@@ -2232,10 +2248,10 @@ impl RouteDirectory for EmptyConflictRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         if *key == self.conflict_key {
             self.conflicted.store(true, Ordering::Relaxed);
-            return Ok(mooncake_store_core::CasResult {
+            return Ok(CasResult {
                 applied: false,
                 current: None,
                 delete_version: None,
@@ -2250,8 +2266,7 @@ impl RouteDirectory for EmptyConflictRouteDirectory {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<mooncake_store_core::CasResult>>>
-    {
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
         if requests
             .iter()
             .any(|request| request.key == self.conflict_key)
@@ -2261,7 +2276,7 @@ impl RouteDirectory for EmptyConflictRouteDirectory {
                 .iter()
                 .map(|request| {
                     if request.key == self.conflict_key {
-                        Ok(mooncake_store_core::CasResult {
+                        Ok(CasResult {
                             applied: false,
                             current: None,
                             delete_version: None,
@@ -2320,6 +2335,30 @@ impl RouteDirectory for EmptyConflictRouteDirectory {
 
     fn metadata(&self) -> &dyn MetadataBackend {
         self.inner.metadata()
+    }
+}
+
+impl RouteStore for FinalizeFailureMetadataBackend {
+    fn compare_exchange(
+        &self,
+        key: &ObjectKey,
+        expected: Option<mooncake_store_core::RouteVersion>,
+        next: Option<&mooncake_store_core::ObjectRoute>,
+    ) -> mooncake_store_core::Result<mooncake_store_core::RouteWriteResult> {
+        self.inner.compare_exchange(key, expected, next)
+    }
+
+    fn get_object_route(
+        &self,
+        key: &ObjectKey,
+    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
+        self.inner.get_object_route(key)
+    }
+
+    fn list_object_routes(
+        &self,
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
+        self.inner.list_object_routes()
     }
 }
 
@@ -2399,29 +2438,6 @@ impl MetadataBackend for FinalizeFailureMetadataBackend {
         next: SegmentLifecycleState,
     ) -> mooncake_store_core::Result<()> {
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn get_object_route(
-        &self,
-        key: &ObjectKey,
-    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
-        self.inner.get_object_route(key)
-    }
-
-    fn list_object_routes(
-        &self,
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
-        self.inner.list_object_routes()
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<mooncake_store_core::RouteVersion>,
-        next: Option<&mooncake_store_core::ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
-        self.inner
-            .compare_and_swap_object_route(key, expected, next)
     }
 
     fn get_route_policy(
@@ -2572,6 +2588,87 @@ impl MetadataBackend for FinalizeFailureMetadataBackend {
     }
 }
 
+impl RouteStore for BlockingCasMetadataBackend {
+    fn compare_exchange(
+        &self,
+        key: &ObjectKey,
+        expected: Option<mooncake_store_core::RouteVersion>,
+        next: Option<&mooncake_store_core::ObjectRoute>,
+    ) -> mooncake_store_core::Result<mooncake_store_core::RouteWriteResult> {
+        if *key == self.block_key {
+            let (lock, condvar) = &*self.gate;
+            let mut state = lock.lock().expect("blocking CAS gate lock should succeed");
+            if state.armed && !state.blocked_once {
+                state.entered = true;
+                state.blocked_count += 1;
+                condvar.notify_all();
+                while !state.released {
+                    state = condvar
+                        .wait(state)
+                        .expect("blocking CAS gate wait should succeed");
+                }
+                state.blocked_once = true;
+                state.armed = false;
+            }
+        }
+        if self
+            .empty_conflict_key
+            .as_ref()
+            .is_some_and(|conflict_key| conflict_key == key)
+        {
+            return Ok(mooncake_store_core::RouteWriteResult {
+                applied: false,
+                current: None,
+            });
+        }
+        let should_error = self
+            .error_key
+            .lock()
+            .expect("blocking CAS error key lock should succeed")
+            .as_ref()
+            .is_some_and(|error_key| error_key == key);
+        if should_error {
+            let remaining = self.error_cas_failures_remaining.load(Ordering::SeqCst);
+            if remaining == usize::MAX || {
+                // Keep fetch_update for compatibility with Rust versions before 1.95.
+                #[allow(deprecated)]
+                let update_result = self.error_cas_failures_remaining.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |current| current.checked_sub(1),
+                );
+                update_result.is_ok()
+            } {
+                return Err(StoreError::Metadata(format!(
+                    "injected CAS error for {}",
+                    key.0
+                )));
+            }
+        }
+        let result = self.inner.compare_exchange(key, expected, next)?;
+        if self.omit_current_on_conflict.load(Ordering::Relaxed) && !result.applied {
+            return Ok(mooncake_store_core::RouteWriteResult {
+                applied: false,
+                current: None,
+            });
+        }
+        Ok(result)
+    }
+
+    fn get_object_route(
+        &self,
+        key: &ObjectKey,
+    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
+        self.inner.get_object_route(key)
+    }
+
+    fn list_object_routes(
+        &self,
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
+        self.inner.list_object_routes()
+    }
+}
+
 impl MetadataBackend for BlockingCasMetadataBackend {
     fn put_cold_tier_device_if_absent(
         &self,
@@ -2680,91 +2777,6 @@ impl MetadataBackend for BlockingCasMetadataBackend {
         next: SegmentLifecycleState,
     ) -> mooncake_store_core::Result<()> {
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn get_object_route(
-        &self,
-        key: &ObjectKey,
-    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
-        self.inner.get_object_route(key)
-    }
-
-    fn list_object_routes(
-        &self,
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
-        self.inner.list_object_routes()
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<mooncake_store_core::RouteVersion>,
-        next: Option<&mooncake_store_core::ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
-        if *key == self.block_key {
-            let (lock, condvar) = &*self.gate;
-            let mut state = lock.lock().expect("blocking CAS gate lock should succeed");
-            if state.armed && !state.blocked_once {
-                state.entered = true;
-                state.blocked_count += 1;
-                condvar.notify_all();
-                while !state.released {
-                    state = condvar
-                        .wait(state)
-                        .expect("blocking CAS gate wait should succeed");
-                }
-                state.blocked_once = true;
-                state.armed = false;
-            }
-        }
-        if self
-            .empty_conflict_key
-            .as_ref()
-            .is_some_and(|conflict_key| conflict_key == key)
-        {
-            return Ok(mooncake_store_core::CasResult {
-                applied: false,
-                current: None,
-                delete_version: None,
-                version_floor: None,
-            });
-        }
-        let should_error = self
-            .error_key
-            .lock()
-            .expect("blocking CAS error key lock should succeed")
-            .as_ref()
-            .is_some_and(|error_key| error_key == key);
-        if should_error {
-            let remaining = self.error_cas_failures_remaining.load(Ordering::SeqCst);
-            if remaining == usize::MAX || {
-                // Keep fetch_update for compatibility with Rust versions before 1.95.
-                #[allow(deprecated)]
-                let update_result = self.error_cas_failures_remaining.fetch_update(
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                    |current| current.checked_sub(1),
-                );
-                update_result.is_ok()
-            } {
-                return Err(StoreError::Metadata(format!(
-                    "injected CAS error for {}",
-                    key.0
-                )));
-            }
-        }
-        let result = self
-            .inner
-            .compare_and_swap_object_route(key, expected, next)?;
-        if self.omit_current_on_conflict.load(Ordering::Relaxed) && !result.applied {
-            return Ok(mooncake_store_core::CasResult {
-                applied: false,
-                current: None,
-                delete_version: None,
-                version_floor: None,
-            });
-        }
-        Ok(result)
     }
 
     fn get_route_policy(
@@ -3107,9 +3119,6 @@ fn wait_for_route_replica_on_owner(
     }
 }
 
-include!("cold_tier_restore_flow_tests.rs");
-include!("nof_runtime_tests.rs");
-
 fn test_storage_owner_state(
     runtime: &ClientRuntimeId,
     allocator: Arc<Mutex<LocalAllocatorState>>,
@@ -3131,11 +3140,13 @@ fn test_storage_owner_state(
             delete_marker_budget_bytes: 64 * 1024 * 1024,
         },
         metadata.clone(),
+        Some(metadata.clone()),
         &lease,
         control_client.clone(),
         live_client_cache.clone(),
         SharedSuspectRuntimeCache::default(),
-    );
+    )
+    .unwrap();
     Arc::new(StorageOwnerState::new(
         runtime.clone(),
         mooncake_store_route::RouteOperations::new(route_directory, lease),
@@ -3149,6 +3160,7 @@ fn test_storage_owner_state(
                 1,
                 runtime.clone(),
                 metadata.clone(),
+                None,
                 live_client_cache,
                 String::new(),
             )
@@ -3168,10 +3180,11 @@ fn test_storage_owner_state_with_route_directory(
     route_directory: Arc<dyn RouteDirectory>,
     offload_priority: ColdTierOffloadPriorityConfig,
 ) -> Arc<StorageOwnerState> {
+    let owner_metadata = client.helpers.storage_owner_test_backend();
     Arc::new(StorageOwnerState::new(
         client.runtime_id().clone(),
         mooncake_store_route::RouteOperations::new(route_directory, client.lease.clone()),
-        client.metadata.clone(),
+        owner_metadata.clone(),
         client.allocator.clone(),
         client.state.clone(),
         StorageOwnerColdTierConfig {
@@ -3180,7 +3193,8 @@ fn test_storage_owner_state_with_route_directory(
                 Vec::new(),
                 1,
                 client.runtime_id().clone(),
-                client.metadata.clone(),
+                owner_metadata.clone(),
+                None,
                 client.live_client_cache.clone(),
                 String::new(),
             )
@@ -3835,7 +3849,7 @@ fn remove_retries_after_route_delete_conflict_with_fresher_current() {
     route_v2.replicas[0].owner = successor_runtime;
     route_v2.replicas[0].segment_name = SegmentName::new("delete-conflict-writer-successor");
     let cas = inner
-        .compare_and_swap_object_route(&route_v1.key, Some(route_v1.version), Some(&route_v2))
+        .compare_exchange(&route_v1.key, Some(route_v1.version), Some(&route_v2))
         .expect("concurrent route update should succeed");
     assert!(
         cas.applied,
@@ -3926,7 +3940,7 @@ fn batch_remove_retries_after_route_delete_conflict_with_fresher_current() {
     route_v2.replicas[0].owner = successor_runtime;
     route_v2.replicas[0].segment_name = SegmentName::new("batch-delete-conflict-writer-successor");
     let cas = inner
-        .compare_and_swap_object_route(&route_v1.key, Some(route_v1.version), Some(&route_v2))
+        .compare_exchange(&route_v1.key, Some(route_v1.version), Some(&route_v2))
         .expect("concurrent route update should succeed");
     assert!(
         cas.applied,
@@ -4015,7 +4029,7 @@ fn remove_retries_after_route_delete_conflict_with_standby_promotion_successor_c
     route_v2.replicas[0].owner = successor_runtime;
     route_v2.replicas[0].segment_name = SegmentName::new("standby-promotion-writer-successor");
     let cas = inner
-        .compare_and_swap_object_route(&route_v1.key, Some(route_v1.version), Some(&route_v2))
+        .compare_exchange(&route_v1.key, Some(route_v1.version), Some(&route_v2))
         .expect("concurrent route update should succeed");
     assert!(
         cas.applied,
@@ -4093,7 +4107,7 @@ fn remove_force_true_keeps_conflict_for_fresher_rewrite_route() {
     route_v2.replicas[0].offset = Some(route_v1.replicas[0].offset.unwrap_or_default() + 4096);
     route_v2.replicas[0].segment_offset = route_v1.replicas[0].segment_offset + 4096;
     let cas = inner
-        .compare_and_swap_object_route(&route_v1.key, Some(route_v1.version), Some(&route_v2))
+        .compare_exchange(&route_v1.key, Some(route_v1.version), Some(&route_v2))
         .expect("concurrent same-payload rewrite route update should succeed");
     assert!(
         cas.applied,
@@ -4201,7 +4215,7 @@ fn remove_retries_after_route_delete_conflict_with_partial_multi_replica_handoff
     };
     mooncake_store_core::apply_route_identity(&mut route_v1, &object_id);
     let published = inner
-        .compare_and_swap_object_route(&route_v1.key, None, Some(&route_v1))
+        .compare_exchange(&route_v1.key, None, Some(&route_v1))
         .expect("seed route publish should succeed");
     assert!(published.applied, "seed route should publish");
 
@@ -4234,7 +4248,7 @@ fn remove_retries_after_route_delete_conflict_with_partial_multi_replica_handoff
     route_v2.replicas[0].offset = Some(4096);
     route_v2.replicas[0].segment_offset = 512;
     let cas = inner
-        .compare_and_swap_object_route(&route_v1.key, Some(route_v1.version), Some(&route_v2))
+        .compare_exchange(&route_v1.key, Some(route_v1.version), Some(&route_v2))
         .expect("concurrent partial multi-replica route update should succeed");
     assert!(
         cas.applied,
@@ -4449,7 +4463,10 @@ fn observability_metrics_render_fast_batch_put_stages() {
     let metrics = render_prometheus_metrics();
     assert!(metrics.contains("operation=\"batch_put_stage_rank\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_reserve\",status=\"ok\""));
-    assert!(metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""));
+    assert!(
+        !metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""),
+        "quota-free batch put should skip the route preload"
+    );
     assert!(metrics.contains("operation=\"batch_put_stage_write\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_route_cas\",status=\"ok\""));
 }
@@ -4499,7 +4516,10 @@ fn observability_metrics_render_fast_batch_put_stages_for_shared_policy() {
     let metrics = render_prometheus_metrics();
     assert!(metrics.contains("operation=\"batch_put_stage_rank\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_reserve\",status=\"ok\""));
-    assert!(metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""));
+    assert!(
+        !metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""),
+        "quota-free shared-policy batch put should skip the route preload"
+    );
     assert!(metrics.contains("operation=\"batch_put_stage_write\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_route_cas\",status=\"ok\""));
 }
@@ -5298,16 +5318,16 @@ fn singleton_control_plane_paths_use_stream_sessions() {
 
     wait_for_membership_convergence(&[&storage, &router, &reader]);
 
-    assert_eq!(router.control_client.active_stream_sessions(), 0);
+    assert_eq!(router.remote.test_rpc().active_stream_sessions(), 0);
     let route = router
         .put_in_tenant("tenant-a", "single-stream-key", b"single-stream-payload")
         .expect("routed put should succeed");
     assert!(
-        router.control_client.active_stream_sessions() >= 1,
+        router.remote.test_rpc().active_stream_sessions() >= 1,
         "single-item allocator path should open a reusable control stream"
     );
 
-    assert_eq!(reader.control_client.active_stream_sessions(), 0);
+    assert_eq!(reader.remote.test_rpc().active_stream_sessions(), 0);
     assert_eq!(
         reader
             .get_in_tenant("tenant-a", "single-stream-key")
@@ -5315,7 +5335,7 @@ fn singleton_control_plane_paths_use_stream_sessions() {
         b"single-stream-payload"
     );
     wait_for_active_stream_session(
-        &reader.control_client,
+        reader.remote.test_rpc(),
         "async route hit reporting should open a reusable control stream",
     );
     wait_for_storage_clock_hot(&storage, &route);
@@ -5462,6 +5482,62 @@ fn embedded_wrh_route_directory_serves_peer_clients_without_metadata_routes() {
             .expect("reader get should succeed"),
         b"peer-payload"
     );
+}
+
+#[test]
+fn first_transfer_window_only_closes_on_completion() {
+    use crate::transport::tests::ScriptedTransport;
+    use mooncake_store_rs_transport::{TransferProgress, TransferStatus};
+
+    let client = StoreClientBuilder::new(Arc::new(InMemoryMetadataBackend::new()), "gid-window")
+        .transfer_timeout(Duration::from_secs(10))
+        .build(test_future_expiry_ms())
+        .unwrap();
+    let peer = ClientRuntimeId::new("peer", ClientEpoch(1));
+    let transport = ScriptedTransport::new(
+        [
+            TransferStatus::Failed,
+            TransferStatus::Pending,
+            TransferStatus::Completed,
+        ]
+        .map(|status| TransferProgress {
+            status,
+            transferred_bytes: 0,
+        }),
+    );
+    let stall = || client.peer_stall_timeout(&transport, std::iter::once(&peer));
+    let wait = |timeout| {
+        client.wait_for_peer_batch(
+            &transport,
+            1,
+            std::iter::once(&peer),
+            super::RequestDeadline::after(timeout),
+        )
+    };
+    assert_eq!(stall(), Duration::from_secs(30));
+    assert!(wait(Duration::from_secs(1)).is_err());
+    assert_eq!(stall(), Duration::from_secs(30));
+    assert!(wait(Duration::ZERO).is_err());
+    assert_eq!(stall(), Duration::from_secs(30));
+    wait(Duration::from_secs(1)).unwrap();
+    assert_eq!(stall(), Duration::from_secs(10));
+}
+
+#[test]
+fn first_transfer_window_tracks_success_by_runtime() {
+    let mut state = StoreState::default();
+    let peer = ClientRuntimeId::new("peer", ClientEpoch(1));
+    let restarted = ClientRuntimeId::new("peer", ClientEpoch(2));
+    let other = ClientRuntimeId::new("other", ClientEpoch(1));
+    assert!(state.needs_first_transfer([&peer].into_iter()));
+    assert!(state.needs_first_transfer([&peer].into_iter()));
+    state.confirm_transfers([&peer].into_iter());
+    assert!(!state.needs_first_transfer([&peer].into_iter()));
+    assert!(state.needs_first_transfer([&peer, &other].into_iter()));
+    assert!(state.needs_first_transfer([&restarted].into_iter()));
+    state.confirm_transfers([&restarted, &other].into_iter());
+    state.confirm_transfers([&peer].into_iter());
+    assert!(!state.needs_first_transfer([&restarted, &other].into_iter()));
 }
 
 #[test]
@@ -8800,7 +8876,7 @@ fn embedded_wrh_query_route_ignores_metadata_after_authority_miss() {
         .expect("seed route should exist");
     assert_eq!(seed_route.replicas[0].owner, *store_a.runtime_id());
     metadata
-        .compare_and_swap_object_route(&scoped_key, None, Some(&seed_route))
+        .compare_exchange(&scoped_key, None, Some(&seed_route))
         .expect("metadata route insert should succeed");
     crate::route_directory::authority_replace(
         &namespace,
@@ -9027,6 +9103,9 @@ fn embedded_wrh_query_route_repairs_divergent_authorities_from_old_authority() {
         .expect("stale route should exist");
     assert_eq!(stale_route.version, RouteVersion(1));
 
+    writer
+        .remove("route-repair-stale-old", false)
+        .expect("remove before recreate should succeed");
     writer
         .put_with_policy(
             "route-repair-stale-old",
@@ -9275,7 +9354,7 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         .register_local_memory()
         .expect("storage memory should register");
 
-    let router = StoreClientBuilder::new(metadata.clone(), "router-hot-batch")
+    let mut router = StoreClientBuilder::new(metadata.clone(), "router-hot-batch")
         .state(ClientLifecycleState::Active)
         .label("pool", "pool-a")
         .label("storage", "false")
@@ -9306,6 +9385,9 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         .expect("reader memory should register");
 
     wait_for_membership_convergence(&[&storage, &router, &reader]);
+
+    let route_directory = Arc::new(CountingRouteDirectory::new(router.route_directory.clone()));
+    router.route_directory = route_directory.clone();
 
     let first = router
         .batch_put(&[
@@ -9347,7 +9429,43 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         ]
     );
 
-    let second = router
+    let route_reads_before = route_directory.get_object_routes_calls();
+    let duplicate_statuses = router.batch_put_statuses(&[
+        PutRequest::new("hot-batch-duplicate", b"first")
+            .tenant("tenant-a")
+            .replication(ReplicationPolicy::new().prefer_local(false)),
+        PutRequest::new("hot-batch-duplicate", b"second")
+            .tenant("tenant-a")
+            .replication(ReplicationPolicy::new().prefer_local(false)),
+        PutRequest::new("hot-batch-independent", b"third")
+            .tenant("tenant-a")
+            .replication(ReplicationPolicy::new().prefer_local(false)),
+    ]);
+    assert!(duplicate_statuses[0].is_ok());
+    assert!(matches!(
+        duplicate_statuses[1],
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(duplicate_statuses[2].is_ok());
+    assert_eq!(
+        route_directory.get_object_routes_calls() - route_reads_before,
+        0,
+        "quota-free duplicate filtering should keep unique items off route lookup"
+    );
+    assert_eq!(
+        reader
+            .get_in_tenant("tenant-a", "hot-batch-duplicate")
+            .expect("reader should see first duplicate payload"),
+        b"first"
+    );
+    assert_eq!(
+        reader
+            .get_in_tenant("tenant-a", "hot-batch-independent")
+            .expect("reader should see independent payload"),
+        b"third"
+    );
+
+    let error = router
         .batch_put(&[
             PutRequest::new("hot-batch-a", b"alpha-1")
                 .tenant("tenant-a")
@@ -9359,8 +9477,8 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
                 .tenant("tenant-a")
                 .replication(ReplicationPolicy::new().prefer_local(false)),
         ])
-        .expect("overwrite batch routed put should succeed");
-    assert_eq!(second.len(), 3);
+        .expect_err("duplicate batch routed put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
 
     let mut buf_a = [0u8; 7];
     let mut buf_b = [0u8; 7];
@@ -9373,19 +9491,19 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         ])
         .expect("reader batch_get_into should succeed");
     assert_eq!(sizes, vec![7, 7, 7]);
-    assert_eq!(&buf_a, b"alpha-1");
-    assert_eq!(&buf_b, b"beta-11");
-    assert_eq!(&buf_c, b"gamma-1");
+    assert_eq!(&buf_a, b"alpha-0");
+    assert_eq!(&buf_b, b"beta-00");
+    assert_eq!(&buf_c, b"gamma-0");
 }
 
 #[test]
-fn routed_batch_put_from_treats_route_conflicts_as_per_key_success() {
+fn routed_batch_put_from_returns_conflict_to_the_losing_writer() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
     let blocking = Arc::new(BlockingCasMetadataBackend::new(
         inner,
         "default::batch-put-from-conflict-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let store_transport = Arc::new(TestTransport::new("batch-put-conflict-store-segment"));
     let writer_a_transport = Arc::new(store_transport.peer("batch-put-conflict-writer-a-segment"));
     let writer_b_transport = Arc::new(store_transport.peer("batch-put-conflict-writer-b-segment"));
@@ -9490,18 +9608,14 @@ fn routed_batch_put_from_treats_route_conflicts_as_per_key_success() {
         );
         blocking.release_blocked_cas();
 
-        let routes_a = writer_a_result
-            .join()
-            .expect("writer-a thread should join")
-            .expect("writer-a conflict loser should still succeed");
-        let routes_b = writer_b_result
-            .join()
-            .expect("writer-b thread should join")
-            .expect("writer-b conflict loser should still succeed");
-        assert_eq!(routes_a.len(), 1);
-        assert_eq!(routes_b.len(), 1);
-        assert_eq!(routes_a[0].key, routes_b[0].key);
-        assert_eq!(routes_a[0].version, routes_b[0].version);
+        let result_a = writer_a_result.join().expect("writer-a thread should join");
+        let result_b = writer_b_result.join().expect("writer-b thread should join");
+        assert_eq!(result_a.is_ok() as usize + result_b.is_ok() as usize, 1);
+        let conflict = result_a
+            .err()
+            .or_else(|| result_b.err())
+            .expect("one conflict");
+        assert!(matches!(conflict, StoreError::Conflict(_)));
     });
 
     let value = reader
@@ -9514,14 +9628,14 @@ fn routed_batch_put_from_treats_route_conflicts_as_per_key_success() {
 }
 
 #[test]
-fn routed_batch_put_from_rechecks_active_route_when_conflict_omits_current() {
+fn routed_batch_put_from_returns_conflict_when_cas_omits_current() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
     let blocking = Arc::new(BlockingCasMetadataBackend::new(
         inner,
         "default::batch-put-from-conflict-key-omitted-current",
     ));
     blocking.omit_current_on_conflict();
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let store_transport = Arc::new(TestTransport::new(
         "batch-put-conflict-omitted-store-segment",
     ));
@@ -9631,18 +9745,14 @@ fn routed_batch_put_from_rechecks_active_route_when_conflict_omits_current() {
         );
         blocking.release_blocked_cas();
 
-        let routes_a = writer_a_result
-            .join()
-            .expect("writer-a thread should join")
-            .expect("writer-a conflict loser should still succeed after recheck");
-        let routes_b = writer_b_result
-            .join()
-            .expect("writer-b thread should join")
-            .expect("writer-b conflict loser should still succeed after recheck");
-        assert_eq!(routes_a.len(), 1);
-        assert_eq!(routes_b.len(), 1);
-        assert_eq!(routes_a[0].key, routes_b[0].key);
-        assert_eq!(routes_a[0].version, routes_b[0].version);
+        let result_a = writer_a_result.join().expect("writer-a thread should join");
+        let result_b = writer_b_result.join().expect("writer-b thread should join");
+        assert_eq!(result_a.is_ok() as usize + result_b.is_ok() as usize, 1);
+        let conflict = result_a
+            .err()
+            .or_else(|| result_b.err())
+            .expect("one conflict");
+        assert!(matches!(conflict, StoreError::Conflict(_)));
     });
 
     let value = reader
@@ -9655,9 +9765,9 @@ fn routed_batch_put_from_rechecks_active_route_when_conflict_omits_current() {
 }
 
 #[test]
-fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
+fn routed_batch_put_from_rejects_an_existing_route() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
-    let metadata: Arc<dyn MetadataBackend> = inner.clone();
+    let metadata = inner.clone();
     let storage_transport = Arc::new(TestTransport::new(
         "batch-put-empty-conflict-visible-store-segment",
     ));
@@ -9728,7 +9838,7 @@ fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
     };
     mooncake_store_core::apply_route_identity(&mut route, &object_id);
     inner
-        .compare_and_swap_object_route(&route.key, None, Some(&route))
+        .compare_exchange(&route.key, None, Some(&route))
         .expect("seed route publish should succeed");
 
     let empty_conflict_route_directory = Arc::new(EmptyConflictRouteDirectory {
@@ -9743,7 +9853,7 @@ fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
     writer
         .register_buffer(source.as_mut_ptr().cast(), source.len())
         .expect("writer source buffer should register");
-    let routes = writer
+    let error = writer
         .batch_put_from(&[
             PutFromRequest::new(key, source.as_ptr().cast(), source.len()).replication(
                 ReplicationPolicy::new()
@@ -9752,16 +9862,15 @@ fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
                     .preferred_storage_owner(storage.runtime_id().storage_key()),
             ),
         ])
-        .expect("empty conflict should use bounded recheck to find active route");
+        .expect_err("existing route must reject put");
 
-    assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].version, RouteVersion(1));
-    assert_eq!(empty_conflict_route_directory.bounded_reads(), 1);
+    assert!(matches!(error, StoreError::Conflict(_)));
+    assert_eq!(empty_conflict_route_directory.bounded_reads(), 0);
     assert!(
         writer
             .batch_is_exist(&[ObjectRef::new(key)])
             .expect("exist check should succeed")[0],
-        "active route found by bounded conflict recheck must stay visible"
+        "existing active route must stay visible"
     );
 }
 
@@ -9919,7 +10028,7 @@ fn put_get_family_stays_off_backend_hot_path_after_build() {
 
     {
         let seeded_at_ms = now_ms();
-        let mut cache = writer.live_client_cache.lock();
+        let cache = writer.live_client_cache.lock();
         for tenant in [
             "tenant-explicit",
             "tenant-policy",
@@ -9929,7 +10038,9 @@ fn put_get_family_stays_off_backend_hot_path_after_build() {
             "tenant-batch-from",
             "tenant-multi",
         ] {
-            cache.store_tenant_quota_policy(tenant.to_string(), None, None, seeded_at_ms);
+            cache
+                .quota_policies
+                .seed(tenant.to_string(), None, seeded_at_ms);
         }
     }
 
@@ -11183,6 +11294,7 @@ fn batch_get_into_small_scratch_uses_full_window_and_falls_back_on_oversized() {
         .build(test_future_expiry_ms())
         .expect("writer build should succeed");
     let reader = StoreClientBuilder::new(metadata, "reader-get-chunk-size")
+        .request_timeout(Duration::from_millis(250))
         .state(ClientLifecycleState::Active)
         .label("pool", "pool-a")
         .label("storage", "false")
@@ -11245,6 +11357,27 @@ fn batch_get_into_small_scratch_uses_full_window_and_falls_back_on_oversized() {
     assert_eq!(m0, p0);
     assert_eq!(m_big, p_big);
     assert_eq!(m2, p2);
+
+    // Temporary exhaustion must not register each destination as a fallback.
+    let held = reader
+        .state
+        .lock()
+        .memory_ref()
+        .unwrap()
+        .plan_scratch(&[128])
+        .unwrap();
+    let before = reader_transport.submitted_batch_sizes();
+    let error = reader
+        .batch_get_into(&mut [GetRequest::new("g-0", &mut b0)])
+        .unwrap_err();
+    assert!(error.to_string().contains("scratch"));
+    assert_eq!(reader_transport.submitted_batch_sizes(), before);
+    drop(held);
+    b0.fill(0);
+    reader
+        .batch_get_into(&mut [GetRequest::new("g-0", &mut b0)])
+        .unwrap();
+    assert_eq!(b0, p0);
 }
 
 #[test]
@@ -11620,7 +11753,7 @@ fn local_only_batch_put_from_uses_registered_batch_write_path() {
     assert_eq!(
         route_directory.get_object_routes_calls(),
         0,
-        "accept-existing batch_put_from should skip the publish-stage route preload"
+        "quota-free create-only batch_put_from should skip route preload"
     );
 
     let metrics = render_prometheus_metrics();
@@ -15103,17 +15236,10 @@ fn dynamic_max_objects_shrink_evicts_until_tenant_fits_new_limit() {
         .expect("shrunk tenant quota policy should store");
 
     {
-        let mut cache = client.live_client_cache.lock();
-        cache.store_tenant_quota_policy(
-            "tenant-a".to_string(),
-            initial_policy
-                .spec
-                .quota
-                .as_ref()
-                .map(|_| initial_policy.version),
-            initial_policy.spec.quota.clone(),
-            0,
-        );
+        let cache = client.live_client_cache.lock();
+        cache
+            .quota_policies
+            .seed("tenant-a".to_string(), initial_policy.spec.quota.clone(), 0);
     }
 
     client
@@ -15204,21 +15330,14 @@ fn dynamic_max_objects_shrink_allows_non_worsening_overwrite() {
         .expect("shrunk tenant quota policy should store");
 
     {
-        let mut cache = client.live_client_cache.lock();
-        cache.store_tenant_quota_policy(
-            "tenant-a".to_string(),
-            initial_policy
-                .spec
-                .quota
-                .as_ref()
-                .map(|_| initial_policy.version),
-            initial_policy.spec.quota.clone(),
-            0,
-        );
+        let cache = client.live_client_cache.lock();
+        cache
+            .quota_policies
+            .seed("tenant-a".to_string(), initial_policy.spec.quota.clone(), 0);
     }
 
     client
-        .put("seed-00", b"x")
+        .put_object_with_mode(&ObjectRef::new("seed-00"), b"x", None, false)
         .expect("overwriting an existing object should remain admissible after shrink");
 
     let quota_after_overwrite = metadata
@@ -15332,10 +15451,10 @@ fn namespace_quota_overwrite_uses_committed_delta() {
         .put("key", b"1234")
         .expect("initial put should succeed");
     client
-        .put("key", b"12345")
+        .put_object_with_mode(&ObjectRef::new("key"), b"12345", None, false)
         .expect("same object should grow by one byte within quota");
     let error = client
-        .put("key", b"123456")
+        .put_object_with_mode(&ObjectRef::new("key"), b"123456", None, false)
         .expect_err("same object should fail once growth exceeds remaining quota");
     assert!(matches!(
         error,
@@ -16775,7 +16894,7 @@ fn local_control_plane_and_state_adapters_cover_single_and_batch_paths() {
         .all(|result| matches!(result, Err(StoreError::InvalidState(_)))));
 
     let lease = client.lease().clone();
-    let control = client.control_client.clone();
+    let control = client.remote.test_rpc().clone();
     let rpc_get = control
         .batch_get_routes(
             &lease,
@@ -18258,7 +18377,7 @@ fn evacuation_blocks_stale_release_after_incomplete_owner_scan() {
         .insert("route_scope".to_string(), route_scope.to_string());
     let live_client_cache = Arc::new(Mutex::new(LiveClientCache::default()));
     refresh_live_client_cache(
-        metadata.as_ref(),
+        &mooncake_store_lifecycle::NodeRegistry::new(metadata.clone()),
         &live_client_cache,
         "incomplete_owner_scan_test_membership",
     )
@@ -18270,6 +18389,7 @@ fn evacuation_blocks_stale_release_after_incomplete_owner_scan() {
             delete_marker_budget_bytes: 0,
         },
         metadata.clone(),
+        Some(metadata.clone()),
         &empty_authority,
         Arc::new(
             ControlPlaneClient::with_request_timeout(Duration::from_millis(20))
@@ -18277,7 +18397,8 @@ fn evacuation_blocks_stale_release_after_incomplete_owner_scan() {
         ),
         live_client_cache,
         SharedSuspectRuntimeCache::default(),
-    );
+    )
+    .unwrap();
     client.route_directory = route_directory;
 
     let route_ops = mooncake_store_route::RouteOperations::new(
@@ -18293,7 +18414,7 @@ fn evacuation_blocks_stale_release_after_incomplete_owner_scan() {
         .expect("owner status scan should return partial coverage");
     assert_eq!(
         status,
-        mooncake_store_core::RouteOwnerScanStatus::Incomplete
+        mooncake_store_route::RouteOwnerScanStatus::Incomplete
     );
     assert!(partial_routes.is_empty());
 
@@ -18313,7 +18434,7 @@ fn evacuation_blocks_stale_release_after_incomplete_owner_scan() {
         .expect("partial owner scan should return status");
     assert_eq!(
         partial_status,
-        mooncake_store_core::RouteOwnerScanStatus::Incomplete
+        mooncake_store_route::RouteOwnerScanStatus::Incomplete
     );
     assert_eq!(healthy_partial_routes, vec![route]);
     authority_replace(
@@ -18791,10 +18912,10 @@ fn stale_route_checksum_mismatch_refreshes_to_latest_route() {
         .put(key, b"aaaaaaaa")
         .expect("first overwrite put should succeed");
     let _route_v2 = store
-        .put(key, b"bbbbbbbb")
+        .put_object_with_mode(&ObjectRef::new(key), b"bbbbbbbb", None, false)
         .expect("second overwrite put should succeed");
     let route_v3 = store
-        .put(key, b"cccccccc")
+        .put_object_with_mode(&ObjectRef::new(key), b"cccccccc", None, false)
         .expect("third overwrite put should succeed");
     assert_eq!(
         route_v3.replicas[0].segment_offset, route_v1.replicas[0].segment_offset,
@@ -18908,13 +19029,16 @@ fn stale_route_transport_failure_refreshes_to_republished_route() {
     assert_eq!(route_v1.replicas[0].owner, *store_a.runtime_id());
 
     let route_v2 = writer
-        .put_with_policy(
-            "refresh-route-key",
+        .put_object_with_mode(
+            &ObjectRef::new("refresh-route-key"),
             b"route-b",
-            &ReplicationPolicy::new()
-                .replica_count(1)
-                .prefer_local(false)
-                .preferred_storage_owners([store_b.runtime_id().storage_key()]),
+            Some(
+                &ReplicationPolicy::new()
+                    .replica_count(1)
+                    .prefer_local(false)
+                    .preferred_storage_owners([store_b.runtime_id().storage_key()]),
+            ),
+            false,
         )
         .expect("overwrite route should land on store-b");
     assert_eq!(route_v2.replicas[0].owner, *store_b.runtime_id());
@@ -19351,7 +19475,7 @@ fn ranged_read_preserves_routes_published_after_membership_refresh() {
     assert!(
         fixture
             .metadata
-            .compare_and_swap_object_route(&published.key, Some(published.version), None)
+            .compare_exchange(&published.key, Some(published.version), None)
             .unwrap()
             .applied
     );
@@ -19377,7 +19501,7 @@ fn ranged_read_preserves_routes_published_after_membership_refresh() {
                 .unwrap();
             assert!(
                 metadata
-                    .compare_and_swap_object_route(&new_route.key, None, Some(&new_route))
+                    .compare_exchange(&new_route.key, None, Some(&new_route))
                     .unwrap()
                     .applied
             );
@@ -19439,7 +19563,7 @@ fn read_failure_refresh_preserves_replicas_published_during_route_lookup() {
                 .unwrap();
             assert!(
                 metadata
-                    .compare_and_swap_object_route(&new_route.key, Some(expected), Some(&new_route))
+                    .compare_exchange(&new_route.key, Some(expected), Some(&new_route))
                     .unwrap()
                     .applied
             );
@@ -19482,16 +19606,11 @@ fn put_reservation_retry_stops_when_quota_abort_fails_before_applying() {
             None,
         )
         .unwrap();
-    fixture
-        .reader
-        .live_client_cache
-        .lock()
-        .store_tenant_quota_policy(
-            "default".into(),
-            Some(policy.version),
-            Some(quota),
-            now_ms(),
-        );
+    fixture.reader.live_client_cache.lock().quota_policies.seed(
+        "default".into(),
+        policy.spec.quota,
+        now_ms(),
+    );
     fixture
         .metadata
         .update_client_state(
@@ -20027,7 +20146,7 @@ fn true_client_shrink_waits_for_inflight_route_publish() {
         inner,
         "default::shrink-inflight-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let store_a_transport = Arc::new(TestTransport::new("shrink-inflight-a-segment"));
     let store_b_transport = Arc::new(store_a_transport.peer("shrink-inflight-b-segment"));
     let router_transport = Arc::new(store_a_transport.peer("shrink-inflight-router-segment"));
@@ -21391,7 +21510,7 @@ fn single_get_still_returns_not_found_for_missing_key() {
 }
 
 #[test]
-fn batch_put_from_overwrites_stale_route_when_readable_filter_excludes_replica_owner() {
+fn batch_put_from_rejects_stale_route_when_readable_filter_excludes_replica_owner() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let dead_transport = Arc::new(TestTransport::new("stale-overwrite-dead-segment"));
     let writer_transport = Arc::new(dead_transport.peer("stale-overwrite-writer-segment"));
@@ -21458,24 +21577,127 @@ fn batch_put_from_overwrites_stale_route_when_readable_filter_excludes_replica_o
         .expect("new source buffer should register");
 
     let local_policy = ReplicationPolicy::new().prefer_local(true);
-    let new_routes = writer
+    let error = writer
         .batch_put_from(&[PutFromRequest::new(
             "stale-overwrite-key",
             new_source.as_ptr().cast(),
             new_source.len(),
         )
         .replication(local_policy)])
-        .expect("put with stale route should succeed via stale overwrite");
-    assert_eq!(new_routes.len(), 1);
+        .expect_err("stale unreadable route must still reject duplicate put");
+    assert!(matches!(error, StoreError::Conflict(_)));
+    let current = metadata
+        .get_object_route(&initial_routes[0].key)
+        .expect("raw route lookup should succeed")
+        .expect("stale route should remain present");
     assert_eq!(
-        new_routes[0].replicas[0].owner,
-        *writer.runtime_id(),
-        "stale route should be overwritten to point to writer's local storage"
+        current.replicas[0].owner,
+        *dead_store.runtime_id(),
+        "duplicate put must preserve the stale route owner"
     );
-    assert!(
-        new_routes[0].version > initial_routes[0].version,
-        "overwritten route version should be higher than stale version"
+    assert_eq!(current.version, initial_routes[0].version);
+    mooncake_store_route::update_readable_filter(&namespace, None);
+}
+
+#[test]
+fn embedded_wrh_is_exist_preserves_suspect_route_until_explicit_remove() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let dead_transport = Arc::new(TestTransport::new("embedded-evict-dead-segment"));
+    let writer_transport = Arc::new(dead_transport.peer("embedded-evict-writer-segment"));
+
+    let dead_store = StoreClientBuilder::new(metadata.clone(), "embedded-evict-dead")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .route_control(RouteControlMode::EmbeddedWrh)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(dead_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("dead store build should succeed");
+    let writer = StoreClientBuilder::new(metadata.clone(), "embedded-evict-writer")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .route_control(RouteControlMode::EmbeddedWrh)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(writer_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+
+    dead_store
+        .register_local_memory()
+        .expect("dead store memory should register");
+    writer
+        .register_local_memory()
+        .expect("writer memory should register");
+    wait_for_membership_convergence(&[&dead_store, &writer]);
+
+    let key = "embedded-evict-key";
+    let initial_data = b"embedded-evict-initial-data";
+    let policy = ReplicationPolicy::new()
+        .prefer_local(false)
+        .preferred_storage_owner(dead_store.runtime_id().storage_key());
+    dead_store
+        .put_with_policy(key, initial_data, &policy)
+        .expect("initial put should succeed");
+    let initial_route = writer
+        .query_route(key)
+        .expect("initial route lookup should succeed")
+        .expect("initial route should exist");
+
+    let namespace = metadata.route_namespace();
+    mooncake_store_route::update_readable_filter(
+        &namespace,
+        Some(BTreeSet::from([writer.runtime_id().clone()])),
     );
+
+    let replacement = b"embedded-evict-replacement-data";
+    writer
+        .register_buffer(replacement.as_ptr() as *mut c_void, replacement.len())
+        .expect("replacement source should register");
+    let requests = [PutFromRequest::new(
+        key,
+        replacement.as_ptr().cast(),
+        replacement.len(),
+    )];
+    assert!(matches!(
+        writer.batch_put_from(&requests),
+        Err(StoreError::Conflict(_))
+    ));
+
+    assert!(!writer.is_exist(key).expect("is_exist should succeed"));
+    mooncake_store_route::update_readable_filter(&namespace, None);
+
+    // A stale membership snapshot must not turn a read miss into permission to overwrite.
+    assert!(writer
+        .is_exist(key)
+        .expect("route should be readable again"));
+    assert!(matches!(
+        writer.batch_put_from(&requests),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        writer.query_route(key).unwrap().as_ref(),
+        Some(&initial_route)
+    );
+    assert_eq!(writer.get(key).unwrap(), initial_data);
+
+    writer
+        .remove(key, true)
+        .expect("explicit remove should succeed");
+    assert!(!writer.is_exist(key).unwrap());
+    let recreated = writer
+        .batch_put_from(&requests)
+        .expect("batch put should recreate the explicitly removed route");
+    assert_eq!(recreated.len(), 1);
+    assert!(recreated[0].version > initial_route.version);
+    assert_eq!(
+        writer.get(key).expect("recreated value should be readable"),
+        replacement
+    );
+    writer
+        .unregister_buffer(replacement.as_ptr() as *mut c_void, replacement.len())
+        .expect("replacement source should unregister");
 }
 
 #[test]
@@ -21902,11 +22124,15 @@ fn readable_filter_suspect_preserves_create_conflict_and_explicit_delete() {
 }
 
 mod adversarial;
+mod cold_tier_restore_flow_tests;
 mod cold_tier_restore_tests;
 mod fault_injection_prop;
+mod isolation_test_harness;
 mod lifecycle_tests;
 mod namespace_adversarial;
 mod namespace_isolation_tests;
+mod nof_runtime_tests;
+mod perf_invariant_helpers;
 mod perf_invariant_tests;
 mod quota_prop;
 mod review_gc_starvation;
@@ -21964,7 +22190,7 @@ impl RouteDirectory for ApplyThenFailRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         let result = self
             .inner
             .compare_and_swap_object_route(observer, key, expected, next)?;
@@ -22005,7 +22231,7 @@ impl RouteDirectory for ApplyBatchThenFailRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         self.inner
             .compare_and_swap_object_route(observer, key, expected, next)
     }
@@ -22014,8 +22240,7 @@ impl RouteDirectory for ApplyBatchThenFailRouteDirectory {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<mooncake_store_core::CasResult>>>
-    {
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
         let results = self
             .inner
             .compare_and_swap_object_routes(observer, requests)?;
@@ -22056,7 +22281,7 @@ impl RouteDirectory for FailBeforeApplyRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         if self.fail_once.swap(false, Ordering::SeqCst) {
             return Err(StoreError::Transport(
                 "injected route CAS failure before apply".to_string(),
@@ -22697,7 +22922,7 @@ fn delete_pending_releases_absent_exact_identity() {
             .expect("delete pending should be accepted"),
         1
     );
-    assert_eq!(client.storage_owner.pending_deletes.lock().entries.len(), 1);
+    assert_eq!(client.storage_owner.pending_deletes.lock().len(), 1);
     assert_eq!(
         client
             .storage_owner
@@ -22706,12 +22931,7 @@ fn delete_pending_releases_absent_exact_identity() {
         1
     );
     assert_eq!(client.allocator.lock().usage_bytes().0, 0);
-    assert!(client
-        .storage_owner
-        .pending_deletes
-        .lock()
-        .entries
-        .is_empty());
+    assert!(client.storage_owner.pending_deletes.lock().is_empty());
 }
 
 #[test]
@@ -22773,22 +22993,19 @@ fn delete_pending_queue_backpressure_preserves_pending_publication_recovery() {
                 length_bytes: 1,
                 allocation_id: index as u64 + 1,
             };
-            pending.entries.insert(
-                queued_identity.clone(),
-                PendingDelete {
-                    route_key: ObjectKey::new(format!("default::queue-fill-{index}")),
-                    identity: queued_identity,
-                    grace_ms: 0,
-                    expected_route_version: None,
-                    prepared_at_ms: 0,
-                    confirmed_absent_at_ms: None,
-                    confirmation_attempts: 0,
-                    next_attempt_at_ms: u64::MAX,
-                    confirmation_in_progress: false,
-                    deferred: false,
-                    prepare_only: false,
-                },
-            );
+            pending.insert(PendingDelete {
+                route_key: ObjectKey::new(format!("default::queue-fill-{index}")),
+                identity: queued_identity,
+                grace_ms: 0,
+                expected_route_version: None,
+                prepared_at_ms: 0,
+                confirmed_absent_at_ms: None,
+                confirmation_attempts: 0,
+                next_attempt_at_ms: u64::MAX,
+                confirmation_in_progress: false,
+                deferred: false,
+                prepare_only: false,
+            });
         }
     }
 
@@ -23021,12 +23238,7 @@ fn delete_pending_retains_republished_exact_identity() {
         0
     );
     assert_eq!(client.allocator.lock().usage_bytes().0, 16);
-    assert!(client
-        .storage_owner
-        .pending_deletes
-        .lock()
-        .entries
-        .is_empty());
+    assert!(client.storage_owner.pending_deletes.lock().is_empty());
     wait_for_storage_clock_route(&client, &republished, false);
 }
 
@@ -23262,7 +23474,12 @@ fn overwrite_uses_delete_pending_before_releasing_replaced_allocation() {
     };
 
     let replacement = client
-        .put("overwrite-delete-pending", b"fedcba9876543210")
+        .put_object_with_mode(
+            &ObjectRef::new("overwrite-delete-pending"),
+            b"fedcba9876543210",
+            None,
+            false,
+        )
         .expect("replacement put should succeed");
     let replacement_replica = replacement
         .replicas
@@ -23278,8 +23495,7 @@ fn overwrite_uses_delete_pending_before_releasing_replaced_allocation() {
             .storage_owner
             .pending_deletes
             .lock()
-            .entries
-            .contains_key(&original_identity),
+            .contains(&original_identity),
         "authoritative overwrite must hand the replaced allocation to DeletePending"
     );
     assert_eq!(
@@ -24295,7 +24511,7 @@ impl RouteDirectory for AppliedMigrationReplyLossDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> Result<mooncake_store_core::CasResult> {
+    ) -> Result<CasResult> {
         let result = self
             .inner
             .compare_and_swap_object_route(observer, key, expected, next)?;
@@ -24401,3 +24617,258 @@ mod public_placement_rollback_tests;
 mod publication_failure_tests;
 mod readable_filter_baseline_tests;
 mod write_scratch_lifetime_tests;
+
+#[test]
+fn duplicate_put_preserves_original_allocation_without_pending_delete() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("duplicate-put-segment"));
+    let mut local_memory = storage_config_with_bytes(64);
+    local_memory.eviction_poll_interval = Duration::ZERO;
+    let client = StoreClientBuilder::new(metadata, "duplicate-put")
+        .state(ClientLifecycleState::Active)
+        .transport(transport)
+        .local_memory(local_memory)
+        .build(test_future_expiry_ms())
+        .expect("client should build");
+    client
+        .register_local_memory()
+        .expect("client memory should register");
+
+    let original = client
+        .put("duplicate-put", b"0123456789abcdef")
+        .expect("original put should succeed");
+    let original_replica = original.replicas.first().expect("original replica");
+    let original_identity = AllocationIdentity {
+        segment_name: original_replica.segment_name.clone(),
+        offset_bytes: original_replica.segment_offset,
+        length_bytes: original_replica.length,
+        allocation_id: original_replica.allocation_id.expect("allocation id"),
+    };
+    let original_allocation = AllocationSpan {
+        segment_name: original_identity.segment_name.clone(),
+        offset_bytes: original_identity.offset_bytes,
+        length_bytes: original_identity.length_bytes,
+    };
+
+    let error = client
+        .put("duplicate-put", b"fedcba9876543210")
+        .expect_err("duplicate put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
+    assert!(client.storage_owner.pending_deletes.lock().is_empty());
+    assert_eq!(
+        client
+            .allocator
+            .lock()
+            .allocation_identity(&original_allocation),
+        Some(original_identity)
+    );
+    assert_eq!(
+        client.get("duplicate-put").expect("read original"),
+        b"0123456789abcdef"
+    );
+}
+
+#[test]
+fn namespace_quota_duplicate_put_is_rejected_before_reservation() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    metadata
+        .put_tenant_policy(
+            &TenantPolicy {
+                scope: TenantPolicyScope::new("tenant-a", None::<String>, None::<String>),
+                spec: TenantPolicySpec {
+                    quota: Some(TenantQuotaPolicy {
+                        max_bytes: Some(5),
+                        max_objects: Some(1),
+                    }),
+                    routing: Some(TenantRoutePolicy {
+                        route_topk: Some(2),
+                    }),
+                    ..TenantPolicySpec::default()
+                },
+                version: 1,
+                updated_at_ms: 10,
+                updated_by: "admin".to_string(),
+            },
+            None,
+        )
+        .expect("tenant quota policy should store");
+    let transport = Arc::new(TestTransport::new("overwrite-quota-segment"));
+    let client = StoreClientBuilder::new(metadata.clone(), "overwrite-quota-client")
+        .tenant("tenant-a")
+        .state(ClientLifecycleState::Active)
+        .transport(transport)
+        .local_memory(storage_config())
+        .build(10_000)
+        .expect("quota client should build");
+
+    client
+        .put("key", b"1234")
+        .expect("initial put should succeed");
+    let error = client
+        .put("key", b"12345")
+        .expect_err("same object must reject duplicate put");
+    assert!(matches!(error, StoreError::Conflict(_)));
+
+    let quota = metadata
+        .get_tenant_quota_state(&TenantPolicyScope::new(
+            "tenant-a",
+            None::<String>,
+            None::<String>,
+        ))
+        .expect("quota state should load")
+        .expect("quota state should exist");
+    assert_eq!(quota.used_bytes, 4);
+    assert_eq!(quota.used_objects, 1);
+
+    let accounting = metadata
+        .get_tenant_object_accounting(&ObjectKey::new("tenant-a::key"))
+        .expect("object accounting should load")
+        .expect("object accounting should exist");
+    assert_eq!(accounting.committed_length, 4);
+}
+
+#[test]
+fn batch_duplicate_identity_includes_domain_and_object_set() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("batch-identity-segment"));
+    let client = StoreClientBuilder::new(metadata, "batch-identity")
+        .state(ClientLifecycleState::Active)
+        .transport(transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("client should build");
+    let requests = [
+        PutRequest::new("key", b"a")
+            .tenant("tenant")
+            .domain("domain-a")
+            .object_set("set"),
+        PutRequest::new("key", b"b")
+            .tenant("tenant")
+            .domain("domain-b")
+            .object_set("set"),
+        PutRequest::new("key", b"c")
+            .tenant("tenant")
+            .domain("domain-a")
+            .object_set("other-set"),
+    ];
+    let items = requests
+        .iter()
+        .map(BatchPutItem::from_put_request)
+        .collect::<Vec<_>>();
+
+    client
+        .validate_unique_requests(&items)
+        .expect("distinct domain/object_set identities must be accepted");
+
+    let duplicate = [
+        BatchPutItem::from_put_request(&requests[0]),
+        BatchPutItem::from_put_request(&requests[0]),
+    ];
+    assert!(matches!(
+        client.validate_unique_requests(&duplicate),
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn concurrent_single_put_preserves_create_only_and_upsert_semantics() {
+    for upsert in [false, true] {
+        let key = "concurrent-single-put";
+        let object_key = ObjectKey::from_scope(
+            &NamespaceScope::with_defaults(Some("default"), None, None),
+            key,
+        );
+        let metadata = Arc::new(BlockingCasMetadataBackend::new(
+            Arc::new(InMemoryMetadataBackend::new()),
+            &object_key.0,
+        ));
+        let client = Arc::new(
+            StoreClientBuilder::new(metadata.clone(), "concurrent-single-put")
+                .state(ClientLifecycleState::Active)
+                .route_control(RouteControlMode::MetadataOnly)
+                .transport(Arc::new(TestTransport::new("concurrent-single-put")))
+                .local_memory(storage_config())
+                .build(test_future_expiry_ms())
+                .expect("client should build"),
+        );
+        client
+            .register_local_memory()
+            .expect("memory should register");
+        metadata.arm_blocked_cas();
+        let tasks = [b"first".as_slice(), b"other".as_slice()].map(|payload| {
+            let client = client.clone();
+            std::thread::spawn(move || {
+                if upsert {
+                    let buffers = [payload];
+                    let request = MultiBufferPutRequest::new(key, &buffers);
+                    client
+                        .batch_upsert_from_multi_buffers(&[request])
+                        .map(|_| ())
+                } else {
+                    client
+                        .put_request(&PutRequest::new(key, payload))
+                        .map(|_| ())
+                }
+            })
+        });
+        let both_blocked = metadata.wait_until_blocked_count(2, Duration::from_secs(5));
+        metadata.release_blocked_cas();
+        let results = tasks.map(|task| task.join().expect("writer should not panic"));
+        assert!(
+            both_blocked,
+            "both writers must reach CAS before publication"
+        );
+        let winners = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(winners, if upsert { 2 } else { 1 }, "upsert={upsert}");
+        if !upsert {
+            assert!(results
+                .iter()
+                .any(|result| matches!(result, Err(StoreError::Conflict(_)))));
+        }
+        let payload = client.get(key).expect("published payload should read");
+        if !upsert {
+            let winner = results.iter().position(|result| result.is_ok()).unwrap();
+            assert_eq!(payload, [b"first".as_slice(), b"other".as_slice()][winner]);
+        } else {
+            assert!([b"first".as_slice(), b"other".as_slice()].contains(&payload.as_slice()));
+        }
+    }
+}
+
+#[test]
+fn observability_metrics_render_quota_batch_put_route_preload() {
+    let _guard = metrics_test_lock().lock();
+    reset_metrics();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("metrics-quota-batch-segment"));
+    publish_storage_node(
+        &metadata,
+        &transport,
+        "metrics-quota-storage",
+        "metrics-quota-storage-seg",
+        "pool-a",
+    );
+    let writer = StoreClientBuilder::new(metadata.clone(), "metrics-quota-writer")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .transport(transport)
+        .local_memory(storage_config())
+        .namespace_quota(NamespaceQuota::new().max_bytes(1024).max_objects(8))
+        .routed_writes(
+            PlacementPlanner::new(metadata).require_label("storage", "true"),
+            1,
+        )
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+
+    writer
+        .batch_put(&[
+            PutRequest::new("quota-batch-a", b"left"),
+            PutRequest::new("quota-batch-b", b"right"),
+        ])
+        .expect("quota batch put should succeed");
+
+    let metrics = render_prometheus_metrics();
+    assert!(metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""));
+}

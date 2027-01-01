@@ -661,7 +661,10 @@ class P2PDeviceWorkerManager {
     P2PDeviceWorkerManager() = default;
 
     std::shared_ptr<P2PDeviceWorker> getCPUWorker(TransferEngine* engine);
+    // `location` is the transfer-engine location of the device's memory, the
+    // one its communicators register their buffers under.
     std::shared_ptr<P2PDeviceWorker> getCUDAWorker(int cuda_device_index,
+                                                   const std::string& location,
                                                    TransferEngine* engine);
 
    private:

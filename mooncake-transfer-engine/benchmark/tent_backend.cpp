@@ -17,8 +17,10 @@
 #include "utils.h"
 #include "split_output.h"
 #include "char_util.h"
+#include "numa_first_touch.h"
 
 #include <atomic>
+#include <thread>
 #include "tent/common/types.h"
 #include "tent/runtime/platform.h"
 #include "tent/runtime/topology.h"
@@ -35,22 +37,12 @@
 namespace mooncake {
 namespace tent {
 
-// Parse a comma-separated list (e.g. "dram,vram") into a vector of lowercased
-// seg_type names. Empty input returns an empty vector.
 static std::vector<std::string> parseSegTypeMix(const std::string& mix) {
-    std::vector<std::string> result;
-    if (mix.empty()) return result;
-    std::stringstream ss(mix);
-    std::string token;
-    while (std::getline(ss, token, ',')) {
-        size_t b = token.find_first_not_of(" \t");
-        size_t e = token.find_last_not_of(" \t");
-        if (b == std::string::npos) continue;
-        std::string name = token.substr(b, e - b + 1);
-        for (auto& c : name) c = to_lower(c);
-        result.push_back(name);
+    auto types = splitCommaSeparated(mix);
+    for (auto& type : types) {
+        for (auto& c : type) c = to_lower(c);
     }
-    return result;
+    return types;
 }
 
 std::shared_ptr<Config> loadConfig() {
@@ -295,6 +287,10 @@ int TENTBenchRunner::allocateBuffers() {
             void* buf = nullptr;
             CHECK_FAIL(
                 engine_->allocateLocalMemory(&buf, total_buffer_size, options));
+            if (device_prefix == "cpu") {
+                CpuAffinityGuard guard(idx);
+                firstTouchPages(buf, total_buffer_size);
+            }
             pinned_buffer_list_.push_back(buf);
             pinned_buffer_seg_type_.push_back(seg_type);
             auto t1 = getCurrentTimeInNano();
@@ -329,6 +325,8 @@ int TENTBenchRunner::allocateBuffers() {
         }
     }
 
+    recordColdPhaseNs("alloc_us", alloc_ns);
+    recordColdPhaseNs("register_us", reg_ns);
     LOG(INFO) << "Allocated " << total_bytes << " bytes across "
               << pinned_buffer_list_.size() << " buffers (" << seg_types.size()
               << " seg_types) in " << alloc_ns / 1e6 << " ms, registered in "
@@ -350,17 +348,26 @@ int TENTBenchRunner::freeBuffers() {
         return 0;
     }
     auto total_buffer_size = XferBenchConfig::total_buffer_size;
+    uint64_t unregister_ns = 0, free_ns = 0;
     for (size_t i = 0; i < pinned_buffer_list_.size(); ++i) {
+        const uint64_t t0 = getCurrentTimeInNano();
         CHECK_FAIL(engine_->unregisterLocalMemory(pinned_buffer_list_[i],
                                                   total_buffer_size));
+        const uint64_t t1 = getCurrentTimeInNano();
         CHECK_FAIL(engine_->freeLocalMemory(pinned_buffer_list_[i]));
+        unregister_ns += t1 - t0;
+        free_ns += getCurrentTimeInNano() - t1;
     }
+    recordColdPhaseNs("unregister_us", unregister_ns);
+    recordColdPhaseNs("free_us", free_ns);
     pinned_buffer_list_.clear();
     return 0;
 }
 
 TENTBenchRunner::TENTBenchRunner() {
+    const uint64_t init_start_ns = getCurrentTimeInNano();
     engine_ = std::make_unique<TransferEngine>(loadConfig());
+    recordColdPhaseNs("engine_init_us", getCurrentTimeInNano() - init_start_ns);
     transport_hint_ = parseTransportType(XferBenchConfig::tent_transport_hint);
     intent_type_ = getIntentType(XferBenchConfig::tent_intent_type);
     LOG_ASSERT(allocateBuffers() == 0)
@@ -392,6 +399,7 @@ int TENTBenchRunner::startInitiator(int num_threads) {
     target_infos_.clear();
     target_handles_.reserve(names.size());
     target_infos_.reserve(names.size());
+    const uint64_t open_start_ns = getCurrentTimeInNano();
     for (const auto& name : names) {
         SegmentID handle = 0;
         CHECK_FAIL(engine_->openSegment(handle, name));
@@ -405,6 +413,8 @@ int TENTBenchRunner::startInitiator(int num_threads) {
         target_handles_.push_back(handle);
         target_infos_.push_back(std::move(info));
     }
+    recordColdPhaseNs("open_segment_us",
+                      getCurrentTimeInNano() - open_start_ns);
     LOG(INFO) << "Opened " << target_handles_.size() << " target segments";
     startWorkers(num_threads);
     return 0;
@@ -508,6 +518,9 @@ Status TENTBenchRunner::waitForBatch(BatchID batch_id, TransferStatus& status,
             status.s != TransferStatusEnum::INITIAL) {
             return Status::OK();
         }
+        // The engine's own synchronous calls yield between polls too: the
+        // worker this waits for may share the core.
+        std::this_thread::yield();
         if (running()) continue;
         const uint64_t now_ns = getCurrentTimeInNano();
         if (stop_seen_ns == 0) {
@@ -523,8 +536,7 @@ Status TENTBenchRunner::waitForBatch(BatchID batch_id, TransferStatus& status,
 double TENTBenchRunner::runSingleTransfer(
     uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
     uint64_t block_size, uint64_t batch_size, OpCode opcode,
-    uint64_t deadline_ns, IntentType intent_type,
-    const uint64_t* block_offsets) {
+    uint64_t deadline_ns, IntentType intent_type, BatchLayout layout) {
     if (!running()) return -1.0;
 
     auto abortTransfer = [&](const char* why) {
@@ -538,14 +550,13 @@ double TENTBenchRunner::runSingleTransfer(
         std::vector<Request> requests;
         requests.reserve(end - begin);
         for (uint64_t i = begin; i < end; ++i) {
-            const uint64_t offset =
-                block_offsets ? block_offsets[i] : block_size * i;
+            const auto range = layout.at(i, block_size);
             Request entry;
             entry.opcode = opcode == READ ? Request::READ : Request::WRITE;
-            entry.length = block_size;
-            entry.source = (void*)(local_addr + offset);
+            entry.length = range.length;
+            entry.source = (void*)(local_addr + range.source_offset);
             entry.target_id = target_id;
-            entry.target_offset = target_addr + offset;
+            entry.target_offset = target_addr + range.target_offset;
             entry.transport_hint = transport_hint_;
             entry.deadline_ns = deadline_ns;
             entry.intent_type = intent_type == IntentType::INTENT_UNSPEC

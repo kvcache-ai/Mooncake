@@ -39,6 +39,7 @@
 #include "transport/cuda_copy_completion.h"
 #include "common/serialization.h"
 #include "config.h"
+#include "transport/nvlink_remap.h"
 #include "transfer_engine.h"
 #include "transfer_metadata.h"
 #include "transport/transport.h"
@@ -673,36 +674,11 @@ static bool enableP2PAccess(int src_device_id, int dst_device_id) {
 NvlinkTransport::NvlinkTransport()
     : NvlinkTransport(makeDefaultNvlinkPolicy(), supportFabricMem()) {}
 
-// Seconds a peer mapping may stay unused before it is unmapped; 0 disables
-// reclaim. Invalid values fall back to the default.
-static uint64_t remapIdleSeconds() {
-    constexpr uint64_t kDefaultSec = 60;
-    constexpr uint64_t kMaxSec = 24 * 3600;
-    const char *value = getenv("MC_NVLINK_REMAP_IDLE_SEC");
-    if (!value) return kDefaultSec;
-    errno = 0;
-    char *end = nullptr;
-    const unsigned long long sec = std::strtoull(value, &end, 10);
-    // strtoull accepts a sign and leading spaces, and wraps "-1".
-    if (!isdigit(static_cast<unsigned char>(value[0])) || *end != '\0' ||
-        errno == ERANGE) {
-        LOG(WARNING) << "NvlinkTransport: invalid MC_NVLINK_REMAP_IDLE_SEC="
-                     << value << ", using " << kDefaultSec;
-        return kDefaultSec;
-    }
-    if (sec > kMaxSec) {
-        LOG(WARNING) << "NvlinkTransport: MC_NVLINK_REMAP_IDLE_SEC=" << value
-                     << " capped at " << kMaxSec;
-        return kMaxSec;
-    }
-    return sec;
-}
-
 NvlinkTransport::NvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy,
                                  bool use_fabric_mem)
     : use_fabric_mem_(use_fabric_mem), policy_(std::move(policy)) {
     if (!policy_) LOG(FATAL) << "NvlinkTransport requires a runtime policy";
-    remap_idle_ns_ = remapIdleSeconds() * 1000000000ull;
+    remap_idle_ns_ = nvlinkRemapIdleSeconds() * 1000000000ull;
     if (remap_idle_ns_ == 0) return;
     // Scan four times per window, so an idle mapping outlives it by <= 25%.
     const auto period = std::chrono::nanoseconds(remap_idle_ns_ / 4);

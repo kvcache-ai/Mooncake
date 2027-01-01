@@ -97,7 +97,8 @@ size_t get_hugepage_size_from_env(unsigned int *out_flags, bool use_memfd) {
 void *allocate_buffer_allocator_memory(size_t total_size,
                                        const std::string &protocol,
                                        size_t alignment,
-                                       DmaBufferAllocator *dma_allocator) {
+                                       DmaBufferAllocator *dma_allocator,
+                                       bool prefer_host_mmap) {
     const size_t default_alignment = facebook::cachelib::Slab::kSize;
     // Ensure total_size is a multiple of alignment
     if (alignment == default_alignment && total_size < alignment) {
@@ -106,13 +107,14 @@ void *allocate_buffer_allocator_memory(size_t total_size,
     }
 #if defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM)
     if (protocol == "ascend" || protocol == "ubshmem") {
-        return ascend_allocate_memory(total_size, protocol);
+        return ascend_allocate_memory(total_size, protocol, prefer_host_mmap);
     }
 #elif defined(USE_MEMFABRIC)
     if (protocol == "ascend") {
         return memfabric_allocate_memory(total_size, protocol);
     }
 #endif
+    (void)prefer_host_mmap;
 #if defined(USE_SUNRISE)
     if (protocol == "sunrise_link") {
         return sunrise_allocate_memory(
@@ -129,6 +131,14 @@ void *allocate_buffer_allocator_memory(size_t total_size,
     // the generic fallback; nullptr keeps the historical path below.
     if (dma_allocator && total_size > 0) {
         return dma_allocator->Alloc(total_size, alignment, -1);
+    }
+    // MNNVL client buffers are private host endpoints even in VRAM builds.
+    if (protocol == "mnnvl" || protocol == "nvlink_host") {
+        if (!alignment || (alignment & (alignment - 1)) ||
+            total_size > SIZE_MAX - (alignment - 1))
+            return nullptr;
+        return aligned_alloc(
+            alignment, ((total_size + alignment - 1) / alignment) * alignment);
     }
 #ifdef USE_VRAM_SEGMENT
     auto ret = allocate_vram_memory(total_size, protocol);
@@ -180,6 +190,10 @@ void free_memory(const std::string &protocol, void *ptr,
     // guaranteed by the allocator object identity.
     if (dma_allocator) {
         dma_allocator->Free(ptr);
+        return;
+    }
+    if (protocol == "mnnvl" || protocol == "nvlink_host") {
+        free(ptr);
         return;
     }
 #ifdef USE_VRAM_SEGMENT

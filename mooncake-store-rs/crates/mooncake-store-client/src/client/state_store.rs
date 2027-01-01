@@ -1,13 +1,40 @@
-include!("cold_tier_restore_state.rs");
+use super::helpers::now_ms;
+use super::remote::{ColdDeleteTarget, DeletePendingEntry};
+use super::state_core::{
+    AllocationIdentity, AllocationSpan, ClockEntry, ClockEntryId, EvictionToken, PendingColdDelete,
+    PendingDelete, PendingDeleteQueue, PendingEviction, PendingEvictionKind, PendingEvictionPhase,
+    PendingPublication, PendingReclaim, SegmentTransportMetadata, StorageClockState,
+    StorageOwnerState, StoreState,
+};
+use super::{
+    cold_tier, pending_publish_deadline_ms, ColdTierEvictionPriorityPolicy, HotReplicaTracker,
+    ReclaimQueueSnapshot, DEFAULT_OFFLOAD_MATERIALIZE_BATCH, DEFAULT_TRANSFER_STALL_TIMEOUT,
+};
+use crate::control_plane::RouteTrafficReport;
+use crate::memory::LocalMemoryState;
+use crate::observability::{registry, OperationTracker};
+use crate::transport::StoreTransport;
+use mooncake_store_core::{
+    AllocationRouteIdentity, ClientRuntimeId, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier,
+    Result, RouteState, RouteUpdate as RouteCasRequest, RouteVersion, SegmentName,
+    SegmentTargetChunk, StoreError,
+};
+use mooncake_store_rs_transport::SegmentInfo;
+use parking_lot::Mutex;
+use std::collections::BTreeSet;
+use std::ffi::c_void;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+use tracing::{debug, info, trace, warn};
 
 const BACKGROUND_EVICTION_BATCH_SIZE: usize = 256;
 
 const PENDING_EVICTION_CONFIRMATION_BATCH: usize = 32;
 const PENDING_EVICTION_MAX_ENTRIES: usize = 1024;
 const PENDING_EVICTION_RETRY_BASE_MS: u64 = 100;
-const PENDING_EVICTION_RETRY_MAX_MS: u64 = 10_000;
-const PENDING_DELETE_CONFIRMATION_BATCH: usize = 64;
-const PENDING_DELETE_MAX_ENTRIES: usize = 4096;
+pub(super) const PENDING_EVICTION_RETRY_MAX_MS: u64 = 10_000;
+pub(super) const PENDING_DELETE_CONFIRMATION_BATCH: usize = 64;
+pub(super) const PENDING_DELETE_MAX_ENTRIES: usize = 4096;
 const PENDING_DELETE_RETRY_BASE_MS: u64 = 100;
 const PENDING_DELETE_RETRY_MAX_MS: u64 = 60_000;
 const PENDING_DELETE_WARN_AFTER_ATTEMPTS: u32 = 10;
@@ -15,9 +42,61 @@ const PENDING_DELETE_RECLAIM_PREPARE_TTL_MS: u64 = 60_000;
 const STALE_CANDIDATE_RECONCILE_MIN_INTERVAL_MS: u64 = 100;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(in super) struct EvictionAttempt {
-    pub(in super) made_progress: bool,
-    pub(in super) dropped_without_cold: bool,
+pub(super) struct EvictionAttempt {
+    pub(super) evicted: bool,
+    pub(super) dropped_without_cold: bool,
+    // A concurrent release may have made space. Retry allocation before
+    // picking another victim, without counting the stale candidate again.
+    retired_stale: bool,
+}
+
+impl EvictionAttempt {
+    const EVICTED: Self = Self {
+        evicted: true,
+        dropped_without_cold: false,
+        retired_stale: false,
+    };
+
+    const RETIRED_STALE: Self = Self {
+        evicted: false,
+        dropped_without_cold: false,
+        retired_stale: true,
+    };
+
+    pub(super) fn made_progress(self) -> bool {
+        self.evicted || self.retired_stale
+    }
+}
+
+#[derive(Default)]
+struct EvictionBatch {
+    evicted: usize,
+    retired_stale: bool,
+}
+
+impl EvictionBatch {
+    fn made_progress(&self) -> bool {
+        self.evicted != 0 || self.retired_stale
+    }
+
+    fn record(&mut self, attempt: EvictionAttempt) {
+        self.evicted = self.evicted.saturating_add(usize::from(attempt.evicted));
+        self.retired_stale |= attempt.retired_stale;
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.evicted = self.evicted.saturating_add(other.evicted);
+        self.retired_stale |= other.retired_stale;
+    }
+
+    // The single-victim path reports at most one eviction per attempt.
+    fn as_attempt(&self) -> EvictionAttempt {
+        EvictionAttempt {
+            evicted: self.evicted != 0,
+            retired_stale: self.retired_stale,
+            ..EvictionAttempt::default()
+        }
+    }
 }
 
 struct StaleCandidateReconcileGuard<'a> {
@@ -32,22 +111,20 @@ impl Drop for StaleCandidateReconcileGuard<'_> {
     }
 }
 
-
-
 impl StoreState {
-    fn memory_ref(&self) -> Result<&LocalMemoryState> {
+    pub(super) fn memory_ref(&self) -> Result<&LocalMemoryState> {
         self.memory
             .as_ref()
             .ok_or_else(|| StoreError::InvalidState("local memory is not registered".to_string()))
     }
 
-    fn memory_mut(&mut self) -> Result<&mut LocalMemoryState> {
+    pub(super) fn memory_mut(&mut self) -> Result<&mut LocalMemoryState> {
         self.memory
             .as_mut()
             .ok_or_else(|| StoreError::InvalidState("local memory is not registered".to_string()))
     }
 
-    fn next_segment_name(&mut self, primary: &SegmentName) -> SegmentName {
+    pub(super) fn next_segment_name(&mut self, primary: &SegmentName) -> SegmentName {
         loop {
             let segment_name =
                 SegmentName::new(format!("{}-ext-{}", primary.0, self.next_local_segment_id));
@@ -62,7 +139,11 @@ impl StoreState {
         }
     }
 
-    fn open_segment(&mut self, transport: &dyn StoreTransport, segment_name: &str) -> Result<u64> {
+    pub(super) fn open_segment(
+        &mut self,
+        transport: &dyn StoreTransport,
+        segment_name: &str,
+    ) -> Result<u64> {
         if let Some(handle) = self.remote_segments.get(segment_name) {
             return Ok(*handle);
         }
@@ -86,7 +167,7 @@ impl StoreState {
         Ok(())
     }
 
-    fn invalidate_remote_segment(&mut self, segment_name: &str) {
+    pub(super) fn invalidate_remote_segment(&mut self, segment_name: &str) {
         let mut open_names = vec![segment_name.to_string()];
         for ((_, cached_segment), metadata) in &self.segment_target_metadata {
             if cached_segment.0 == segment_name {
@@ -121,11 +202,11 @@ impl StoreState {
         self.open_segment(transport, segment_name)
     }
 
-    fn cached_segment_info(&self, segment_name: &str) -> Option<SegmentInfo> {
+    pub(super) fn cached_segment_info(&self, segment_name: &str) -> Option<SegmentInfo> {
         self.remote_segment_infos.get(segment_name).cloned()
     }
 
-    fn cached_segment_target_metadata(
+    pub(super) fn cached_segment_target_metadata(
         &self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -135,7 +216,7 @@ impl StoreState {
             .cloned()
     }
 
-    fn cached_segment_target_chunks(
+    pub(super) fn cached_segment_target_chunks(
         &self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -144,7 +225,7 @@ impl StoreState {
             .map(|metadata| metadata.target_chunks)
     }
 
-    fn cache_segment_target_metadata(
+    pub(super) fn cache_segment_target_metadata(
         &mut self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -184,7 +265,7 @@ impl StoreState {
         names
     }
 
-    fn open_segment_with_info(
+    pub(super) fn open_segment_with_info(
         &mut self,
         transport: &dyn StoreTransport,
         segment_name: &str,
@@ -219,7 +300,7 @@ impl StoreState {
         }
     }
 
-    fn register_external_buffer(
+    pub(super) fn register_external_buffer(
         &mut self,
         transport: &dyn StoreTransport,
         buffer: *mut c_void,
@@ -231,7 +312,7 @@ impl StoreState {
         Ok(())
     }
 
-    fn unregister_external_buffer(
+    pub(super) fn unregister_external_buffer(
         &mut self,
         transport: &dyn StoreTransport,
         buffer: *mut c_void,
@@ -253,7 +334,7 @@ impl StoreState {
         }
     }
 
-    fn registered_buffer_size(&self, buffer: *mut c_void) -> Result<usize> {
+    pub(super) fn registered_buffer_size(&self, buffer: *mut c_void) -> Result<usize> {
         self.registered_buffers
             .get(&(buffer as usize))
             .copied()
@@ -262,7 +343,7 @@ impl StoreState {
             })
     }
 
-    fn buffer_is_registered(&self, buffer: *mut c_void, size: usize) -> bool {
+    pub(super) fn buffer_is_registered(&self, buffer: *mut c_void, size: usize) -> bool {
         let start = buffer as usize;
         let Some(end) = start.checked_add(size) else {
             return false;
@@ -311,7 +392,7 @@ impl StoreState {
         Ok(())
     }
 
-    fn enqueue_pending_reclaim(&mut self, reclaim: PendingReclaim) {
+    pub(super) fn enqueue_pending_reclaim(&mut self, reclaim: PendingReclaim) {
         let insertion_index = self
             .pending_reclaims
             .iter()
@@ -320,7 +401,7 @@ impl StoreState {
         self.pending_reclaims.insert(insertion_index, reclaim);
     }
 
-    fn take_due_reclaims(&mut self, now_ms: u64) -> Vec<PendingReclaim> {
+    pub(super) fn take_due_reclaims(&mut self, now_ms: u64) -> Vec<PendingReclaim> {
         let mut ready = Vec::new();
         while self
             .pending_reclaims
@@ -342,1165 +423,8 @@ impl StoreState {
     }
 }
 
-#[cfg(test)]
-mod state_store_tests {
-    use super::*;
-    use mooncake_store_rs_transport::{SegmentBuffer, SegmentKind, TransferProgress};
-    use parking_lot::Mutex;
-    use std::ffi::c_void;
-    use std::sync::Arc;
-
-    #[derive(Default)]
-    struct CountingTransportState {
-        open_calls: usize,
-        close_calls: usize,
-        info_calls: usize,
-        cached_descriptors: Vec<(String, String)>,
-    }
-
-    #[derive(Default, Clone)]
-    struct CountingTransport {
-        state: Arc<Mutex<CountingTransportState>>,
-    }
-
-    impl CountingTransport {
-        fn counts(&self) -> (usize, usize, usize) {
-            let state = self.state.lock();
-            (state.open_calls, state.close_calls, state.info_calls)
-        }
-
-        fn cached_descriptors(&self) -> Vec<(String, String)> {
-            self.state.lock().cached_descriptors.clone()
-        }
-    }
-
-    impl StoreTransport for CountingTransport {
-        fn segment_name(&self) -> Result<String> {
-            Ok("counting-segment".to_string())
-        }
-
-        fn rpc_server_address(&self) -> Result<(String, u16)> {
-            Ok(("127.0.0.1".to_string(), 0))
-        }
-
-        fn open_segment(&self, _segment_name: &str) -> Result<u64> {
-            let mut state = self.state.lock();
-            state.open_calls += 1;
-            Ok(7)
-        }
-
-        fn close_segment(&self, _handle: u64) -> Result<()> {
-            self.state.lock().close_calls += 1;
-            Ok(())
-        }
-
-        fn get_segment_info(&self, _handle: u64) -> Result<SegmentInfo> {
-            let mut state = self.state.lock();
-            state.info_calls += 1;
-            Ok(SegmentInfo {
-                kind: SegmentKind::Memory,
-                buffers: vec![SegmentBuffer {
-                    base: 64,
-                    length: 4096,
-                    location: "cpu:0".to_string(),
-                }],
-            })
-        }
-
-        fn cache_remote_segment_descriptor(
-            &self,
-            segment_name: &str,
-            descriptor_json: &str,
-        ) -> Result<()> {
-            self.state
-                .lock()
-                .cached_descriptors
-                .push((segment_name.to_string(), descriptor_json.to_string()));
-            Ok(())
-        }
-
-        fn allocate_memory(&self, _size: usize, _location: &str) -> Result<*mut c_void> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn free_memory(&self, _addr: *mut c_void) -> Result<()> {
-            Ok(())
-        }
-
-        fn register_memory(&self, _addr: *mut c_void, _size: usize) -> Result<()> {
-            Ok(())
-        }
-
-        fn unregister_memory(&self, _addr: *mut c_void, _size: usize) -> Result<()> {
-            Ok(())
-        }
-
-        fn allocate_batch(&self, _batch_size: usize) -> Result<u64> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn free_batch(&self, _batch_id: u64) -> Result<()> {
-            Ok(())
-        }
-
-        fn submit(&self, _batch_id: u64, _requests: &[TransferRequest]) -> Result<()> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn submit_with_hints(
-            &self,
-            _batch_id: u64,
-            _requests: &[TransferRequest],
-            _hints: &TransferBatchHints,
-        ) -> Result<()> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn task_status(&self, _batch_id: u64, _task_id: usize) -> Result<TransferProgress> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn overall_status(&self, _batch_id: u64) -> Result<TransferProgress> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-    }
-
-    #[test]
-    fn open_segment_with_info_reuses_cached_segment_info() {
-        let transport = CountingTransport::default();
-        let mut state = StoreState::default();
-
-        let (handle_a, info_a) = state
-            .open_segment_with_info(&transport, "remote-a")
-            .expect("first open should succeed");
-        let (handle_b, info_b) = state
-            .open_segment_with_info(&transport, "remote-a")
-            .expect("cached open should succeed");
-
-        assert_eq!(handle_a, handle_b);
-        assert_eq!(info_a, info_b);
-        assert_eq!(transport.counts(), (1, 0, 1));
-
-        state.invalidate_remote_segment("remote-a");
-        let (_handle_c, _info_c) = state
-            .open_segment_with_info(&transport, "remote-a")
-            .expect("reopen after invalidation should succeed");
-
-        assert_eq!(transport.counts(), (2, 0, 2));
-    }
-
-    #[test]
-    fn invalidate_remote_segment_clears_cached_transport_endpoint_handle() {
-        let transport = CountingTransport::default();
-        let mut state = StoreState::default();
-        let owner = ClientRuntimeId::new("remote-owner", ClientEpoch(1));
-        let segment_name = SegmentName::new("logical-segment");
-        state.cache_segment_target_metadata(
-            &owner,
-            &segment_name,
-            &[],
-            Some("10.0.0.8:12001".to_string()),
-            None,
-        );
-
-        state
-            .open_segment_with_info(&transport, "10.0.0.8:12001")
-            .expect("endpoint open should succeed");
-        state.invalidate_remote_segment(&segment_name.0);
-        assert!(state
-            .cached_segment_target_metadata(&owner, &segment_name)
-            .is_none());
-        state
-            .open_segment_with_info(&transport, "10.0.0.8:12001")
-            .expect("endpoint should reopen after logical invalidation");
-
-        assert_eq!(transport.counts(), (2, 0, 2));
-    }
-
-    #[test]
-    fn preload_remote_segment_descriptor_uses_exact_transport_endpoint_metadata() {
-        let transport = CountingTransport::default();
-        let mut state = StoreState::default();
-        let owner = ClientRuntimeId::new("remote-owner", ClientEpoch(1));
-        let primary = SegmentName::new("logical-segment");
-        let extra = SegmentName::new("logical-segment-ext-1");
-        state.cache_segment_target_metadata(
-            &owner,
-            &primary,
-            &[],
-            Some("10.0.0.8:12001".to_string()),
-            Some("primary-descriptor".to_string()),
-        );
-        state.cache_segment_target_metadata(
-            &owner,
-            &extra,
-            &[],
-            Some("10.0.0.8:12002".to_string()),
-            Some("extra-descriptor".to_string()),
-        );
-
-        state
-            .open_segment_with_info(&transport, "10.0.0.8:12002")
-            .expect("endpoint open should succeed");
-
-        assert_eq!(
-            transport.cached_descriptors(),
-            vec![("10.0.0.8:12002".to_string(), "extra-descriptor".to_string())]
-        );
-    }
-
-    #[test]
-    fn cache_stale_detects_segment_handle_error() {
-        let error = StoreError::Transport("stale segment handle".to_string());
-        assert!(
-            remote_segment_cache_stale(&error),
-            "errors containing 'segment handle' should be detected as stale"
-        );
-    }
-
-    #[test]
-    fn cache_stale_detects_outside_segment_error() {
-        let error = StoreError::Transport(
-            "segment offset 53686206464 length 1540096 is outside segment \
-             sm-16--487fdbe0-ext-1 (total_capacity=34359738368, num_buffers=1)"
-                .to_string(),
-        );
-        assert!(
-            remote_segment_cache_stale(&error),
-            "'outside segment' errors should trigger cache refresh"
-        );
-    }
-
-    #[test]
-    fn cache_stale_rejects_unrelated_transport_error() {
-        let error = StoreError::Transport("connection refused".to_string());
-        assert!(
-            !remote_segment_cache_stale(&error),
-            "unrelated transport errors should not be treated as stale cache"
-        );
-    }
-
-    #[test]
-    fn cache_stale_rejects_allocator_error() {
-        let error = StoreError::Allocator("out of memory".to_string());
-        assert!(
-            !remote_segment_cache_stale(&error),
-            "allocator errors should not be treated as stale cache"
-        );
-    }
-
-    #[test]
-    fn cache_refreshable_accepts_transport_errors() {
-        let error = StoreError::Transport("any transport error".to_string());
-        assert!(remote_segment_cache_refreshable(&error));
-    }
-
-    #[test]
-    fn cache_refreshable_accepts_not_found_errors() {
-        let error = StoreError::NotFound("segment not found".to_string());
-        assert!(remote_segment_cache_refreshable(&error));
-    }
-
-    #[test]
-    fn cache_refreshable_rejects_allocator_errors() {
-        let error = StoreError::Allocator("allocator failure".to_string());
-        assert!(!remote_segment_cache_refreshable(&error));
-    }
-    fn test_runtime() -> ClientRuntimeId {
-        ClientRuntimeId::new("test-owner", ClientEpoch(1))
-    }
-
-    fn test_route(key: &str, runtime: &ClientRuntimeId) -> ObjectRoute {
-        ObjectRoute {
-            storage_policy: None,
-            key: ObjectKey(key.to_string()),
-            namespace: None,
-            logical_key: None,
-            canonical_key: None,
-            sharing_scope: None,
-            qos_tier: None,
-            version: RouteVersion(1),
-            state: RouteState::Active,
-            compatibility: CompatibilityDescriptor::default(),
-            replicas: vec![ReplicaRoute {
-                owner: runtime.clone(),
-                segment_name: SegmentName("seg-0".to_string()),
-                allocation_id: None,
-                offset: Some(0),
-                segment_offset: 0,
-                length: 1024,
-                checksum: None,
-                tier: ReplicaTier::Dram,
-                priority: 0,
-            }],
-            cold_backing: None,
-            nof_backing: None,
-        }
-    }
-
-    #[test]
-    fn clock_reuses_slots_after_mixed_replica_and_key_removal() {
-        let runtime = test_runtime();
-        let mut clock = StorageClockState::default();
-        let mut route = test_route("multi", &runtime);
-        let mut second = route.replicas[0].clone();
-        second.segment_offset = 1024;
-        route.replicas.push(second);
-        clock.track_route(&route, &runtime);
-        let id = clock.entries[0].as_ref().unwrap().id.clone();
-        clock.remove_id(&id);
-        clock.remove_id(&id);
-        clock.remove_key(&route.key);
-        clock.remove_key(&route.key);
-        assert_eq!(clock.free_slots.len(), 2);
-        clock.track_route(&test_route("new-a", &runtime), &runtime);
-        clock.track_route(&test_route("new-b", &runtime), &runtime);
-        assert_eq!(clock.entries.len(), 2);
-        assert!(clock.free_slots.is_empty());
-        assert_eq!(clock.by_id.len(), 2);
-        assert_eq!(clock.by_key.len(), 2);
-        assert!(clock.entries.iter().all(Option::is_some));
-    }
-
-    #[test]
-    fn clock_slot_reuse_preserves_live_indexes_during_churn() {
-        let runtime = test_runtime();
-        let mut clock = StorageClockState::default();
-        let mut live = BTreeSet::new();
-        let mut seed = 7u64;
-        for _ in 0..4096 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let route = test_route(&format!("key-{}", (seed >> 32) % 64), &runtime);
-            if seed & 1 == 0 {
-                clock.sync_route(&route, &runtime);
-                live.insert(route.key.clone());
-            } else {
-                clock.untrack_route(&route, &runtime);
-                live.remove(&route.key);
-            }
-            let vacant = clock.free_slots.iter().copied().collect::<BTreeSet<_>>();
-            assert_eq!(vacant.len(), clock.free_slots.len());
-            assert_eq!(clock.by_key.keys().cloned().collect::<BTreeSet<_>>(), live);
-            assert_eq!(clock.by_id.len(), live.len());
-            for (index, entry) in clock.entries.iter().enumerate() {
-                match entry {
-                    Some(entry) => {
-                        assert!(!vacant.contains(&index));
-                        assert_eq!(clock.by_id.get(&entry.id), Some(&index));
-                        assert!(clock.by_key[&entry.id.route_key].contains(&index));
-                    }
-                    None => assert!(vacant.contains(&index)),
-                }
-            }
-        }
-        assert!(clock.entries.len() <= 64);
-    }
-
-    #[test]
-    fn clock_scan_continues_past_a_chunk_and_respects_segment_affinity() {
-        let runtime = test_runtime();
-        let tracker = HotReplicaTracker::default();
-        let target = SegmentName("target".to_string());
-        for i in 0..HotReplicaTracker::CLOCK_SCAN_CHUNK {
-            tracker.track_route(&test_route(&format!("other-{i}"), &runtime), &runtime);
-        }
-        let mut route = test_route("last", &runtime);
-        route.replicas[0].segment_name = target.clone();
-        tracker.track_route(&route, &runtime);
-        tracker.mark_hot_keys(std::slice::from_ref(&route.key));
-
-        let pick = || tracker.pick_victim(Some(&target), ColdTierEvictionPriorityPolicy::Clock, 0);
-        assert_eq!(pick().unwrap().route_key, route.key);
-        assert_eq!(tracker.clock.lock().hand, 0);
-        tracker.untrack_route(&route, &runtime);
-        assert!(pick().is_none());
-    }
-
-    #[test]
-    fn clock_scan_rechecks_reused_slots_between_chunks() {
-        let runtime = test_runtime();
-        let mut clock = StorageClockState::default();
-        let first = test_route("first", &runtime);
-        let old = test_route("old", &runtime);
-        clock.track_route(&first, &runtime);
-        clock.track_route(&old, &runtime);
-        clock.mark_hot_keys(std::slice::from_ref(&first.key));
-        let mut scan = ClockScan::new(clock.entries.len());
-        assert!(clock.scan_clock(None, 1, &mut scan).is_none());
-        clock.untrack_route(&old, &runtime);
-        let new = test_route("new", &runtime);
-        clock.track_fresh_route(&new, &runtime);
-        assert!(clock.scan_clock(None, 2, &mut scan).is_none());
-        assert_eq!(
-            clock.scan_clock(None, 1, &mut scan).unwrap().route_key,
-            new.key
-        );
-    }
-
-    #[test]
-    fn clock_scan_preserves_initial_ring_on_growth() {
-        let runtime = test_runtime();
-        let tracker = HotReplicaTracker::default();
-        let target = test_route("target", &runtime);
-        // The only matching entry requires the very last step of the third pass.
-        tracker
-            .clock
-            .lock()
-            .entries
-            .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK, || None);
-        tracker.track_route(&target, &runtime);
-        tracker.mark_hot_keys(std::slice::from_ref(&target.key));
-        let mut other = test_route("other", &runtime);
-        other.replicas[0].segment_name = SegmentName::new("other");
-        *tracker.before_handoff.lock() = Some(Box::new(move |clock| {
-            clock.track_route(&other, &runtime);
-        }));
-
-        let victim = tracker.pick_victim(
-            Some(&target.replicas[0].segment_name),
-            ColdTierEvictionPriorityPolicy::Clock,
-            0,
-        );
-        assert_eq!(victim.unwrap().route_key, target.key);
-        assert_eq!(
-            tracker.clock.lock().entries.len(),
-            HotReplicaTracker::CLOCK_SCAN_CHUNK + 2
-        );
-    }
-
-    #[test]
-    fn clock_scan_bounds_reheating_and_skips_retries_for_missing_segments() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        // Exactly one chunk per pass. Reheat after the first or second pass,
-        // on every handoff, or search for a segment with no matching entry.
-        for (reheat, missing, expected_passes) in
-            [(1, false, 4), (2, false, 5), (0, false, 5), (0, true, 3)]
-        {
-            let runtime = test_runtime();
-            let tracker = HotReplicaTracker::default();
-            let target = test_route("target", &runtime);
-            tracker.track_route(&target, &runtime);
-            tracker.mark_hot_keys(std::slice::from_ref(&target.key));
-            tracker
-                .clock
-                .lock()
-                .entries
-                .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK, || None);
-            let count = Arc::new(AtomicUsize::new(0));
-            let handoffs = count.clone();
-            let key = target.key.clone();
-            *tracker.before_handoff.lock() = Some(Box::new(move |clock| {
-                let pass = handoffs.fetch_add(1, Ordering::Relaxed) + 1;
-                assert!(pass < expected_passes);
-                if reheat == 0 || pass == reheat {
-                    clock.mark_hot_keys(std::slice::from_ref(&key));
-                }
-            }));
-            let segment = SegmentName::new("absent");
-            let victim = tracker.pick_victim(
-                missing.then_some(&segment),
-                ColdTierEvictionPriorityPolicy::Clock,
-                0,
-            );
-            assert_eq!(
-                victim.map(|id| id.route_key),
-                (reheat != 0).then_some(target.key)
-            );
-            assert_eq!(count.load(Ordering::Relaxed) + 1, expected_passes);
-        }
-    }
-
-    #[test]
-    fn clock_reservation_rechecks_identity_and_prefers_cold_entries() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        for replace in [false, true] {
-            let tracker = HotReplicaTracker::default();
-            let runtime = test_runtime();
-            let hot = test_route("hot", &runtime);
-            let cold = test_route("cold", &runtime);
-            tracker.track_route(&hot, &runtime);
-            tracker.track_route(&cold, &runtime);
-            tracker.untrack_route(&cold, &runtime);
-            tracker.mark_hot_keys(std::slice::from_ref(&hot.key));
-            tracker
-                .clock
-                .lock()
-                .entries
-                .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK, || None);
-            let pass = AtomicUsize::new(0);
-            let cold_key = cold.key.clone();
-            *tracker.before_handoff.lock() = Some(Box::new(move |clock| {
-                if pass.fetch_add(1, Ordering::Relaxed) == 3 {
-                    if replace {
-                        clock.untrack_route(&hot, &runtime);
-                        let mut replacement = hot.clone();
-                        replacement.replicas[0].allocation_id = Some(99);
-                        clock.track_fresh_route(&replacement, &runtime);
-                    } else {
-                        clock.track_route(&cold, &runtime);
-                    }
-                } else {
-                    clock.mark_hot_keys(std::slice::from_ref(&hot.key));
-                }
-            }));
-            let choice = tracker.select_victim(
-                None,
-                ColdTierEvictionPriorityPolicy::Clock,
-                0,
-                ReadCreditPolicy::AllowOneOverride,
-            );
-            if replace {
-                assert!(choice.is_none());
-            } else {
-                assert!(matches!(choice, Some(ClockChoice::Cold(id)) if id.route_key == cold_key));
-            }
-        }
-    }
-
-    #[test]
-    fn clock_scan_stops_if_ring_shrinks() {
-        check_invalidated_fallback(true);
-    }
-
-    #[test]
-    fn clock_reservation_skips_hit_after_last_visit() {
-        check_invalidated_fallback(false);
-    }
-
-    fn check_invalidated_fallback(shrink: bool) {
-        let tracker = HotReplicaTracker::default();
-        let runtime = test_runtime();
-        let hot = test_route("hot", &runtime);
-        tracker.track_route(&hot, &runtime);
-        tracker.mark_hot_keys(std::slice::from_ref(&hot.key));
-        let mut clock = tracker.clock.lock();
-        clock
-            .entries
-            .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK + 1, || None);
-        drop(clock);
-        *tracker.before_handoff.lock() = Some(Box::new(move |clock| {
-            // One handoff after the first chunk, one at each wrap. The
-            // fifth visit to slot zero precedes the last handoff.
-            if shrink {
-                clock.entries.truncate(1);
-            } else {
-                clock.mark_hot_keys(std::slice::from_ref(&hot.key));
-            }
-        }));
-        assert!(tracker
-            .select_victim(
-                None,
-                ColdTierEvictionPriorityPolicy::Clock,
-                0,
-                ReadCreditPolicy::AllowOneOverride,
-            )
-            .is_none());
-    }
-
-    #[test]
-    fn clock_scan_allows_updates_but_excludes_other_pickers() {
-        use std::sync::mpsc::sync_channel;
-
-        let tracker = HotReplicaTracker::default();
-        let runtime = test_runtime();
-        let route = test_route("hot", &runtime);
-        tracker.track_route(&route, &runtime);
-        tracker.mark_hot_keys(std::slice::from_ref(&route.key));
-        tracker
-            .clock
-            .lock()
-            .entries
-            .resize_with(16 * HotReplicaTracker::CLOCK_SCAN_CHUNK, || None);
-        let (tx, rx) = sync_channel(0);
-        let mut start = Some(tx);
-        *tracker.before_handoff.lock() = Some(Box::new(move |_| {
-            if let Some(tx) = start.take() {
-                tx.send(()).unwrap();
-            }
-            std::thread::yield_now();
-        }));
-
-        std::thread::scope(|scope| {
-            let tracker_ref = &tracker;
-            let update = scope.spawn(move || {
-                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-                let mut clock = tracker_ref.clock.lock();
-                assert!(tracker_ref.selection.try_lock().is_none());
-                clock.mark_hot_keys(&[route.key]);
-            });
-            assert!(tracker
-                .pick_victim(None, ColdTierEvictionPriorityPolicy::Clock, 0)
-                .is_some());
-            update.join().unwrap();
-        });
-    }
-
-    #[test]
-    fn clock_reused_slots_reset_heat_without_resetting_scan_cursors() {
-        let runtime = test_runtime();
-        let mut clock = StorageClockState::default();
-        let hot = test_route("hot", &runtime);
-        let removed_hot = test_route("removed-hot", &runtime);
-        let removed_fresh = test_route("removed-fresh", &runtime);
-        clock.track_route(&hot, &runtime);
-        clock.track_route(&removed_hot, &runtime);
-        clock.track_fresh_route(&removed_fresh, &runtime);
-        clock.mark_hot_keys(&[hot.key.clone(), removed_hot.key.clone()]);
-        clock.hand = 2;
-        clock.stale_reclaim_hand = 1;
-        clock.remove_key(&removed_hot.key);
-        clock.untrack_route(&removed_fresh, &runtime);
-
-        let cold = test_route("new-cold", &runtime);
-        let fresh = test_route("new-fresh", &runtime);
-        clock.track_route(&cold, &runtime);
-        clock.track_fresh_route(&fresh, &runtime);
-        assert_eq!(clock.entries.len(), 3);
-        assert_eq!((clock.hand, clock.stale_reclaim_hand), (2, 1));
-        let cold_entry = clock.entries[clock.by_key[&cold.key][0]].as_ref().unwrap();
-        assert!(!cold_entry.hot && !cold_entry.fresh_write);
-        assert_eq!(cold_entry.hot_credit, 0);
-        let hot_entry = clock.entries[clock.by_key[&hot.key][0]].as_ref().unwrap();
-        assert_eq!(hot_entry.hot_credit, StorageClockState::READ_HOT_CLOCK_CREDIT);
-
-        // Reuse may change the order of equally cold entries, but must not
-        // transfer a removed entry's heat or bypass the fresh-write grace.
-        let victim = clock.pick_victim_clock(None).unwrap();
-        assert_eq!(victim.route_key, cold.key);
-        clock.remove_id(&victim);
-        let victim = clock.pick_victim_clock(None).unwrap();
-        assert_eq!(victim.route_key, fresh.key);
-        clock.remove_id(&victim);
-        let victim = clock.pick_victim_clock(None).unwrap();
-        assert_eq!(victim.route_key, hot.key);
-        clock.remove_id(&victim);
-        assert!(clock.pick_victim_clock(None).is_none());
-        assert!(clock.reclaim_candidate_keys(None, 3).is_empty());
-    }
-
-    #[test]
-    fn clock_nof_resync_reuses_slots_and_removes_stale_targets() {
-        let runtime = test_runtime();
-        let mut route = test_route("nof-reuse", &runtime);
-        route.replicas.clear();
-        route.nof_backing = Some(mooncake_store_core::NofBackingRoute {
-            owner: runtime.clone(),
-            target_id: "primary".to_string(),
-            object_locator: "primary-locator".to_string(),
-            length: 1024,
-            checksum: None,
-            state: mooncake_store_core::ColdBackingState::Materialized,
-            replicas: vec![mooncake_store_core::NofBackingReplica {
-                owner: runtime.clone(),
-                target_id: "secondary".to_string(),
-                object_locator: "secondary-locator".to_string(),
-            }],
-        });
-        let mut clock = StorageClockState::default();
-        clock.sync_nof_route(&route, &runtime, true);
-        for _ in 0..8 {
-            clock.sync_nof_route(&route, &runtime, false);
-            assert_eq!(clock.entries.len(), 2);
-            assert_eq!(clock.by_id.len(), 2);
-            assert!(clock.free_slots.is_empty());
-        }
-        route.nof_backing.as_mut().unwrap().replicas.clear();
-        clock.sync_nof_route(&route, &runtime, false);
-        assert_eq!(clock.free_slots.len(), 1);
-        assert!(clock
-            .pick_victim_clock(Some(&nof_backing_clock_segment("secondary")))
-            .is_none());
-        let victim = clock
-            .pick_victim_clock(Some(&nof_backing_clock_segment("primary")))
-            .unwrap();
-        assert_eq!(victim.route_key, route.key);
-        clock.remove_id(&victim);
-        clock.remove_key(&route.key);
-        assert_eq!(clock.free_slots.len(), 2);
-        assert!(clock.by_id.is_empty() && clock.by_key.is_empty());
-    }
-
-    #[test]
-    fn clock_rebuild_discards_old_vacancies() {
-        let runtime = test_runtime();
-        let tracker = HotReplicaTracker::default();
-        for key in ["old-a", "old-b", "old-c"] {
-            tracker.track_route(&test_route(key, &runtime), &runtime);
-        }
-        tracker.remove_key(&ObjectKey::new("old-c"));
-        assert_eq!(tracker.clock.lock().free_slots, vec![2]);
-
-        tracker.rebuild(&[test_route("rebuilt", &runtime)], &runtime);
-        assert!(tracker.clock.lock().free_slots.is_empty());
-        tracker.track_route(&test_route("after-rebuild", &runtime), &runtime);
-        let clock = tracker.clock.lock();
-        assert_eq!(clock.entries.len(), 2);
-        assert_eq!(clock.by_id.len(), 2);
-        assert!(clock.entries.iter().all(Option::is_some));
-    }
-
-    #[test]
-    fn tracked_route_hits_do_not_accumulate_pending_hot_keys() {
-        let runtime = test_runtime();
-        let mut clock = StorageClockState::default();
-
-        for round in 0..100 {
-            let key = format!("object-{round}");
-            let route = test_route(&key, &runtime);
-            clock.track_route(&route, &runtime);
-            clock.mark_hot_keys(&[ObjectKey(key)]);
-        }
-
-        assert_eq!(
-            clock.pending_hot_keys.len(),
-            0,
-            "hits for already tracked routes should be applied directly"
-        );
-    }
-
-    #[test]
-    fn pending_route_hit_is_consumed_when_route_arrives() {
-        let runtime = test_runtime();
-        let mut clock = StorageClockState::default();
-        let mut route = test_route("delayed-route", &runtime);
-        let mut second_replica = route.replicas[0].clone();
-        second_replica.segment_name = SegmentName("seg-1".to_string());
-        route.replicas.push(second_replica);
-
-        clock.mark_hot_keys(std::slice::from_ref(&route.key));
-        assert_eq!(clock.pending_hot_keys.len(), 1);
-
-        clock.track_route(&route, &runtime);
-
-        assert!(clock.pending_hot_keys.is_empty());
-        assert_eq!(
-            clock
-                .entries
-                .iter()
-                .filter_map(Option::as_ref)
-                .filter(|entry| entry.hot)
-                .count(),
-            2,
-            "the pending hit should mark every local replica hot"
-        );
-    }
-
-    #[test]
-    fn removed_clock_slots_are_recorded_for_constant_time_reuse() {
-        let runtime = test_runtime();
-        let mut clock = StorageClockState::default();
-        let first = test_route("first", &runtime);
-        let second = test_route("second", &runtime);
-        clock.track_route(&first, &runtime);
-        clock.track_route(&second, &runtime);
-
-        clock.remove_key(&first.key);
-
-        assert_eq!(clock.free_slots, vec![0]);
-
-        let third = test_route("third", &runtime);
-        clock.track_route(&third, &runtime);
-
-        assert!(clock.free_slots.is_empty());
-        assert_eq!(clock.entries.len(), 2, "the vacant slot should be reused");
-        let mut occupied_slots = clock.by_id.values().copied().collect::<Vec<_>>();
-        occupied_slots.sort_unstable();
-        assert_eq!(occupied_slots, vec![0, 1]);
-    }
-
-    #[test]
-    fn rebuild_without_clear_degrades_clock_to_all_hot() {
-        let runtime = test_runtime();
-
-        let mut clock = StorageClockState::default();
-        let mut routes = Vec::new();
-        for index in 0..8 {
-            let route = test_route(&format!("k-{index}"), &runtime);
-            clock.track_route(&route, &runtime);
-            routes.push(route);
-        }
-        for index in 0..8 {
-            clock
-                .pending_hot_keys
-                .insert(ObjectKey(format!("k-{index}")));
-        }
-        assert_eq!(clock.pending_hot_keys.len(), 8);
-
-        // Simulate rebuild WITHOUT clearing pending_hot_keys (old behavior).
-        let mut rebuilt = StorageClockState {
-            pending_hot_keys: clock.pending_hot_keys.clone(),
-            ..StorageClockState::default()
-        };
-        for route in &routes {
-            rebuilt.track_route(route, &runtime);
-        }
-
-        let cold_before_rotation = rebuilt
-            .entries
-            .iter()
-            .filter_map(Option::as_ref)
-            .filter(|entry| !entry.hot)
-            .count();
-        assert_eq!(
-            cold_before_rotation, 0,
-            "without clear, every rebuilt entry starts hot — clock loses temporal discrimination"
-        );
-    }
-
-    #[test]
-    fn rebuild_with_fresh_clock_restores_cold_entries() {
-        let runtime = test_runtime();
-
-        let mut clock = StorageClockState::default();
-        let mut routes = Vec::new();
-        for index in 0..8 {
-            let route = test_route(&format!("k-{index}"), &runtime);
-            clock.track_route(&route, &runtime);
-            routes.push(route);
-        }
-        for index in 0..8 {
-            clock.mark_hot_keys(&[ObjectKey(format!("k-{index}"))]);
-        }
-
-        // Simulate rebuild WITHOUT inheriting pending_hot_keys (fixed behavior).
-        let mut rebuilt = StorageClockState::default();
-        for route in &routes {
-            rebuilt.track_route(route, &runtime);
-        }
-
-        let cold_count = rebuilt
-            .entries
-            .iter()
-            .filter_map(Option::as_ref)
-            .filter(|entry| !entry.hot)
-            .count();
-        assert_eq!(
-            cold_count, 8,
-            "fresh rebuild starts all entries cold — no stale hotness inherited"
-        );
-
-        // After rebuild, mark_hot_keys only protects genuinely active keys.
-        rebuilt.mark_hot_keys(&[ObjectKey("k-0".to_string())]);
-
-        let hot_count = rebuilt
-            .entries
-            .iter()
-            .filter_map(Option::as_ref)
-            .filter(|entry| entry.hot)
-            .count();
-        assert_eq!(
-            hot_count, 1,
-            "only k-0 is hot — clock distinguishes one genuinely active key"
-        );
-
-        // pick_victim should return a cold entry, never the hot k-0.
-        let victim = rebuilt
-            .pick_victim(None, ColdTierEvictionPriorityPolicy::Clock, 0)
-            .expect("should find a cold victim");
-        assert_ne!(
-            victim.route_key,
-            ObjectKey("k-0".to_string()),
-            "genuinely hot key k-0 must survive eviction"
-        );
-    }
-
-    #[test]
-    fn rebuilt_storage_clocks_are_stable_per_runtime_and_desynchronized_across_runtimes() {
-        let runtime_a = ClientRuntimeId::new("storage-owner-a", ClientEpoch(1));
-        let runtime_a_same = ClientRuntimeId::new("storage-owner-a", ClientEpoch(1));
-        let runtime_a_next_epoch = ClientRuntimeId::new("storage-owner-a", ClientEpoch(2));
-        let runtime_b = ClientRuntimeId::new("storage-owner-b", ClientEpoch(1));
-        let runtime_c = ClientRuntimeId::new("storage-owner-c", ClientEpoch(1));
-        let first_batch = |runtime: &ClientRuntimeId| {
-            let routes = (0..4096)
-                .map(|index| test_route(&format!("shared-{index:04}"), runtime))
-                .collect::<Vec<_>>();
-            let tracker = HotReplicaTracker::default();
-            tracker.rebuild(&routes, runtime);
-            (0..BACKGROUND_EVICTION_BATCH_SIZE)
-                .map(|_| {
-                    tracker
-                        .pick_victim(None, ColdTierEvictionPriorityPolicy::Clock, 0)
-                        .expect("runtime should select a full eviction batch")
-                        .route_key
-                })
-                .collect::<BTreeSet<_>>()
-        };
-
-        let victims_a = first_batch(&runtime_a);
-        let victims_a_rebuilt = first_batch(&runtime_a_same);
-        let victims_a_next_epoch = first_batch(&runtime_a_next_epoch);
-        let victims_b = first_batch(&runtime_b);
-        let victims_c = first_batch(&runtime_c);
-
-        assert_eq!(victims_a.len(), BACKGROUND_EVICTION_BATCH_SIZE);
-        assert_eq!(victims_a, victims_a_rebuilt);
-        assert_ne!(victims_a, victims_a_next_epoch);
-        assert_eq!(victims_b.len(), BACKGROUND_EVICTION_BATCH_SIZE);
-        assert_eq!(victims_c.len(), BACKGROUND_EVICTION_BATCH_SIZE);
-        assert!(
-            victims_a.is_disjoint(&victims_b)
-                && victims_a.is_disjoint(&victims_c)
-                && victims_b.is_disjoint(&victims_c),
-            "replica owners with the same ordered routes must start with disjoint eviction batches"
-        );
-    }
-
-    #[test]
-    fn stale_reclaim_candidate_cursor_advances_with_scan_limit() {
-        let runtime = test_runtime();
-        let mut clock = StorageClockState::default();
-        for index in 0..3 {
-            let route = test_route(&format!("k-{index}"), &runtime);
-            clock.track_route(&route, &runtime);
-        }
-
-        assert_eq!(
-            clock.reclaim_candidate_keys(None, 1),
-            vec![ObjectKey("k-0".to_string())]
-        );
-        assert_eq!(
-            clock.reclaim_candidate_keys(None, 1),
-            vec![ObjectKey("k-1".to_string())]
-        );
-        assert_eq!(
-            clock.reclaim_candidate_keys(None, 1),
-            vec![ObjectKey("k-2".to_string())]
-        );
-        assert_eq!(
-            clock.reclaim_candidate_keys(None, 1),
-            vec![ObjectKey("k-0".to_string())],
-            "bounded reclaim pre-pass should make cursor progress instead of rescanning one key"
-        );
-    }
-
-    #[test]
-    fn sync_route_after_fresh_rebuild_does_not_resurrect_stale_hotness() {
-        let runtime = test_runtime();
-
-        let mut clock = StorageClockState::default();
-        let mut routes = Vec::new();
-        for index in 0..4 {
-            let route = test_route(&format!("k-{index}"), &runtime);
-            clock.track_route(&route, &runtime);
-            routes.push(route);
-        }
-        clock.mark_hot_keys(&[
-            ObjectKey("k-0".to_string()),
-            ObjectKey("k-1".to_string()),
-            ObjectKey("k-2".to_string()),
-            ObjectKey("k-3".to_string()),
-        ]);
-
-        // Rebuild with fresh clock (no inherited pending_hot_keys).
-        let mut rebuilt = StorageClockState::default();
-        for route in &routes {
-            rebuilt.track_route(route, &runtime);
-        }
-
-        // Simulate CAS failure: sync_route re-inserts k-2.
-        rebuilt.sync_route(&routes[2], &runtime);
-
-        let k2_entry = rebuilt
-            .entries
-            .iter()
-            .filter_map(Option::as_ref)
-            .find(|entry| entry.id.route_key == ObjectKey("k-2".to_string()))
-            .expect("k-2 should be tracked after sync_route");
-        assert!(
-            !k2_entry.hot,
-            "sync_route must not resurrect stale hotness for k-2 after fresh rebuild"
-        );
-    }
-
-    #[test]
-    fn fresh_writes_get_one_clock_grace_but_read_hot_still_wins() {
-        let runtime = test_runtime();
-        let mut clock = StorageClockState::default();
-        let hot_route = test_route("hot", &runtime);
-        let fresh_route = test_route("fresh", &runtime);
-
-        clock.track_fresh_route(&hot_route, &runtime);
-        clock.track_fresh_route(&fresh_route, &runtime);
-        clock.mark_hot_keys(std::slice::from_ref(&hot_route.key));
-
-        let victim = clock
-            .pick_victim(None, ColdTierEvictionPriorityPolicy::Clock, 0)
-            .expect("clock should pick a victim after grace expires");
-        assert_eq!(
-            victim.route_key, fresh_route.key,
-            "read-hot routes should outlive write-fresh routes during the same CLOCK scan"
-        );
-    }
-
-    #[test]
-    fn read_hot_route_gets_more_clock_credit_than_fresh_write() {
-        let runtime = test_runtime();
-        let mut clock = StorageClockState::default();
-        let hot_route = test_route("hot", &runtime);
-        let fresh_a = test_route("fresh-a", &runtime);
-        let fresh_b = test_route("fresh-b", &runtime);
-
-        clock.track_fresh_route(&hot_route, &runtime);
-        clock.track_fresh_route(&fresh_a, &runtime);
-        clock.track_fresh_route(&fresh_b, &runtime);
-        clock.mark_hot_keys(std::slice::from_ref(&hot_route.key));
-
-        let first = clock
-            .pick_victim(None, ColdTierEvictionPriorityPolicy::Clock, 0)
-            .expect("clock should evict a fresh route before read-hot route");
-        let second = clock
-            .pick_victim(None, ColdTierEvictionPriorityPolicy::Clock, 0)
-            .expect("clock should still evict fresh routes before read-hot route");
-
-        assert_ne!(first.route_key, hot_route.key);
-        assert_ne!(second.route_key, hot_route.key);
-    }
-
-    #[test]
-    fn managed_nof_clock_tracks_only_locally_owned_targets() {
-        let runtime = test_runtime();
-        let remote = ClientRuntimeId::new("remote-owner", ClientEpoch(1));
-        let mut route = test_route("managed-nof", &runtime);
-        route.replicas.clear();
-        route.nof_backing = Some(mooncake_store_core::NofBackingRoute {
-            owner: runtime.clone(),
-            target_id: "nof-local".to_string(),
-            object_locator: "local-locator".to_string(),
-            length: 1024,
-            checksum: None,
-            state: mooncake_store_core::ColdBackingState::Materialized,
-            replicas: vec![mooncake_store_core::NofBackingReplica {
-                owner: remote,
-                target_id: "nof-remote".to_string(),
-                object_locator: "remote-locator".to_string(),
-            }],
-        });
-
-        let mut clock = StorageClockState::default();
-        let unrelated = ObjectKey("unrelated".to_string());
-        clock.mark_tracked_hot_keys(std::slice::from_ref(&unrelated));
-        assert!(clock.pending_hot_keys.is_empty());
-
-        clock.sync_nof_route(&route, &runtime, false);
-        clock.mark_tracked_hot_keys(&[route.key.clone(), unrelated.clone()]);
-        assert!(!clock.pending_hot_keys.contains(&unrelated));
-        assert!(clock
-            .entries
-            .iter()
-            .filter_map(Option::as_ref)
-            .any(|entry| entry.id.route_key == route.key && entry.hot));
-
-        let mut pending_delete = route.clone();
-        pending_delete.nof_backing.as_mut().unwrap().state =
-            mooncake_store_core::ColdBackingState::PendingDelete;
-        clock.sync_nof_route(&pending_delete, &runtime, false);
-        assert!(
-            !clock.by_key.contains_key(&route.key),
-            "a non-materialized update must remove the old NoF clock entry"
-        );
-
-        clock.sync_nof_route(&route, &runtime, false);
-        let mut without_nof = route.clone();
-        without_nof.nof_backing = None;
-        clock.sync_nof_route(&without_nof, &runtime, false);
-        assert!(
-            !clock.by_key.contains_key(&route.key),
-            "removing NoF backing must remove the old NoF clock entry"
-        );
-
-        clock.sync_nof_route(&route, &runtime, false);
-
-        let victim = clock
-            .pick_victim(
-                Some(&nof_backing_clock_segment("nof-local")),
-                ColdTierEvictionPriorityPolicy::Clock,
-                0,
-            )
-            .expect("locally owned NoF target should be tracked");
-        assert_eq!(victim.route_key, route.key);
-        assert!(clock
-            .pick_victim(
-                Some(&nof_backing_clock_segment("nof-remote")),
-                ColdTierEvictionPriorityPolicy::Clock,
-                0,
-            )
-            .is_none());
-    }
-
-    #[test]
-    fn nof_clock_consumes_read_before_tracking_for_all_local_targets() {
-        let runtime = test_runtime();
-        let remote = ClientRuntimeId::new("remote-owner", ClientEpoch(1));
-        let mut route = test_route("managed-nof-read-before-track", &runtime);
-        route.replicas.clear();
-        route.nof_backing = Some(mooncake_store_core::NofBackingRoute {
-            owner: runtime.clone(),
-            target_id: "nof-local-primary".to_string(),
-            object_locator: "local-primary-locator".to_string(),
-            length: 1024,
-            checksum: None,
-            state: mooncake_store_core::ColdBackingState::Materialized,
-            replicas: vec![
-                mooncake_store_core::NofBackingReplica {
-                    owner: runtime.clone(),
-                    target_id: "nof-local-replica".to_string(),
-                    object_locator: "local-replica-locator".to_string(),
-                },
-                mooncake_store_core::NofBackingReplica {
-                    owner: remote,
-                    target_id: "nof-remote".to_string(),
-                    object_locator: "remote-locator".to_string(),
-                },
-            ],
-        });
-
-        let mut clock = StorageClockState::default();
-        clock.mark_hot_keys(std::slice::from_ref(&route.key));
-        assert!(clock.pending_hot_keys.contains(&route.key));
-
-        clock.sync_nof_route(&route, &runtime, false);
-
-        assert!(!clock.pending_hot_keys.contains(&route.key));
-        let indices = clock
-            .by_key
-            .get(&route.key)
-            .expect("local NoF targets should be tracked");
-        assert_eq!(indices.len(), 2);
-        for index in indices {
-            let entry = clock
-                .entries
-                .get(*index)
-                .and_then(Option::as_ref)
-                .expect("tracked NoF target should have a clock entry");
-            assert!(entry.hot);
-            assert_eq!(entry.hot_credit, StorageClockState::READ_HOT_CLOCK_CREDIT);
-            assert!(!entry.fresh_write);
-        }
-
-        clock.sync_nof_route(&route, &runtime, false);
-
-        let indices = clock
-            .by_key
-            .get(&route.key)
-            .expect("local NoF targets should remain tracked");
-        for index in indices {
-            let entry = clock
-                .entries
-                .get(*index)
-                .and_then(Option::as_ref)
-                .expect("tracked NoF target should have a clock entry");
-            assert!(!entry.hot);
-            assert_eq!(entry.hot_credit, 0);
-            assert!(!entry.fresh_write);
-        }
-    }
-}
-
 impl StorageOwnerState {
-    fn report_route_hits(&self, keys: &[ObjectKey]) -> RouteTrafficReport {
+    pub(super) fn report_route_hits(&self, keys: &[ObjectKey]) -> RouteTrafficReport {
         let report = self.hot_replicas.clock.lock().mark_hot_keys(keys);
         if !self.nof_backing_tracking_enabled {
             return report;
@@ -1509,7 +433,7 @@ impl StorageOwnerState {
         report
     }
 
-    fn track_routes(&self, routes: &[ObjectRoute]) -> RouteTrafficReport {
+    pub(super) fn track_routes(&self, routes: &[ObjectRoute]) -> RouteTrafficReport {
         let bytes = routes
             .iter()
             .map(|route| route_storage_bytes(route, &self.runtime))
@@ -1543,7 +467,7 @@ impl StorageOwnerState {
         Ok(self.track_routes(&tracked_routes))
     }
 
-    fn track_route(&self, route: &ObjectRoute) {
+    pub(super) fn track_route(&self, route: &ObjectRoute) {
         let mut allocator = self.allocator.lock();
         let mut clock = self.hot_replicas.clock.lock();
         allocator.clear_pending_route(route, &self.runtime);
@@ -1556,7 +480,7 @@ impl StorageOwnerState {
         }
     }
 
-    fn untrack_route(&self, route: &ObjectRoute) {
+    pub(super) fn untrack_route(&self, route: &ObjectRoute) {
         self.hot_replicas
             .clock
             .lock()
@@ -1566,7 +490,7 @@ impl StorageOwnerState {
         }
     }
 
-    fn sync_route(&self, route: &ObjectRoute) {
+    pub(super) fn sync_route(&self, route: &ObjectRoute) {
         let mut allocator = self.allocator.lock();
         let mut clock = self.hot_replicas.clock.lock();
         allocator.clear_pending_route(route, &self.runtime);
@@ -1579,13 +503,13 @@ impl StorageOwnerState {
         }
     }
 
-    fn enqueue_delete_pending(&self, entries: &[DeletePendingEntry]) -> Result<usize> {
+    pub(super) fn enqueue_delete_pending(&self, entries: &[DeletePendingEntry]) -> Result<usize> {
         let now_ms = now_ms();
         let mut accepted = 0usize;
         for entry in entries {
             if let Some(cold) = entry.cold_backing.as_ref() {
-                accepted = accepted
-                    .saturating_add(self.enqueue_cold_delete_pending(entry, cold, now_ms)?);
+                accepted =
+                    accepted.saturating_add(self.enqueue_cold_delete_pending(entry, cold, now_ms)?);
                 continue;
             }
             let Some(route_identity) = entry.identity.as_ref() else {
@@ -1621,9 +545,7 @@ impl StorageOwnerState {
 
             let accepted_delete_pending = {
                 let mut pending = self.pending_deletes.lock();
-                if !pending.entries.contains_key(&identity)
-                    && pending.entries.len() >= PENDING_DELETE_MAX_ENTRIES
-                {
+                if !pending.contains(&identity) && pending.len() >= PENDING_DELETE_MAX_ENTRIES {
                     debug!(
                         runtime = %self.runtime,
                         limit = PENDING_DELETE_MAX_ENTRIES,
@@ -1665,10 +587,7 @@ impl StorageOwnerState {
     }
 
     fn refresh_pending_delete_next_due_at_ms(&self, pending: &PendingDeleteQueue) {
-        let next_due_at_ms = pending
-            .ready
-            .first()
-            .map_or(u64::MAX, |entry| entry.next_attempt_at_ms);
+        let next_due_at_ms = pending.next_due_at_ms().unwrap_or(u64::MAX);
         self.pending_delete_next_due_at_ms
             .store(next_due_at_ms, Ordering::Release);
     }
@@ -1682,7 +601,7 @@ impl StorageOwnerState {
     }
 
     fn delete_pending_contains(&self, identity: &AllocationIdentity) -> bool {
-        self.pending_deletes.lock().entries.contains_key(identity)
+        self.pending_deletes.lock().contains(identity)
     }
 
     fn claim_due_pending_deletes(&self, now_ms: u64, limit: usize) -> Vec<PendingDelete> {
@@ -1741,7 +660,7 @@ impl StorageOwnerState {
     fn enqueue_cold_delete_pending(
         &self,
         entry: &DeletePendingEntry,
-        cold: &crate::control_plane::ColdDeleteTarget,
+        cold: &ColdDeleteTarget,
         now_ms: u64,
     ) -> Result<usize> {
         if cold.owner != self.runtime {
@@ -1752,9 +671,7 @@ impl StorageOwnerState {
         }
         let identity = cold.clone();
         let mut pending = self.pending_cold_deletes.lock();
-        if !pending.entries.contains_key(&identity)
-            && pending.entries.len() >= PENDING_DELETE_MAX_ENTRIES
-        {
+        if !pending.contains(&identity) && pending.len() >= PENDING_DELETE_MAX_ENTRIES {
             // Unlike DRAM (which has the allocator PendingPublish fence as a
             // backstop), a dropped cold token under EmbeddedWrh has no fallback
             // index scan, so surface the drop.
@@ -1786,15 +703,11 @@ impl StorageOwnerState {
         self.pending_cold_deletes.lock().claim_due(now_ms, limit)
     }
 
-    fn complete_cold_delete(&self, identity: &crate::control_plane::ColdDeleteTarget) {
+    fn complete_cold_delete(&self, identity: &ColdDeleteTarget) {
         self.pending_cold_deletes.lock().complete(identity);
     }
 
-    fn defer_cold_delete(
-        &self,
-        identity: &crate::control_plane::ColdDeleteTarget,
-        reason: &str,
-    ) {
+    fn defer_cold_delete(&self, identity: &ColdDeleteTarget, reason: &str) {
         let now_ms = now_ms();
         let (attempts, became_deferred) = {
             let mut pending = self.pending_cold_deletes.lock();
@@ -1829,7 +742,7 @@ impl StorageOwnerState {
         }
     }
 
-    fn process_cold_pending_deletes(&self, limit: usize) -> Result<usize> {
+    pub(super) fn process_cold_pending_deletes(&self, limit: usize) -> Result<usize> {
         let pending = self.claim_due_cold_deletes(now_ms(), limit);
         if pending.is_empty() {
             return Ok(0);
@@ -1857,7 +770,7 @@ impl StorageOwnerState {
         Ok(reclaimed)
     }
 
-    fn process_pending_deletes(&self, limit: usize) -> Result<usize> {
+    pub(super) fn process_pending_deletes(&self, limit: usize) -> Result<usize> {
         let pending = self.claim_due_pending_deletes(now_ms(), limit);
         if pending.is_empty() {
             return Ok(0);
@@ -1977,9 +890,7 @@ impl StorageOwnerState {
                     }
                 }
                 mooncake_store_core::AllocationRouteReferenceState::Exact => {
-                    self.pending_deletes
-                        .lock()
-                        .clear_absent(&entry.identity);
+                    self.pending_deletes.lock().clear_absent(&entry.identity);
                     let Some(route_key) = reference.route_key else {
                         self.defer_pending_delete(
                             &entry.identity,
@@ -2002,7 +913,7 @@ impl StorageOwnerState {
                         .route_ops
                         .confirm_replica_reference(&route_key, &replica)
                     {
-                        Ok(mooncake_store_core::RouteReplicaReference::Referenced(route)) => {
+                        Ok(mooncake_store_route::RouteReplicaReference::Referenced(route)) => {
                             self.track_route(&route);
                             let prepared_expired = entry.prepare_only
                                 && now_ms().saturating_sub(entry.prepared_at_ms)
@@ -2017,7 +928,7 @@ impl StorageOwnerState {
                             }
                             registry::record_eviction_guard_event("delete_pending", "retained");
                         }
-                        Ok(mooncake_store_core::RouteReplicaReference::Absent) => {
+                        Ok(mooncake_store_route::RouteReplicaReference::Absent) => {
                             self.defer_pending_delete(
                                 &entry.identity,
                                 "delete reference changed during confirmation",
@@ -2038,9 +949,7 @@ impl StorageOwnerState {
                     }
                 }
                 mooncake_store_core::AllocationRouteReferenceState::Conflict => {
-                    self.pending_deletes
-                        .lock()
-                        .clear_absent(&entry.identity);
+                    self.pending_deletes.lock().clear_absent(&entry.identity);
                     self.defer_pending_delete(
                         &entry.identity,
                         "delete reference authorities disagree",
@@ -2051,7 +960,11 @@ impl StorageOwnerState {
         Ok(released)
     }
 
-    fn evict_until_low_watermark(&self, high_percent: u8, low_percent: u8) -> Result<usize> {
+    pub(super) fn evict_until_low_watermark(
+        &self,
+        high_percent: u8,
+        low_percent: u8,
+    ) -> Result<usize> {
         let tracker = OperationTracker::new("storage_owner_background_eviction");
         let started = Instant::now();
         let used_before = self.allocator.lock().usage_bytes().0;
@@ -2079,10 +992,10 @@ impl StorageOwnerState {
                     used_bytes.saturating_sub(low_watermark),
                     BACKGROUND_EVICTION_BATCH_SIZE,
                 )?;
-                if reclaimed == 0 {
+                if !reclaimed.made_progress() {
                     break;
                 }
-                evicted = evicted.saturating_add(reclaimed);
+                evicted = evicted.saturating_add(reclaimed.evicted);
             }
             if evicted != 0 {
                 let (used_bytes, _) = self.allocator.lock().usage_bytes();
@@ -2108,9 +1021,15 @@ impl StorageOwnerState {
         result
     }
 
-    fn evict_background_batch(&self, bytes_to_reclaim: u64, batch_size: usize) -> Result<usize> {
+    fn evict_background_batch(
+        &self,
+        bytes_to_reclaim: u64,
+        batch_size: usize,
+    ) -> Result<EvictionBatch> {
+        let mut reclaimed = EvictionBatch::default();
         if batch_size <= 1 {
-            return Ok(usize::from(self.evict_one_blocking(None)?));
+            reclaimed.record(self.evict_one_blocking_with_outcome(None)?);
+            return Ok(reclaimed);
         }
         let has_usable_cold_tier_device = self.has_usable_cold_tier_device()?;
 
@@ -2134,7 +1053,8 @@ impl StorageOwnerState {
             }
         }
         if victims.is_empty() {
-            return Ok(usize::from(self.evict_one_blocking(None)?));
+            reclaimed.record(self.evict_one_blocking_with_outcome(None)?);
+            return Ok(reclaimed);
         }
 
         let keys = victims
@@ -2183,24 +1103,18 @@ impl StorageOwnerState {
             }
         }
 
-        let mut reclaimed = 0usize;
         let mut planned_bytes = 0u64;
         let mut prepared = Vec::new();
         for (victim, route) in victims.into_iter().zip(routes) {
             let Some(route) = route else {
-                if self.reclaim_stale_local_allocations_for_key(&victim.route_key, None)? > 0 {
-                    reclaimed = reclaimed.saturating_add(1);
-                }
+                reclaimed.record(
+                    self.reclaim_stale_local_allocations_for_key(&victim.route_key, None)?
+                        .as_attempt(),
+                );
                 continue;
             };
             let Some(replica_index) = self.replica_index_for_victim(&route, &victim) else {
-                if self.reclaim_stale_local_allocations_for_key(&victim.route_key, Some(&route))?
-                    > 0
-                {
-                    reclaimed = reclaimed.saturating_add(1);
-                } else {
-                    self.sync_route(&route);
-                }
+                reclaimed.record(self.reconcile_mismatched_victim(&victim, &route)?);
                 continue;
             };
             let cold_backing_not_on_disk = route.cold_backing.is_none()
@@ -2208,9 +1122,7 @@ impl StorageOwnerState {
                     backing.state == mooncake_store_core::ColdBackingState::PendingOffload
                 });
             if route.state != RouteState::Active || route.is_hard_pinned() {
-                if self.evict_candidate(&victim)? {
-                    reclaimed = reclaimed.saturating_add(1);
-                }
+                reclaimed.record(self.evict_candidate_with_outcome(&victim)?);
                 continue;
             }
             if cold_backing_not_on_disk && has_usable_cold_tier_device {
@@ -2221,9 +1133,7 @@ impl StorageOwnerState {
                         .mark_hot_keys(std::slice::from_ref(&route.key));
                     continue;
                 }
-                if self.evict_candidate(&victim)? {
-                    reclaimed = reclaimed.saturating_add(1);
-                }
+                reclaimed.record(self.evict_candidate_with_outcome(&victim)?);
                 continue;
             }
 
@@ -2298,12 +1208,12 @@ impl StorageOwnerState {
         for ((_, token, _), result) in prepared.into_iter().zip(results) {
             match result {
                 Ok(cas) if cas.applied => match self.commit_eviction(&token) {
-                    Ok(true) => {
-                        reclaimed = reclaimed.saturating_add(1);
+                    Ok(outcome) if outcome.evicted => {
+                        reclaimed.record(outcome);
                         evicted_replicas = evicted_replicas.saturating_add(1);
                         evicted_bytes = evicted_bytes.saturating_add(token.identity.length_bytes);
                     }
-                    Ok(false) => {}
+                    Ok(_) => {}
                     Err(error) => {
                         first_error.get_or_insert(error);
                     }
@@ -2337,31 +1247,35 @@ impl StorageOwnerState {
         }
     }
 
-    fn evict_one_for_reservation(
-        self: &Arc<Self>,
+    pub(super) fn evict_one_for_reservation(
+        &self,
         preferred_segment: Option<&SegmentName>,
+        protected_keys: &[ObjectKey],
     ) -> Result<bool> {
-        let preferred_segment = preferred_segment.cloned();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let storage_owner = Arc::clone(self);
-            let thread = std::thread::Builder::new()
+        // Build the lookup only on a reserve miss. The scoped worker joins
+        // before the caller can release the batch's keys.
+        let protected = protected_keys.iter().collect::<BTreeSet<_>>();
+        let evict = || self.evict_one_for_reservation_blocking(preferred_segment, &protected);
+        if tokio::runtime::Handle::try_current().is_err() {
+            return evict();
+        }
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
                 .name(format!(
                     "mooncake-storage-owner-reserve-evict-{}",
                     self.runtime.stable_id.0
                 ))
-                .spawn(move || {
-                    storage_owner.evict_one_for_reservation_blocking(preferred_segment.as_ref())
-                })
+                .spawn_scoped(scope, evict)
                 .map_err(|error| {
                     StoreError::Transport(format!(
                         "failed to spawn storage-owner eviction worker: {error}"
                     ))
-                })?;
-            return thread.join().map_err(|_| {
-                StoreError::Transport("storage-owner eviction worker panicked".to_string())
-            })?;
-        }
-        self.evict_one_for_reservation_blocking(preferred_segment.as_ref())
+                })?
+                .join()
+                .map_err(|_| {
+                    StoreError::Transport("storage-owner eviction worker panicked".to_string())
+                })?
+        })
     }
 
     pub(super) fn evict_one_clean_and_reserve_bounded(
@@ -2376,7 +1290,10 @@ impl StorageOwnerState {
                 return Ok(Some(reservation));
             }
         }
-        if self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)? > 0 {
+        if self
+            .process_pending_eviction_batch(PENDING_EVICTION_CONFIRMATION_BATCH)?
+            .made_progress()
+        {
             if let Some(reservation) =
                 self.reserve_local_after_stale_reclaim(length_bytes, preferred_segment)?
             {
@@ -2445,6 +1362,7 @@ impl StorageOwnerState {
     fn evict_one_for_reservation_blocking(
         &self,
         preferred_segment: Option<&SegmentName>,
+        protected_keys: &BTreeSet<&ObjectKey>,
     ) -> Result<bool> {
         if self.process_pending_deletes(PENDING_DELETE_CONFIRMATION_BATCH)? > 0 {
             return Ok(true);
@@ -2452,18 +1370,30 @@ impl StorageOwnerState {
         if self.recover_due_pending_publications()? > 0 {
             return Ok(true);
         }
-        if self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)? > 0 {
+        if self
+            .process_pending_eviction_batch(PENDING_EVICTION_CONFIRMATION_BATCH)?
+            .made_progress()
+        {
             return Ok(true);
         }
-        if preferred_segment.is_none()
+        // The background batch selector has no per-request exclusions.
+        // Protected reservations use the filtered single-victim path below.
+        if protected_keys.is_empty()
+            && preferred_segment.is_none()
             && self.has_usable_cold_tier_device()?
-            && self.evict_background_batch(u64::MAX, DEFAULT_OFFLOAD_MATERIALIZE_BATCH)? > 0
+            && self
+                .evict_background_batch(u64::MAX, DEFAULT_OFFLOAD_MATERIALIZE_BATCH)?
+                .made_progress()
         {
             return Ok(true);
         }
         if self
-            .evict_one_for(preferred_segment, ReadCreditPolicy::AllowOneOverride)?
-            .made_progress
+            .evict_one_for(
+                preferred_segment,
+                ReadCreditPolicy::AllowOneOverride,
+                protected_keys,
+            )?
+            .made_progress()
         {
             return Ok(true);
         }
@@ -2471,7 +1401,9 @@ impl StorageOwnerState {
         // eviction is a real capacity-pressure signal. It may bypass the
         // successful-pass interval, but the candidate reconciler still
         // enforces its 100ms singleflight cadence and all safety fences.
-        Ok(self.reconcile_stale_clock_candidates(preferred_segment, true)? > 0)
+        Ok(self
+            .reconcile_stale_clock_batch(preferred_segment, true)?
+            .made_progress())
     }
 
     fn pending_publication_authority_retry_ready(&self, now_ms: u64) -> bool {
@@ -2583,10 +1515,10 @@ impl StorageOwnerState {
                         .route_ops
                         .confirm_replica_reference(&route_key, &replica)
                     {
-                        Ok(mooncake_store_core::RouteReplicaReference::Referenced(route)) => {
-                            match self.track_routes_with_initial_cold_backing(
-                                std::slice::from_ref(&route),
-                            ) {
+                        Ok(mooncake_store_route::RouteReplicaReference::Referenced(route)) => {
+                            match self.track_routes_with_initial_cold_backing(std::slice::from_ref(
+                                &route,
+                            )) {
                                 Ok(_) => registry::record_eviction_guard_event(
                                     "pending_publication",
                                     "finalized",
@@ -2608,7 +1540,7 @@ impl StorageOwnerState {
                                 }
                             }
                         }
-                        Ok(mooncake_store_core::RouteReplicaReference::Absent) => {
+                        Ok(mooncake_store_route::RouteReplicaReference::Absent) => {
                             self.retry_pending_publications(
                                 std::slice::from_ref(publication),
                                 now_ms.saturating_add(PENDING_PUBLICATION_LOCAL_RETRY_DELAY_MS),
@@ -2676,51 +1608,57 @@ impl StorageOwnerState {
         }
     }
 
-    fn evict_one_blocking(&self, preferred_segment: Option<&SegmentName>) -> Result<bool> {
+    pub(super) fn evict_one_blocking(
+        &self,
+        preferred_segment: Option<&SegmentName>,
+    ) -> Result<bool> {
         Ok(self
             .evict_one_blocking_with_outcome(preferred_segment)?
-            .made_progress)
+            .made_progress())
     }
 
-    pub(in super) fn evict_one_blocking_with_outcome(
+    pub(super) fn evict_one_blocking_with_outcome(
         &self,
         preferred_segment: Option<&SegmentName>,
     ) -> Result<EvictionAttempt> {
-        self.evict_one_for(preferred_segment, ReadCreditPolicy::Respect)
+        self.evict_one_for(
+            preferred_segment,
+            ReadCreditPolicy::Respect,
+            &BTreeSet::new(),
+        )
     }
 
     fn evict_one_for(
         &self,
         preferred_segment: Option<&SegmentName>,
         read_credits: ReadCreditPolicy,
+        protected_keys: &BTreeSet<&ObjectKey>,
     ) -> Result<EvictionAttempt> {
         let tracker = OperationTracker::new("storage_owner_evict_one");
         let result = (|| {
             if self.process_pending_deletes(PENDING_DELETE_CONFIRMATION_BATCH)? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
+                return Ok(EvictionAttempt::EVICTED);
             }
-            if self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
+            let pending = self
+                .process_pending_eviction_batch(PENDING_EVICTION_CONFIRMATION_BATCH)?
+                .as_attempt();
+            if pending.made_progress() {
+                return Ok(pending);
             }
             let budget = self.hot_replicas.candidate_budget();
             for _ in 0..budget.max(1) {
-                let choice = self.hot_replicas.select_victim(
+                let choice = self.hot_replicas.select_victim_with_protected_keys(
                     preferred_segment,
                     self.offload_priority.eviction_policy,
                     self.offload_priority.eviction_scan_limit,
                     read_credits,
+                    protected_keys,
                 );
                 let Some(victim) = choice else {
                     break;
                 };
                 let outcome = self.evict_candidate_with_outcome(victim.id())?;
-                if outcome.made_progress {
+                if outcome.made_progress() {
                     return Ok(outcome);
                 }
                 // A protected candidate gets one attempt, including all normal
@@ -2732,23 +1670,30 @@ impl StorageOwnerState {
             // No CLOCK victim made progress. A bounded allocator-candidate pass
             // can recover a historical untracked allocation without listing an
             // owner's full route set.
-            if self.reconcile_stale_clock_candidates(preferred_segment, false)? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
-            }
-            Ok(EvictionAttempt::default())
+            Ok(self
+                .reconcile_stale_clock_batch(preferred_segment, false)?
+                .as_attempt())
         })();
         tracker.finish(&result, 0);
         result
     }
 
-    fn reconcile_stale_clock_candidates(
+    #[cfg(test)]
+    pub(super) fn reconcile_stale_clock_candidates(
         &self,
         preferred_segment: Option<&SegmentName>,
         force_scan: bool,
     ) -> Result<usize> {
+        Ok(self
+            .reconcile_stale_clock_batch(preferred_segment, force_scan)?
+            .evicted)
+    }
+
+    fn reconcile_stale_clock_batch(
+        &self,
+        preferred_segment: Option<&SegmentName>,
+        force_scan: bool,
+    ) -> Result<EvictionBatch> {
         let requested_at_ms = now_ms();
         let last_completed = self
             .stale_candidate_reconcile_completed_at_ms
@@ -2758,7 +1703,7 @@ impl StorageOwnerState {
             && requested_at_ms.saturating_sub(last_completed)
                 < self.offload_priority.stale_candidate_reconcile_interval_ms
         {
-            return Ok(0);
+            return Ok(EvictionBatch::default());
         }
 
         if self
@@ -2771,7 +1716,7 @@ impl StorageOwnerState {
             )
             .is_err()
         {
-            return Ok(0);
+            return Ok(EvictionBatch::default());
         }
         let _scan_guard = StaleCandidateReconcileGuard {
             storage_owner: self,
@@ -2786,7 +1731,7 @@ impl StorageOwnerState {
             && scan_started_at_ms.saturating_sub(last_completed)
                 < self.offload_priority.stale_candidate_reconcile_interval_ms
         {
-            return Ok(0);
+            return Ok(EvictionBatch::default());
         }
         // force_scan bypasses the successful-pass interval, not the minimum
         // cadence. This prevents repeated mismatch signals from becoming a
@@ -2798,7 +1743,7 @@ impl StorageOwnerState {
             && scan_started_at_ms.saturating_sub(last_started)
                 < STALE_CANDIDATE_RECONCILE_MIN_INTERVAL_MS
         {
-            return Ok(0);
+            return Ok(EvictionBatch::default());
         }
         self.stale_candidate_reconcile_started_at_ms
             .store(scan_started_at_ms, std::sync::atomic::Ordering::Relaxed);
@@ -2814,7 +1759,7 @@ impl StorageOwnerState {
                 clock.tracked_allocation_spans(),
             )
         };
-        let mut released = 0usize;
+        let mut outcome = EvictionBatch::default();
         if !candidate_keys.is_empty() {
             let current_routes = match self.route_ops.load_routes_bounded(&candidate_keys) {
                 Ok(routes) => routes,
@@ -2825,13 +1770,11 @@ impl StorageOwnerState {
                         error = %error,
                         "stale/orphan reclaim pre-pass skipped after route lookup failure"
                     );
-                    return Ok(0);
+                    return Ok(EvictionBatch::default());
                 }
             };
             for (key, current) in candidate_keys.iter().zip(current_routes) {
-                released = released.saturating_add(
-                    self.reclaim_stale_local_allocations_for_key(key, current.as_ref())?,
-                );
+                outcome.merge(self.reclaim_stale_local_allocations_for_key(key, current.as_ref())?);
             }
         }
         let (pending_before, pending_evictions) = {
@@ -2853,37 +1796,39 @@ impl StorageOwnerState {
         for identity in candidates {
             self.begin_untracked_candidate_confirmation(&identity);
         }
-        released = released
-            .saturating_add(self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)?);
+        outcome.merge(self.process_pending_eviction_batch(PENDING_EVICTION_CONFIRMATION_BATCH)?);
         let pending_after = self.pending_evictions.lock().len();
-        if allocator_candidate_count != 0 || released != 0 || pending_before != pending_after {
+        if allocator_candidate_count != 0
+            || outcome.made_progress()
+            || pending_before != pending_after
+        {
             debug!(
                 runtime = %self.runtime,
                 clock_candidate_keys = candidate_keys.len(),
                 allocator_candidates = allocator_candidate_count,
                 pending_before,
                 pending_after,
-                released,
+                released = outcome.evicted,
                 force_scan,
                 "bounded eviction guard reconciliation completed"
             );
         }
         self.stale_candidate_reconcile_completed_at_ms
             .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-        Ok(released)
+        Ok(outcome)
     }
 
     fn reclaim_stale_local_allocations_for_key(
         &self,
         key: &ObjectKey,
         current: Option<&ObjectRoute>,
-    ) -> Result<usize> {
+    ) -> Result<EvictionBatch> {
         let candidates = {
             let clock = self.hot_replicas.clock.lock();
             clock.entry_ids_for_key(key)
         };
         if candidates.is_empty() {
-            return Ok(0);
+            return Ok(EvictionBatch::default());
         }
         for candidate in candidates {
             if current
@@ -2893,23 +1838,34 @@ impl StorageOwnerState {
             }
             self.begin_historical_candidate_confirmation(&candidate);
         }
-        self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)
+        self.process_pending_eviction_batch(PENDING_EVICTION_CONFIRMATION_BATCH)
     }
 
-    fn evict_candidate(&self, victim: &ClockEntryId) -> Result<bool> {
-        Ok(self.evict_candidate_with_outcome(victim)?.made_progress)
-    }
-
-    fn evict_candidate_with_outcome(
+    fn reconcile_mismatched_victim(
         &self,
         victim: &ClockEntryId,
+        route: &ObjectRoute,
     ) -> Result<EvictionAttempt> {
+        let outcome = self
+            .reclaim_stale_local_allocations_for_key(&victim.route_key, Some(route))?
+            .as_attempt();
+        if !outcome.made_progress() {
+            self.sync_route(route);
+        }
+        Ok(outcome)
+    }
+
+    pub(super) fn evict_candidate(&self, victim: &ClockEntryId) -> Result<bool> {
+        Ok(self.evict_candidate_with_outcome(victim)?.made_progress())
+    }
+
+    fn evict_candidate_with_outcome(&self, victim: &ClockEntryId) -> Result<EvictionAttempt> {
         let Some(route) = self.load_victim_route_bounded(&victim.route_key)? else {
-            if self.reclaim_stale_local_allocations_for_key(&victim.route_key, None)? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
+            let outcome = self
+                .reclaim_stale_local_allocations_for_key(&victim.route_key, None)?
+                .as_attempt();
+            if outcome.made_progress() {
+                return Ok(outcome);
             }
             // A route miss starts exact confirmation, but does not itself prove
             // absence. Keep the CLOCK entry (or its pending token) meanwhile.
@@ -2927,14 +1883,7 @@ impl StorageOwnerState {
             return Ok(EvictionAttempt::default());
         }
         if self.replica_index_for_victim(&route, victim).is_none() {
-            if self.reclaim_stale_local_allocations_for_key(&victim.route_key, Some(&route))? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
-            }
-            self.sync_route(&route);
-            return Ok(EvictionAttempt::default());
+            return self.reconcile_mismatched_victim(victim, &route);
         }
         let has_usable_cold_tier_device = self.has_usable_cold_tier_device()?;
         let cold_backing_not_on_disk = route.cold_backing.is_none()
@@ -2951,20 +1900,14 @@ impl StorageOwnerState {
             route
         };
         let Some(replica_index) = self.replica_index_for_victim(&route, victim) else {
-            if self.reclaim_stale_local_allocations_for_key(&victim.route_key, Some(&route))? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
-            }
-            self.sync_route(&route);
-            return Ok(EvictionAttempt::default());
+            return self.reconcile_mismatched_victim(victim, &route);
         };
-        let made_progress =
+        let evicted =
             self.evict_route_replica(victim, &route, replica_index, delete_empty_route)?;
         Ok(EvictionAttempt {
-            made_progress,
-            dropped_without_cold: made_progress && delete_empty_route,
+            evicted,
+            dropped_without_cold: evicted && delete_empty_route,
+            ..EvictionAttempt::default()
         })
     }
 
@@ -2985,8 +1928,7 @@ impl StorageOwnerState {
         if !self.has_local_cold_tier_work() {
             return Ok(!self.cold_tier_devices.nof_targets.is_empty());
         }
-        self.cold_tier_devices
-            .has_usable_device(self.metadata.as_ref())
+        self.cold_tier_devices.has_usable_device()
     }
 
     fn replica_index_for_victim(
@@ -3011,7 +1953,7 @@ impl StorageOwnerState {
             .unwrap_or_default()
     }
 
-    fn evict_route_replica(
+    pub(super) fn evict_route_replica(
         &self,
         victim: &ClockEntryId,
         route: &ObjectRoute,
@@ -3041,7 +1983,7 @@ impl StorageOwnerState {
             None => self.route_ops.delete_route(&route.key, Some(route.version)),
         };
         match cas {
-            Ok(cas) if cas.applied => self.commit_eviction(&token),
+            Ok(cas) if cas.applied => Ok(self.commit_eviction(&token)?.evicted),
             Ok(cas) => {
                 self.abort_eviction(&token, cas.current.as_ref());
                 Ok(false)
@@ -3182,7 +2124,7 @@ impl StorageOwnerState {
         }
         let token = EvictionToken {
             identity: identity.clone(),
-            kind: PendingEvictionKind::RouteCas,
+            kind: PendingEvictionKind::ClockCandidate,
             route_key: Some(victim.route_key.clone()),
             expected_version: RouteVersion(0),
             evicted_replica: Some(ReplicaRoute {
@@ -3339,13 +2281,13 @@ impl StorageOwnerState {
         );
     }
 
-    fn commit_eviction(&self, token: &EvictionToken) -> Result<bool> {
+    fn commit_eviction(&self, token: &EvictionToken) -> Result<EvictionAttempt> {
         if self
             .read_pin_registry
             .is_pinned(&token.identity.segment_name, token.identity.offset_bytes)
         {
             self.defer_pending_eviction(&token.identity, PendingEvictionPhase::ReadyToCommit);
-            return Ok(false);
+            return Ok(EvictionAttempt::default());
         }
         let was_guarded = self
             .pending_evictions
@@ -3365,7 +2307,7 @@ impl StorageOwnerState {
                     if current == token.identity
                         && allocator.release_deferred_until_unpin(&self.runtime, &current) =>
                 {
-                    Ok("already_deferred")
+                    Ok(("already_deferred", EvictionAttempt::default()))
                 }
                 Some(current) if current == token.identity => allocator
                     .release(
@@ -3375,11 +2317,23 @@ impl StorageOwnerState {
                         token.identity.length_bytes,
                         token.identity.allocation_id,
                     )
-                    .map(|()| "released"),
-                Some(_) | None => Ok("identity_replaced"),
+                    .map(|()| ("released", EvictionAttempt::EVICTED)),
+                // The last offload pin can drop while we confirm a candidate.
+                // Retiring that stale token reclaims nothing. An applied route
+                // CAS still counts even if another path freed the span first.
+                Some(_) | None => {
+                    let outcome = match token.kind {
+                        PendingEvictionKind::RouteCas => EvictionAttempt::EVICTED,
+                        PendingEvictionKind::ClockCandidate
+                        | PendingEvictionKind::AllocationCandidate => {
+                            EvictionAttempt::RETIRED_STALE
+                        }
+                    };
+                    Ok(("identity_replaced", outcome))
+                }
             }
         };
-        let release_outcome = match release_result {
+        let (release_outcome, outcome) = match release_result {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.defer_pending_eviction(&token.identity, PendingEvictionPhase::ReadyToCommit);
@@ -3394,7 +2348,7 @@ impl StorageOwnerState {
                     error = %error,
                     "eviction local commit deferred; retaining pending token"
                 );
-                return Ok(false);
+                return Ok(EvictionAttempt::default());
             }
         };
         if let Some(clock_id) = token.clock_id.as_ref() {
@@ -3425,12 +2379,14 @@ impl StorageOwnerState {
             route_deleted = token.kind == PendingEvictionKind::RouteCas && token.next_route.is_none(),
             "dram_eviction_complete"
         );
-        // Cleanup above still runs, but a duplicate of an accepted deferred
-        // release must not be reported as another reclaim.
-        Ok(release_outcome != "already_deferred")
+        Ok(outcome)
     }
 
-    fn defer_pending_eviction(&self, identity: &AllocationIdentity, phase: PendingEvictionPhase) {
+    pub(super) fn defer_pending_eviction(
+        &self,
+        identity: &AllocationIdentity,
+        phase: PendingEvictionPhase,
+    ) {
         let (attempts, retry_limit, became_deferred) = {
             let mut pending = self.pending_evictions.lock();
             let Some(entry) = pending.get_mut(identity) else {
@@ -3472,7 +2428,11 @@ impl StorageOwnerState {
         self.record_pending_eviction_metrics();
     }
 
-    fn process_pending_evictions(&self, limit: usize) -> Result<usize> {
+    pub(super) fn process_pending_evictions(&self, limit: usize) -> Result<usize> {
+        Ok(self.process_pending_eviction_batch(limit)?.evicted)
+    }
+
+    fn process_pending_eviction_batch(&self, limit: usize) -> Result<EvictionBatch> {
         let now = now_ms();
         let work = {
             let mut pending = self.pending_evictions.lock();
@@ -3485,21 +2445,21 @@ impl StorageOwnerState {
                 })
                 .take(limit.max(1))
                 .map(|entry| {
+                    // Keep the claim through local commit. Only a deferred
+                    // commit or confirmation should requeue the token.
                     entry.confirmation_in_progress = true;
                     (entry.token.clone(), entry.phase)
                 })
                 .collect::<Vec<_>>()
         };
-        let mut committed = 0usize;
+        let mut committed = EvictionBatch::default();
         for (token, phase) in work {
             match phase {
                 PendingEvictionPhase::Prepared => {
                     unreachable!("prepared tokens are not worker work")
                 }
                 PendingEvictionPhase::ReadyToCommit => {
-                    if self.commit_eviction(&token)? {
-                        committed = committed.saturating_add(1);
-                    }
+                    committed.record(self.commit_eviction(&token)?);
                 }
                 PendingEvictionPhase::PendingConfirmation => {
                     let Some(route_key) = token.route_key.as_ref() else {
@@ -3520,7 +2480,7 @@ impl StorageOwnerState {
                         .route_ops
                         .confirm_replica_reference(route_key, evicted_replica)
                     {
-                        Ok(mooncake_store_core::RouteReplicaReference::Referenced(route)) => {
+                        Ok(mooncake_store_route::RouteReplicaReference::Referenced(route)) => {
                             registry::record_eviction_guard_event(
                                 "route_confirmation",
                                 "referenced",
@@ -3536,7 +2496,7 @@ impl StorageOwnerState {
                             );
                             self.abort_eviction(&token, Some(&route));
                         }
-                        Ok(mooncake_store_core::RouteReplicaReference::Absent) => {
+                        Ok(mooncake_store_route::RouteReplicaReference::Absent) => {
                             registry::record_eviction_guard_event("route_confirmation", "absent");
                             debug!(
                                 runtime = %self.runtime,
@@ -3547,17 +2507,7 @@ impl StorageOwnerState {
                                 allocation_id = token.identity.allocation_id,
                                 "exact route confirmation permits local commit"
                             );
-                            {
-                                let mut pending = self.pending_evictions.lock();
-                                if let Some(entry) = pending.get_mut(&token.identity) {
-                                    entry.phase = PendingEvictionPhase::ReadyToCommit;
-                                    entry.confirmation_in_progress = false;
-                                    entry.next_attempt_at_ms = now_ms();
-                                }
-                            }
-                            if self.commit_eviction(&token)? {
-                                committed = committed.saturating_add(1);
-                            }
+                            committed.record(self.commit_eviction(&token)?);
                         }
                         Err(error) => {
                             self.defer_pending_eviction(
@@ -3611,17 +2561,7 @@ impl StorageOwnerState {
                                 allocation_id = token.identity.allocation_id,
                                 "allocator candidate is absent from every authority; committing release"
                             );
-                            {
-                                let mut pending = self.pending_evictions.lock();
-                                if let Some(entry) = pending.get_mut(&token.identity) {
-                                    entry.phase = PendingEvictionPhase::ReadyToCommit;
-                                    entry.confirmation_in_progress = false;
-                                    entry.next_attempt_at_ms = now_ms();
-                                }
-                            }
-                            if self.commit_eviction(&token)? {
-                                committed = committed.saturating_add(1);
-                            }
+                            committed.record(self.commit_eviction(&token)?);
                         }
                         Ok(references)
                             if matches!(
@@ -3738,17 +2678,19 @@ impl StorageOwnerState {
         }
     }
 
-    fn rebuild_clock(&self) -> Result<()> {
+    pub(super) fn rebuild_clock(&self) -> Result<()> {
         let tracker = OperationTracker::new("storage_owner_rebuild_clock");
         let result = (|| {
             let mut clock = StorageClockState::for_runtime(&self.runtime);
             let mut route_count = 0usize;
-            self.route_ops
-                .visit_routes_by_replica_owner_consistent(&self.runtime, &mut |route| {
+            self.route_ops.visit_routes_by_replica_owner_consistent(
+                &self.runtime,
+                &mut |route| {
                     clock.track_route(&route, &self.runtime);
                     route_count = route_count.saturating_add(1);
                     Ok(())
-                })?;
+                },
+            )?;
             self.hot_replicas.replace_clock(clock);
             debug!(
                 runtime = %self.runtime,
@@ -3847,7 +2789,10 @@ impl StorageClockState {
         self.entries.len().saturating_mul(Self::BASE_CLOCK_PASSES)
     }
 
-    fn tracked_replica_count_excluding(&self, excluded: &BTreeSet<ClockEntryId>) -> usize {
+    pub(super) fn tracked_replica_count_excluding(
+        &self,
+        excluded: &BTreeSet<ClockEntryId>,
+    ) -> usize {
         self.by_id
             .keys()
             .filter(|id| !excluded.contains(*id))
@@ -3900,7 +2845,7 @@ impl StorageClockState {
     }
 
     #[cfg(test)]
-    fn allocation_spans_for_key(&self, key: &ObjectKey) -> BTreeSet<AllocationSpan> {
+    pub(super) fn allocation_spans_for_key(&self, key: &ObjectKey) -> BTreeSet<AllocationSpan> {
         self.by_key
             .get(key)
             .into_iter()
@@ -3914,7 +2859,7 @@ impl StorageClockState {
             .collect()
     }
 
-    fn track_route(&mut self, route: &ObjectRoute, runtime: &ClientRuntimeId) {
+    pub(super) fn track_route(&mut self, route: &ObjectRoute, runtime: &ClientRuntimeId) {
         self.track_route_with_fresh_write(route, runtime, false);
     }
 
@@ -3977,9 +2922,7 @@ impl StorageClockState {
         let Some(backing) = route
             .nof_backing
             .as_ref()
-            .filter(|backing| {
-                backing.state == mooncake_store_core::ColdBackingState::Materialized
-            })
+            .filter(|backing| backing.state == mooncake_store_core::ColdBackingState::Materialized)
         else {
             return;
         };
@@ -3996,7 +2939,7 @@ impl StorageClockState {
             self.upsert_replica(
                 route,
                 &ReplicaRoute {
-            allocation_id: None,
+                    allocation_id: None,
                     owner: owner.clone(),
                     segment_name: nof_backing_clock_segment(target_id),
                     offset: None,
@@ -4013,7 +2956,7 @@ impl StorageClockState {
         self.pending_hot_keys.remove(&route.key);
     }
 
-    fn mark_hot_keys(&mut self, keys: &[ObjectKey]) -> RouteTrafficReport {
+    pub(super) fn mark_hot_keys(&mut self, keys: &[ObjectKey]) -> RouteTrafficReport {
         self.mark_hot_keys_inner(keys, true)
     }
 
@@ -4060,33 +3003,75 @@ impl StorageClockState {
         RouteTrafficReport::new(keys.len(), bytes)
     }
 
+    #[cfg(test)]
     fn pick_victim(
         &mut self,
         preferred_segment: Option<&SegmentName>,
         policy: ColdTierEvictionPriorityPolicy,
         scan_limit: usize,
     ) -> Option<ClockEntryId> {
+        self.pick_victim_with_protected_keys(
+            preferred_segment,
+            policy,
+            scan_limit,
+            &BTreeSet::new(),
+        )
+    }
+
+    fn pick_victim_with_protected_keys(
+        &mut self,
+        preferred_segment: Option<&SegmentName>,
+        policy: ColdTierEvictionPriorityPolicy,
+        scan_limit: usize,
+        protected_keys: &BTreeSet<&ObjectKey>,
+    ) -> Option<ClockEntryId> {
         match policy {
-            ColdTierEvictionPriorityPolicy::Clock => self.pick_victim_clock(preferred_segment),
-            ColdTierEvictionPriorityPolicy::ColdestLargestFirst => {
-                self.pick_victim_coldest_largest_first(preferred_segment, scan_limit)
+            ColdTierEvictionPriorityPolicy::Clock => {
+                self.pick_victim_clock_with_protected_keys(preferred_segment, protected_keys)
             }
+            ColdTierEvictionPriorityPolicy::ColdestLargestFirst => self
+                .pick_victim_coldest_largest_first(preferred_segment, scan_limit, protected_keys),
         }
     }
 
-    fn pick_victim_clock(
+    #[cfg(test)]
+    pub(super) fn pick_victim_clock(
         &mut self,
         preferred_segment: Option<&SegmentName>,
     ) -> Option<ClockEntryId> {
-        let mut scan = ClockScan::new(self.entries.len());
-        self.scan_clock(preferred_segment, self.base_scan_steps(), &mut scan)
+        self.pick_victim_clock_with_protected_keys(preferred_segment, &BTreeSet::new())
     }
 
+    fn pick_victim_clock_with_protected_keys(
+        &mut self,
+        preferred_segment: Option<&SegmentName>,
+        protected_keys: &BTreeSet<&ObjectKey>,
+    ) -> Option<ClockEntryId> {
+        let mut scan = ClockScan::new(self.entries.len());
+        self.scan_clock_with_protected_keys(
+            preferred_segment,
+            self.base_scan_steps(),
+            &mut scan,
+            protected_keys,
+        )
+    }
+
+    #[cfg(test)]
     fn scan_clock(
         &mut self,
         preferred_segment: Option<&SegmentName>,
         limit: usize,
         scan: &mut ClockScan,
+    ) -> Option<ClockEntryId> {
+        self.scan_clock_with_protected_keys(preferred_segment, limit, scan, &BTreeSet::new())
+    }
+
+    fn scan_clock_with_protected_keys(
+        &mut self,
+        preferred_segment: Option<&SegmentName>,
+        limit: usize,
+        scan: &mut ClockScan,
+        protected_keys: &BTreeSet<&ObjectKey>,
     ) -> Option<ClockEntryId> {
         if scan.ring_len == 0 {
             return None;
@@ -4106,6 +3091,9 @@ impl StorageClockState {
                 continue;
             };
             if preferred_segment.is_some_and(|segment| entry.id.segment_name != *segment) {
+                continue;
+            }
+            if protected_keys.contains(&entry.id.route_key) {
                 continue;
             }
             if entry.hot_credit > 0 {
@@ -4214,7 +3202,7 @@ impl StorageClockState {
         }
     }
 
-    fn tracked_allocation_spans(&self) -> BTreeSet<AllocationSpan> {
+    pub(super) fn tracked_allocation_spans(&self) -> BTreeSet<AllocationSpan> {
         self.entries
             .iter()
             .filter_map(Option::as_ref)
@@ -4249,6 +3237,7 @@ impl StorageClockState {
         &mut self,
         preferred_segment: Option<&SegmentName>,
         scan_limit: usize,
+        protected_keys: &BTreeSet<&ObjectKey>,
     ) -> Option<ClockEntryId> {
         if self.entries.is_empty() {
             return None;
@@ -4262,6 +3251,9 @@ impl StorageClockState {
                 continue;
             };
             if preferred_segment.is_some_and(|segment| entry.id.segment_name != *segment) {
+                continue;
+            }
+            if protected_keys.contains(&entry.id.route_key) {
                 continue;
             }
             if entry.hot {
@@ -4279,9 +3271,9 @@ impl StorageClockState {
 
 #[allow(dead_code)]
 impl HotReplicaTracker {
-    const CLOCK_SCAN_CHUNK: usize = 4096;
+    pub(super) const CLOCK_SCAN_CHUNK: usize = 4096;
 
-    fn for_runtime(runtime: &ClientRuntimeId) -> Self {
+    pub(super) fn for_runtime(runtime: &ClientRuntimeId) -> Self {
         Self {
             selection: Mutex::new(()),
             clock: Mutex::new(StorageClockState::for_runtime(runtime)),
@@ -4292,7 +3284,7 @@ impl HotReplicaTracker {
 
     // Preserve the existing outer retry limit. Each attempt can run a full
     // selection, so this counts candidates, not slots inspected.
-    fn candidate_budget(&self) -> usize {
+    pub(super) fn candidate_budget(&self) -> usize {
         const ATTEMPTS_PER_SLOT: usize = 3;
         self.clock
             .lock()
@@ -4320,7 +3312,7 @@ impl HotReplicaTracker {
         }
     }
 
-    fn sync_nof_routes(&self, routes: &[ObjectRoute], runtime: &ClientRuntimeId) {
+    pub(super) fn sync_nof_routes(&self, routes: &[ObjectRoute], runtime: &ClientRuntimeId) {
         let mut clock = self.clock.lock();
         for route in routes {
             clock.sync_nof_route(route, runtime, false);
@@ -4331,23 +3323,25 @@ impl HotReplicaTracker {
         self.clock.lock().mark_hot_keys(keys);
     }
 
-    fn pick_victim(
+    pub(super) fn pick_victim(
         &self,
         preferred_segment: Option<&SegmentName>,
         policy: ColdTierEvictionPriorityPolicy,
         scan_limit: usize,
     ) -> Option<ClockEntryId> {
-        match self.select_victim(
+        match self.select_victim_with_protected_keys(
             preferred_segment,
             policy,
             scan_limit,
             ReadCreditPolicy::Respect,
+            &BTreeSet::new(),
         ) {
             Some(ClockChoice::Cold(id)) => Some(id),
             _ => None,
         }
     }
 
+    #[cfg(test)]
     fn select_victim(
         &self,
         preferred_segment: Option<&SegmentName>,
@@ -4355,13 +3349,35 @@ impl HotReplicaTracker {
         scan_limit: usize,
         read_credits: ReadCreditPolicy,
     ) -> Option<ClockChoice> {
+        self.select_victim_with_protected_keys(
+            preferred_segment,
+            policy,
+            scan_limit,
+            read_credits,
+            &BTreeSet::new(),
+        )
+    }
+
+    fn select_victim_with_protected_keys(
+        &self,
+        preferred_segment: Option<&SegmentName>,
+        policy: ColdTierEvictionPriorityPolicy,
+        scan_limit: usize,
+        read_credits: ReadCreditPolicy,
+        protected_keys: &BTreeSet<&ObjectKey>,
+    ) -> Option<ClockChoice> {
         let _selection = self.selection.lock();
         let mut clock = self.clock.lock();
         if policy != ColdTierEvictionPriorityPolicy::Clock
             || clock.base_scan_steps() <= Self::CLOCK_SCAN_CHUNK
         {
             return clock
-                .pick_victim(preferred_segment, policy, scan_limit)
+                .pick_victim_with_protected_keys(
+                    preferred_segment,
+                    policy,
+                    scan_limit,
+                    protected_keys,
+                )
                 .map(ClockChoice::Cold);
         }
 
@@ -4391,7 +3407,12 @@ impl HotReplicaTracker {
                     }
                 }
                 let steps = remaining.min(Self::CLOCK_SCAN_CHUNK);
-                if let Some(victim) = clock.scan_clock(preferred_segment, steps, &mut scan) {
+                if let Some(victim) = clock.scan_clock_with_protected_keys(
+                    preferred_segment,
+                    steps,
+                    &mut scan,
+                    protected_keys,
+                ) {
                     return Some(ClockChoice::Cold(victim));
                 }
                 remaining -= steps;
@@ -4415,16 +3436,16 @@ impl HotReplicaTracker {
         None
     }
 
-    fn replace_clock(&self, clock: StorageClockState) {
+    pub(super) fn replace_clock(&self, clock: StorageClockState) {
         let _selection = self.selection.lock();
         *self.clock.lock() = clock;
     }
 
-    fn remove_id(&self, id: &ClockEntryId) {
+    pub(super) fn remove_id(&self, id: &ClockEntryId) {
         self.clock.lock().remove_id(id);
     }
 
-    fn remove_key(&self, key: &ObjectKey) {
+    pub(super) fn remove_key(&self, key: &ObjectKey) {
         self.clock.lock().remove_key(key);
     }
 
@@ -4460,7 +3481,7 @@ fn runtime_clock_cursor(runtime: &ClientRuntimeId, salt: u64) -> usize {
 
 #[allow(dead_code)]
 impl StoreState {
-    fn reclaim_queue_snapshot(&self, now_ms: u64) -> ReclaimQueueSnapshot {
+    pub(super) fn reclaim_queue_snapshot(&self, now_ms: u64) -> ReclaimQueueSnapshot {
         let mut snapshot = ReclaimQueueSnapshot {
             total_pending: self.pending_reclaims.len(),
             ..ReclaimQueueSnapshot::default()
@@ -4501,7 +3522,7 @@ fn remote_segment_cache_refreshable(error: &StoreError) -> bool {
     )
 }
 
-fn remote_segment_cache_stale(error: &StoreError) -> bool {
+pub(super) fn remote_segment_cache_stale(error: &StoreError) -> bool {
     match error {
         StoreError::Transport(message)
         | StoreError::NotFound(message)
@@ -4516,3 +3537,6 @@ fn remote_segment_cache_stale(error: &StoreError) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests;

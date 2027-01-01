@@ -114,6 +114,16 @@ inline bool IsAscendA5Soc() {
     return std::strstr(soc_name, "Ascend950") != nullptr;
 }
 
+// Select a same-NUMA neighbor partner index for `index` within `count` engines:
+// - even count: index ^ 1 (e.g. 0<->1, 2<->3, 4<->5, 6<->7)
+// - odd count:  (index + 1) % count
+inline size_t PartnerEngineIndex(size_t index, size_t count) {
+    if (count <= 1) {
+        return index;
+    }
+    return (count % 2 == 0) ? (index ^ size_t{1}) : ((index + 1) % count);
+}
+
 // Pair a segment's primary engine with a same-NUMA neighbor partner engine so
 // remote peers on the same physical card can route to the partner without
 // crossing CPU sockets:
@@ -127,10 +137,7 @@ inline std::vector<size_t> DualEngineIndices(size_t primary_engine,
     if (engine_count == 1) {
         return {primary_engine};
     }
-    const size_t partner = (engine_count % 2 == 0)
-                               ? (primary_engine ^ size_t{1})
-                               : ((primary_engine + 1) % engine_count);
-    return {primary_engine, partner};
+    return {primary_engine, PartnerEngineIndex(primary_engine, engine_count)};
 }
 
 // Map a physical device id across endpoints in reverse modulo order:
@@ -153,13 +160,16 @@ inline std::optional<uint32_t> ReverseDeviceIndex(uint32_t physical_device_id,
 //   - `prefer_primary == true` (dual-engine [primary, partner]): scan from
 //     index 0 so non-same-card peers stay on the NUMA-local primary engine and
 //     only same-card peers fall back to the partner.
-//   - `prefer_primary == false` (pairwise all-engine): start from
-//     ReverseDeviceIndex(local_physical_id, count) for balanced routing.
+//   - `prefer_primary == false` (pairwise all-engine): use the same neighbor
+//     pairing as dual-engine — locate the matching physical card position (or
+//     `local_physical_id % count` when absent) and select its partner via
+//     PartnerEngineIndex (e.g. 0<->1, 2<->3, 4<->5, 6<->7), skipping any
+//     same-card candidate.
 // - When `same_host` is false (cross-host): deliberately prefer a candidate
 //   whose physical device id matches `local_physical_id` (same-plane /
 //   same-rail routing across hosts). If none matches, fall back to index 0
-//   when `prefer_primary` is true (NUMA-local primary) or ReverseDeviceIndex
-//   otherwise.
+//   when `prefer_primary` is true (NUMA-local primary) or
+//   `local_physical_id % count` otherwise.
 // When `candidate_physical_id(endpoint_idx)` returns < 0, the endpoint index
 // itself is used as the fallback card id.
 template <typename CandidateList, typename PhysicalIdLookup>
@@ -175,44 +185,41 @@ inline std::optional<size_t> SelectRemoteCandidateIndex(
         return *candidates.begin();
     }
     const int32_t local_phy = static_cast<int32_t>(local_physical_id);
+    auto effective_remote_id_at = [&](size_t pos) -> int32_t {
+        const size_t endpoint_idx = *std::next(candidates.begin(), pos);
+        const int32_t remote_phy = candidate_physical_id(endpoint_idx);
+        return remote_phy >= 0 ? remote_phy
+                               : static_cast<int32_t>(endpoint_idx);
+    };
+    std::optional<size_t> same_pos;
+    for (size_t pos = 0; pos < count; ++pos) {
+        if (effective_remote_id_at(pos) == local_phy) {
+            same_pos = pos;
+            break;
+        }
+    }
     if (!same_host) {
-        for (size_t pos = 0; pos < count; ++pos) {
-            const size_t endpoint_idx = *std::next(candidates.begin(), pos);
-            const int32_t remote_phy = candidate_physical_id(endpoint_idx);
-            const int32_t effective_remote_id =
-                remote_phy >= 0 ? remote_phy
-                                : static_cast<int32_t>(endpoint_idx);
-            if (effective_remote_id == local_phy) {
-                return endpoint_idx;
-            }
+        if (same_pos.has_value()) {
+            return *std::next(candidates.begin(), *same_pos);
         }
         if (prefer_primary) {
             return *candidates.begin();
         }
-        const auto base =
-            ReverseDeviceIndex(local_physical_id, static_cast<uint32_t>(count));
-        if (!base) {
-            return std::nullopt;
-        }
-        return *std::next(candidates.begin(), *base);
+        return *std::next(candidates.begin(),
+                          static_cast<size_t>(local_physical_id) % count);
     }
     size_t start = 0;
     if (!prefer_primary) {
-        const auto base =
-            ReverseDeviceIndex(local_physical_id, static_cast<uint32_t>(count));
-        if (!base) {
-            return std::nullopt;
-        }
-        start = *base;
+        const size_t base_pos =
+            same_pos.has_value()
+                ? *same_pos
+                : (static_cast<size_t>(local_physical_id) % count);
+        start = PartnerEngineIndex(base_pos, count);
     }
     for (size_t offset = 0; offset < count; ++offset) {
         const size_t pos = (start + offset) % count;
-        const size_t endpoint_idx = *std::next(candidates.begin(), pos);
-        const int32_t remote_phy = candidate_physical_id(endpoint_idx);
-        const int32_t effective_remote_id =
-            remote_phy >= 0 ? remote_phy : static_cast<int32_t>(endpoint_idx);
-        if (effective_remote_id != local_phy) {
-            return endpoint_idx;
+        if (effective_remote_id_at(pos) != local_phy) {
+            return *std::next(candidates.begin(), pos);
         }
     }
     return *std::next(candidates.begin(), start);

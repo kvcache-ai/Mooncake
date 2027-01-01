@@ -992,6 +992,7 @@ std::string KVEventHandler::HandleVllmStored(
         .effective_block_size = service_.block_size,
         .cache_group = service_.cache_group,
         .tier = *tier,
+        .hash_lookahead_tokens = event.hash_lookahead_tokens,
     });
 }
 

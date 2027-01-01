@@ -118,10 +118,16 @@ struct SharedHeader {
 
 ### Priority Filtering
 
+`enable_priority_filtering` and `local_rotation_interval_us` only take effect
+when `"enable_smart_scheduling": true` is enabled under `transports.rdma`
+(default is `false`, where baseline mode returns early before
+`buildCandidates()`).
+
 ```json
 {
   "transports": {
     "rdma": {
+      "enable_smart_scheduling": true,
       "enable_priority_filtering": true,
       "local_rotation_interval_us": 200,
       "priority_promotion_timeout_us": 10000
@@ -132,8 +138,8 @@ struct SharedHeader {
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `enable_priority_filtering` | bool | `true` | Enable priority-based device filtering |
-| `local_rotation_interval_us` | int | `200` | Local device priority rotation interval (microseconds) |
+| `enable_priority_filtering` | bool | `true` | Enable priority-based device filtering (requires `enable_smart_scheduling: true`) |
+| `local_rotation_interval_us` | int | `200` | Local device priority rotation interval in microseconds (requires `enable_smart_scheduling: true`) |
 | `priority_promotion_timeout_us` | int | `10000` | Timeout for priority promotion (microseconds) |
 
 ### Global Coordination
@@ -166,6 +172,7 @@ For workloads where high-priority requests must have minimal latency:
 {
   "transports": {
     "rdma": {
+      "enable_smart_scheduling": true,
       "enable_priority_filtering": true,
       "slot_rotation_interval_ms": 1,
       "shared_quota_shm_path": "/mooncake_rdma_slots"
@@ -184,6 +191,7 @@ For single-process deployments where global coordination is not needed:
 {
   "transports": {
     "rdma": {
+      "enable_smart_scheduling": true,
       "enable_priority_filtering": true,
       "shared_quota_shm_path": ""
     }
@@ -341,8 +349,13 @@ TENT prevents starvation through two mechanisms:
 **Solution**:
 ```json
 {
-  "slot_rotation_interval_ms": 1,
-  "enable_priority_filtering": true
+  "transports": {
+    "rdma": {
+      "enable_smart_scheduling": true,
+      "slot_rotation_interval_ms": 1,
+      "enable_priority_filtering": true
+    }
+  }
 }
 ```
 
@@ -357,7 +370,11 @@ TENT prevents starvation through two mechanisms:
 **Solution**: Increase slot interval to give LOW priority more time:
 ```json
 {
-  "slot_rotation_interval_ms": 10
+  "transports": {
+    "rdma": {
+      "slot_rotation_interval_ms": 10
+    }
+  }
 }
 ```
 
@@ -376,7 +393,11 @@ rm -f /dev/shm/mooncake_rdma_slots
 
 # Or use a different path
 {
-  "shared_quota_shm_path": "/mooncake_rdma_slots_v2"
+  "transports": {
+    "rdma": {
+      "shared_quota_shm_path": "/mooncake_rdma_slots_v2"
+    }
+  }
 }
 ```
 

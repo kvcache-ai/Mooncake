@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -818,11 +819,12 @@ TEST(DecodeVllmEventBatch,
 
 TEST(DecodeVllmEventBatch,
      RejectsStoreOnlyRecognizedFieldsOnRemovedAndAllowsUnknownKeys) {
-    constexpr std::array<std::string_view, 8> kStoreOnlyFields = {
-        "parent_block_hash",  "token_ids",
-        "block_size",         "lora_id",
-        "lora_name",          "extra_keys",
-        "kv_cache_spec_kind", "kv_cache_spec_sliding_window",
+    constexpr std::array<std::string_view, 9> kStoreOnlyFields = {
+        "parent_block_hash",   "token_ids",
+        "block_size",          "lora_id",
+        "lora_name",           "extra_keys",
+        "kv_cache_spec_kind",  "kv_cache_spec_sliding_window",
+        "lookahead_token_ids",
     };
     const std::string payload =
         PackVllmBatch(kStoreOnlyFields.size() + 1, [&](Packer& packer) {
@@ -869,6 +871,88 @@ TEST(DecodeVllmEventBatch,
     }
     EXPECT_NE(GetEvent<VllmRemovedEvent>(result.batch.events.back()), nullptr)
         << result.batch.events.back().error;
+}
+
+// Packs a two-block BlockStored event; pack_lookahead appends the
+// lookahead_token_ids value, or nothing when it is null.
+void PackVllmLookaheadStored(
+    Packer& packer, const std::vector<int32_t>& token_ids,
+    const std::function<void(Packer&)>& pack_lookahead) {
+    packer.pack_map(pack_lookahead ? 9 : 8);
+    packer.pack("type");
+    packer.pack("BlockStored");
+    packer.pack("block_hashes");
+    packer.pack(std::vector<uint64_t>{42, 43});
+    packer.pack("parent_block_hash");
+    packer.pack_nil();
+    packer.pack("token_ids");
+    packer.pack(token_ids);
+    packer.pack("block_size");
+    packer.pack_int64(2);
+    packer.pack("lora_id");
+    packer.pack_nil();
+    packer.pack("medium");
+    packer.pack("GPU");
+    packer.pack("lora_name");
+    packer.pack_nil();
+    if (pack_lookahead) {
+        packer.pack("lookahead_token_ids");
+        pack_lookahead(packer);
+    }
+}
+
+TEST(DecodeVllmEventBatch, ReportsHashLookaheadLength) {
+    using Lookahead = std::vector<std::vector<int32_t>>;
+    const std::vector<int32_t> tokens = {1, 2, 3, 4};
+    const auto nil = [](Packer& packer) { packer.pack_nil(); };
+    const std::string payload = PackVllmBatch(4, [&](Packer& packer) {
+        PackVllmLookaheadStored(packer, tokens,
+                                [](Packer& p) { p.pack(Lookahead{{3}, {5}}); });
+        PackVllmLookaheadStored(packer, tokens, [](Packer& p) {
+            p.pack(Lookahead{{3, 4, 5}, {5, 6, 7}});
+        });
+        PackVllmLookaheadStored(packer, tokens, nil);
+        PackVllmLookaheadStored(packer, tokens, nullptr);
+    });
+
+    const auto result = DecodeVllmEventBatch(payload.data(), payload.size());
+    ASSERT_TRUE(result.ok) << result.error;
+    const std::vector<size_t> expected = {1, 3, 0, 0};
+    ASSERT_EQ(result.batch.events.size(), expected.size());
+    for (size_t index = 0; index < expected.size(); ++index) {
+        SCOPED_TRACE(index);
+        const auto* stored =
+            GetEvent<VllmStoredEvent>(result.batch.events[index]);
+        ASSERT_NE(stored, nullptr) << result.batch.events[index].error;
+        EXPECT_EQ(stored->hash_lookahead_tokens, expected[index]);
+    }
+}
+
+TEST(DecodeVllmEventBatch, RejectsInvalidLookaheadTokensLocally) {
+    using Lookahead = std::vector<std::vector<int32_t>>;
+    const std::vector<int32_t> tokens = {1, 2, 3, 4};
+    const std::string payload = PackVllmBatch(3, [&](Packer& packer) {
+        PackVllmLookaheadStored(packer, tokens,
+                                [](Packer& p) { p.pack_int64(1); });
+        PackVllmLookaheadStored(packer, tokens, [](Packer& p) {
+            p.pack(std::vector<int32_t>{3, 5});
+        });
+        PackVllmLookaheadStored(
+            packer, tokens, [](Packer& p) { p.pack(Lookahead{{3}, {5, 6}}); });
+    });
+
+    const auto result = DecodeVllmEventBatch(payload.data(), payload.size());
+    ASSERT_TRUE(result.ok) << result.error;
+    const std::array<std::string_view, 3> errors = {
+        "invalid lookahead_token_ids: expected array or nil",
+        "invalid lookahead_token_ids: element 0: expected array",
+        "invalid lookahead_token_ids: entries differ in length"};
+    ASSERT_EQ(result.batch.events.size(), errors.size());
+    for (size_t index = 0; index < errors.size(); ++index) {
+        SCOPED_TRACE(index);
+        EXPECT_FALSE(result.batch.events[index].ok());
+        ExpectErrorContains(result.batch.events[index].error, errors[index]);
+    }
 }
 
 TEST(DecodeVllmEventBatch,
@@ -1637,6 +1721,77 @@ TEST(VllmObjectKeyParser, AcceptsCurrentAscendCacheMetadataLayouts) {
             .empty());
     EXPECT_EQ(parsed.full_hash, hash);
     EXPECT_EQ(parsed.prefix.value, 0x000000000000002eULL);
+
+    const std::string key =
+        "model-a@dcp:2@head_or_tp_rank:3@pp_rank:0@group:0@"
+        "cache_role:kv@cache_family:default@" +
+        hash;
+    ASSERT_TRUE(ParseVllmObjectKey(key, &parsed).empty());
+    EXPECT_EQ(parsed.logical_key, key);
+    EXPECT_EQ(parsed.namespace_prefix, "model-a");
+    EXPECT_EQ(parsed.full_hash, hash);
+    EXPECT_EQ(parsed.prefix.value, 0x000000000000002eULL);
+}
+
+TEST(VllmObjectKeyParser, PreservesAscendModelPrefixAcrossRankLayouts) {
+    const std::string hash = "0123456789abcdef000000000000002e";
+    for (const auto* ranks : {"pcp1@dcp2", "pcp:1@dcp:2", "dcp:2"}) {
+        SCOPED_TRACE(ranks);
+        const auto key = std::string("tenant@model@v2@") + ranks +
+                         "@head_or_tp_rank:3@pp_rank:0@group:0@"
+                         "cache_role:kv@cache_family:default@" +
+                         hash;
+        ParsedSglangObjectKey parsed;
+        const auto error = ParseVllmObjectKey(key, &parsed);
+        EXPECT_TRUE(error.empty()) << error;
+        EXPECT_EQ(parsed.namespace_prefix, "tenant@model@v2");
+        EXPECT_EQ(parsed.logical_key, key);
+        EXPECT_EQ(parsed.full_hash, hash);
+        EXPECT_EQ(parsed.prefix.value, 46u);
+    }
+}
+
+TEST(VllmObjectKeyParser, RejectsMalformedAscendRankPairs) {
+    const std::string suffix =
+        "@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@"
+        "cache_family:default@0123456789abcdef";
+    for (const auto* ranks :
+         {"pcp0@dcp:1", "pcp:0@dcp1", "pcp:x@dcp:1", "pcp:0@dcp:-1", "dcp1"}) {
+        SCOPED_TRACE(ranks);
+        ParsedSglangObjectKey parsed;
+        EXPECT_FALSE(
+            ParseVllmObjectKey(std::string("model@") + ranks + suffix, &parsed)
+                .empty());
+    }
+}
+
+TEST(VllmObjectKeyParser, AcceptsAscendMetadataAcrossRankLayouts) {
+    const std::string hash(64, 'a');
+    for (const auto* ranks : {"pcp0@dcp0", "pcp:0@dcp:0", "dcp:0"}) {
+        const auto prefix =
+            std::string("model-a@") + ranks + "@head_or_tp_rank:0@pp_rank:0@";
+        for (const auto& tail : {
+                 "group:1@cache_role:kv@cache_family:default@" + hash,
+                 "group:0@cache_role:mtp@cache_family:default@" + hash,
+                 "group:0@cache_role:kv@cache_family:c2@" + hash,
+                 "group:0@cache_role:kv@cache_family:default@layer_id:1@" +
+                     hash,
+                 "group:0@cache_role:kv@cache_family:default@" + hash + "@1",
+             }) {
+            SCOPED_TRACE(prefix + tail);
+            ParsedSglangObjectKey parsed;
+            ASSERT_TRUE(ParseVllmObjectKey(prefix + tail, &parsed).empty());
+            EXPECT_EQ(parsed.full_hash, hash);
+            EXPECT_EQ(parsed.logical_key, prefix + tail);
+        }
+        for (const auto* invalid :
+             {"group:x@", "cache_role:@", "cache_family:@", "layer_id:-1@"}) {
+            SCOPED_TRACE(prefix + invalid);
+            ParsedSglangObjectKey parsed;
+            EXPECT_FALSE(
+                ParseVllmObjectKey(prefix + invalid + hash, &parsed).empty());
+        }
+    }
 }
 
 TEST(VllmObjectKeyParser, AcceptsCompactAscendLayerwiseLayouts) {

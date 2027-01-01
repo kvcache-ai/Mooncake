@@ -416,7 +416,8 @@ The current end-to-end binary covers:
 - single and batch put/get
 - registered-buffer and multi-buffer paths
 - request-level replication policy
-- overwrite reclaim and delete reclaim
+- duplicate-put conflict with the original payload and route preserved
+- reuse of reclaimed segment space by distinct new keys
 - routed writes and multi-replica publication
 - multi-tenant access
 - dynamic expansion, true client shrink, and hot-upgrade handoff
@@ -464,7 +465,7 @@ runtime, CLI, and Python-binding crates remain in their owning packages.
 |---|---|
 | `mooncake-store-client` | Store SDK runtime, routing, allocator, and fault-injection/property tests |
 | `mooncake-store-rs-runtime` | Python compatibility configuration, dispatcher, dummy service, and shared-memory runtime tests |
-| `mooncake-store-rs-admin` | Admin service, HTTP queue, maintenance, and admin command tests |
+| `mooncake-store-rs-admin` | Admin gateway, HTTP, maintenance, and admin command tests |
 | `mooncake-store-rs-cli` | Standalone client and benchmark command tests |
 | `mooncake-store-py` | PyO3 bindings and Python-facing buffer/tensor wrapper tests |
 | `mooncake-store-core` | Pure-type contracts: identity, route, compat, error, codec |
@@ -665,7 +666,7 @@ for the runtime PR layer.
 It validates:
 
 - control-plane submit -> executor worker -> explicit move completion
-- worker panic recovery without involving the admin queue
+- worker panic recovery and migration coordination without Admin
 
 ### Admin / operator layer
 
@@ -686,7 +687,7 @@ It validates:
 - `crates/mooncake-store-peer-rpc/src/tests.rs`
   covers migration RPC validation and client-side decoding failures.
 - `crates/mooncake-store-rs-admin/src/admin/*.rs`
-  keeps admin HTTP / queue / CLI behaviour under in-process tests.
+  keeps Admin HTTP / CLI and Store queue behaviour under in-process tests.
 
 ### Scripted E2E
 

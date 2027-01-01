@@ -88,7 +88,7 @@ def parse_args() -> argparse.Namespace:
 
 def init_distributed(seed: int) -> tuple[int, int]:
     if not dist.is_initialized():
-        dist.init_process_group("xccl" if DEVICE == "xpu" else "nccl")
+        dist.init_process_group(dist.get_default_backend_for_device(DEVICE))
     rank = dist.get_rank()
     local_rank = int(os.environ.get("LOCAL_RANK", rank % ACCELERATOR.device_count()))
     ACCELERATOR.set_device(local_rank)

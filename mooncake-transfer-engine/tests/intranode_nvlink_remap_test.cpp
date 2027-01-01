@@ -14,19 +14,28 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <mutex>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "common/serialization.h"
+#include "transport/cuda_copy_completion.h"
 #include "transport/intranode_nvlink_transport/intranode_nvlink_transport.h"
 
 namespace {
 
-int g_current_device = 0;
+thread_local int g_current_device = 0;
 int g_open_calls = 0;
-int g_close_calls = 0;
+std::atomic<int> g_close_calls{0};
+std::mutex g_close_mutex;
+std::condition_variable g_closed;
+int g_close_device = -1;
 int g_fail_close_on_call = 0;
 std::vector<int> g_open_devices;
 
@@ -60,8 +69,11 @@ cudaError_t __wrap_cudaIpcOpenMemHandle(void** address,
 }
 
 cudaError_t __wrap_cudaIpcCloseMemHandle(void*) {
-    ++g_close_calls;
-    if (g_fail_close_on_call == g_close_calls) return cudaErrorUnknown;
+    std::lock_guard guard(g_close_mutex);
+    g_close_device = g_current_device;
+    const int call = ++g_close_calls;
+    g_closed.notify_all();
+    if (g_fail_close_on_call == call) return cudaErrorUnknown;
     return cudaSuccess;
 }
 
@@ -77,6 +89,8 @@ constexpr size_t kRemoteLength = 0x1000;
 
 class TestIntraNodeTransport : public IntraNodeNvlinkTransport {
    public:
+    using IntraNodeNvlinkTransport::relocateSharedMemoryAddress;
+
     int relocate(uint64_t& address, size_t length, uint64_t target_id,
                  int source_device) {
         return relocateSharedMemoryAddress(address, length, target_id,
@@ -153,12 +167,78 @@ TEST_F(IntraNodeNvlinkRemapTest, QuiescentResetReleasesActiveAndRetired) {
     EXPECT_EQ(relocate(0), mappingFor(1, 0) + kRemoteOffset);
     publish(2);
     EXPECT_EQ(relocate(0), mappingFor(2, 0) + kRemoteOffset);
-    EXPECT_EQ(g_close_calls, 0) << "replacement must not synchronously unmap";
+    EXPECT_EQ(g_close_calls.load(), 0)
+        << "replacement must not synchronously unmap";
 
     ASSERT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
-    EXPECT_EQ(g_close_calls, 2);
+    EXPECT_EQ(g_close_calls.load(), 2);
     EXPECT_EQ(relocate(0), mappingFor(2, 0) + kRemoteOffset);
     EXPECT_EQ(g_open_calls, 3);
+}
+
+TEST_F(IntraNodeNvlinkRemapTest, IdleMappingClosesOnOpeningDeviceAndReopens) {
+    const char* old = std::getenv("MC_NVLINK_REMAP_IDLE_SEC");
+    const std::string saved = old ? old : "";
+    const bool had_value = old != nullptr;
+    ASSERT_EQ(setenv("MC_NVLINK_REMAP_IDLE_SEC", "1", 1), 0);
+    transport_ = std::make_unique<TestIntraNodeTransport>();
+    if (had_value)
+        setenv("MC_NVLINK_REMAP_IDLE_SEC", saved.c_str(), 1);
+    else
+        unsetenv("MC_NVLINK_REMAP_IDLE_SEC");
+    transport_->meta() = metadata_;
+    publish(1);
+    EXPECT_EQ(relocate(1), mappingFor(1, 1) + kRemoteOffset);
+    {
+        std::unique_lock lock(g_close_mutex);
+        ASSERT_TRUE(g_closed.wait_for(lock, std::chrono::seconds(5), [] {
+            return g_close_calls.load() == 1;
+        }));
+        EXPECT_EQ(g_close_device, 1);
+    }
+    EXPECT_EQ(relocate(1), mappingFor(1, 1) + kRemoteOffset);
+    EXPECT_EQ(g_open_calls, 2);
+}
+
+TEST_F(IntraNodeNvlinkRemapTest, PinSurvivesReplacementUntilSliceCleanup) {
+    publish(1);
+    uint64_t address = kRemoteBase;
+    Transport::Slice slice{};
+    slice.status = Transport::Slice::PENDING;
+    ASSERT_EQ(transport_->relocateSharedMemoryAddress(
+                  address, 64, kRemoteSegment, 1, &slice),
+              0);
+    ASSERT_NE(slice.cleanup_callback, nullptr);
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), -1);
+    EXPECT_EQ(g_close_calls.load(), 0);
+    publish(2);
+    EXPECT_EQ(relocate(1), mappingFor(2, 1) + kRemoteOffset);
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), -1);
+    EXPECT_EQ(g_close_calls.load(), 1);
+    slice.invokeCleanupOnce();
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
+    EXPECT_EQ(g_close_calls.load(), 2);
+    EXPECT_EQ(g_current_device, 0);
+}
+
+TEST_F(IntraNodeNvlinkRemapTest, EarlyCleanupReleasesCompletionAndMappingOnce) {
+    publish(1);
+    uint64_t address = kRemoteBase;
+    Transport::Slice slice{};
+    cuda_completion::init(&slice);
+    ASSERT_EQ(transport_->relocateSharedMemoryAddress(
+                  address, 64, kRemoteSegment, 1, &slice),
+              0);
+    // A sibling already observed completion. Keep its reference for inspection.
+    cuda_completion::Completion completion{nullptr, 1, nullptr, {2}};
+    completion.state.store(cuda_completion::Completion::State::Succeeded);
+    slice.local.cuda_event = &completion;
+    slice.status = Transport::Slice::POSTED;
+    slice.invokeCleanupOnce();
+    slice.invokeCleanupOnce();
+    EXPECT_EQ(completion.refs.load(), 1u);
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
+    EXPECT_EQ(g_close_calls.load(), 1);
 }
 
 TEST_F(IntraNodeNvlinkRemapTest, PartialResetDoesNotDoubleCloseOnRetry) {
@@ -170,11 +250,11 @@ TEST_F(IntraNodeNvlinkRemapTest, PartialResetDoesNotDoubleCloseOnRetry) {
     // must be erased immediately rather than retained for the retry.
     g_fail_close_on_call = 2;
     EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), -1);
-    EXPECT_EQ(g_close_calls, 2);
+    EXPECT_EQ(g_close_calls.load(), 2);
 
     g_fail_close_on_call = 0;
     EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
-    EXPECT_EQ(g_close_calls, 3);
+    EXPECT_EQ(g_close_calls.load(), 3);
     EXPECT_EQ(relocate(0), mappingFor(1, 0) + kRemoteOffset);
     EXPECT_EQ(relocate(1), mappingFor(1, 1) + kRemoteOffset);
     EXPECT_EQ(g_open_calls, 4);

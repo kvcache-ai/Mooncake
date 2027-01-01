@@ -634,7 +634,7 @@ Selection is per owner and destination buffer, including ranges from multiple
 keys ordered by destination offset. The initial policy requires at least 256
 source runs, fragments of at most 1 KiB, at least 64 KiB total payload, and a
 contiguous, non-overlapping destination. Requests are bounded to 131,072 ranges
-and 512 MiB per gather operation. Small requests, large fragments, destination
+and 8 GiB per gather operation. Small requests, large fragments, destination
 gaps, local-copy/shared-memory proxy paths, TCP, TENT, mixed-protocol destinations,
 and owners without the capability use existing paths. TCP gathering is disabled
 because a failed sender cannot fence writes still pending at the receiver. Set `MC_STORE_GATHER_READ=0` on the reader to disable gather selection.
@@ -655,8 +655,37 @@ sessions fall back safely, and readers replace retired connections. Fencing
 identifies the service instance so session retirement cannot hide an owner restart.
 After a control-connection failure, the reader fences the original operation
 before returning; it does not replay writes. If the original owner/session
-cannot be reached, the read remains pending rather than allowing unsafe buffer
-reuse. Automatic recovery from a lost owner process is not provided.
+cannot be reached within the fence budget, the read fails and the reader
+quarantines the allocation that may still receive writes.
+
+#### Experimental owner-push GET
+
+Enable `MC_STORE_READ_VIA_WRITE` to extend owner-initiated WRITEs to ordinary
+memory GETs and small contiguous range requests. The reader can retain an
+allocation from its registered Store buffer arena for a direct WRITE.
+Borrowed outputs, including caller-provided GPU pointers, use registered host
+staging because the caller can reuse them as soon as the read returns. The
+reader shares up to 64 MiB of idle staging across peers. Active operations and
+quarantined buffers are outside this limit.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MC_STORE_READ_VIA_WRITE` | `0` | Enable owner-push for eligible GETs |
+| `MC_STORE_READ_VIA_WRITE_STRICT` | `0` | With owner-push enabled, prohibit remote READ fallback. Local copies remain available |
+| `MC_STORE_OWNER_PUSH_PROTOCOL` | `rdma` | Additional classic transport name eligible for owner-push |
+| `MC_STORE_OWNER_PUSH_CLIENTS` | 8 | Reader sessions per peer, 1–64 |
+| `MC_STORE_OWNER_PUSH_PREWARM_THREADS` | 4 | Connection workers per reader, 1–64 |
+| `MC_STORE_OWNER_PUSH_WAIT_MS` | 5000 | Reader wait for a session |
+| `MC_STORE_OWNER_PUSH_QUEUE_MS` | 3000 | Owner worker queue timeout |
+| `MC_STORE_OWNER_PUSH_EXEC_MS` | 30000 | Reader data RPC timeout |
+| `MC_STORE_OWNER_PUSH_FENCE_MS` | 15000 | Recovery budget after a lost session |
+| `MC_STORE_OWNER_PUSH_CHUNK` | 524288 | Owner chunk size in bytes, 4096–16777216 |
+| `MC_STORE_OWNER_PUSH_DEPTH` | 2 | Owner pipeline depth, 1–8 |
+| `MC_STORE_RANGES_BATCH` | `1` | Combine range plans for one owner, up to 1024 targets per RPC |
+
+Set variables before starting the process. Timeouts accept 1–3600000 ms.
+Invalid timeouts and nonpositive sizes or counts use their defaults.
+Positive sizes and counts are clamped to the listed bounds.
 
 **Current limitation:** true ranged items currently require the selected source replica to be memory-backed. Whole-object reads still follow the normal full-read path, but partial reads through `get_into_ranges()` do not support non-memory replicas.
 
@@ -816,6 +845,35 @@ Old RPC readers can ignore the compatible extension, but do not persist or
 publish session tags. Upgrade the Store client and Master to enable attribution.
 A storage node's disk scan alone cannot reconstruct metadata tags after all
 Master metadata is lost; preserve the metadata recovery artifacts as well.
+
+#### prefix_positions
+**Type:** `Optional[List[int]]`
+**Default:** `None`
+
+Supply one non-negative token offset per input key, including for a single
+Put or Upsert. For `pub_tensor_with_tp`, supply one position for the source
+tensor. All its shards inherit that position. A different number of entries
+returns `INVALID_PARAMS`.
+
+This hint affects **memory eviction only**. For an ungrouped, eligible KV page,
+the Master subtracts `position × eviction_age_ms_per_prefix_token` milliseconds
+from its lease deadline for ranking. The default is 16 ms per token. A page at
+offset 256 therefore ranks about 4.1 seconds older than one at offset 0 with
+the same lease. The adjustment is capped at 4,294,967,295 ms (about 49.7 days).
+It never shortens the lease or a protected soft pin. Members of a group keep
+the shared lease order regardless of their positions.
+
+```python
+config = ReplicateConfig()
+config.prefix_positions = [0, 256, 512]  # Token offsets of three KV pages
+store.batch_put_from(keys, buffer_ptrs, buffer_sizes, config)
+```
+
+An Upsert replaces the position. Omitting the field resets it to zero.
+Restored objects also use zero because snapshots and the HA OpLog omit this
+hint. The field uses version 7 of the compatible RPC extensions. Older Masters
+ignore it and older clients omit it. Upgrade both ends to enable the hint and
+rebuild native clients against matching headers and libraries.
 
 #### residency_affinity_ids
 **Type:** `Optional[List[str]]`
@@ -1268,13 +1326,23 @@ hosts with RDMA HCAs to select MNNVL instead of RDMA.
 Initialize the store with a dummy client for testing purposes.
 
 ```python
-def setup_dummy(self, mem_pool_size: int, local_buffer_size: int, server_address: str) -> int
+def setup_dummy(self, mem_pool_size: int, local_buffer_size: int, server_address: str,
+                ipc_socket_path: str = "") -> int
 ```
 
 **Parameters:**
 - `mem_pool_size` (int): Memory pool size in bytes
 - `local_buffer_size` (int): Local buffer size in bytes
 - `server_address` (str): Server address in format "hostname:port"
+- `ipc_socket_path` (str, optional): Unix socket shared with the real client
+  for fd passing. Empty falls back to `$MOONCAKE_IPC_SOCKET_PATH`, then
+  `@mooncake_client_<port>.sock`. A value starting with `/` is a filesystem
+  socket, which is required when the real client runs in another pod; mount
+  the same directory into both pods. Any other value is a Linux abstract
+  socket, visible only inside one network namespace. It must match the real
+  client's `--ipc_socket_path`. The real client creates a filesystem socket
+  with mode `0660`, so this process must run with the real client's uid or
+  in its group.
 
 **Returns:**
 - `int`: Status code (0 = success, non-zero = error code)

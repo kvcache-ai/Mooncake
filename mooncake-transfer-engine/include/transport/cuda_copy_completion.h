@@ -232,6 +232,9 @@ inline void poll(Transport::Slice* slice,
         if (on_success) on_success(slice);
         slice->markSuccess();
     } else {
+        // The boundary has drained. Mapping cleanup must not wait for later
+        // submissions or touch a stream owned by a thread that already exited.
+        slice->local.cuda_stream = nullptr;
         slice->markFailed();
     }
     release(completion);

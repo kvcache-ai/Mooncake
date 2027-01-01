@@ -55,6 +55,7 @@ pub(super) fn pb_error(error: StoreError) -> pb::ErrorDetail {
         StoreError::Unsupported(message) => (pb::ErrorKind::Unsupported, message),
         StoreError::Allocator(message) => (pb::ErrorKind::Allocator, message),
         StoreError::Metadata(message) => (pb::ErrorKind::Metadata, message),
+        error @ StoreError::RouteCasUnknown(_) => (pb::ErrorKind::Transport, error.to_string()),
         StoreError::Transport(message) => (pb::ErrorKind::Transport, message),
         StoreError::Backpressure(message) => (pb::ErrorKind::Backpressure, message),
     };

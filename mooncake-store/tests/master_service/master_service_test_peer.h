@@ -28,6 +28,10 @@ class MasterServiceTestPeer {
                                                                          limit);
     }
 
+    void ScheduleTaskCleanupTickForTesting(std::chrono::milliseconds delay) {
+        service_.task_cleanup_timer_->Enable(delay);
+    }
+
     bool DropWeightGroupMemberForTesting(const WeightRevisionIdentity& identity,
                                          const std::string& key) {
         return service_
@@ -49,6 +53,9 @@ class MasterServiceTestPeer {
         MasterService::kMaxPromotionExecutionFailures;
     static constexpr auto kPromotionCandidateMaxRetries =
         PromotionCandidateTracker::kMaxRetries;
+
+    ErrorCode PrepareBatchOpLogBackendForTesting(
+        std::shared_ptr<HaKvBackend> backend);
 
     ErrorCode SetBatchOpLogBackendForTesting(
         std::shared_ptr<HaKvBackend> backend);
@@ -204,6 +211,16 @@ class MasterServiceTestPeer {
         if (service_.eviction_thread_.joinable()) {
             service_.eviction_thread_.join();
         }
+    }
+
+    void ScheduleWeightReconciliationForTesting(
+        std::chrono::milliseconds delay) {
+        service_.weight_reconciliation_timer_->Enable(delay);
+    }
+
+    // Stop reconciliation before creating durability waits.
+    void StopWeightReconciliationForTesting() {
+        service_.weight_reconciliation_scheduler_.Stop();
     }
 
     void RunDfsEvictionForTesting();
@@ -434,6 +451,10 @@ class MasterServiceTestPeer {
         return service.ha_journal_.writer();
     }
 
+    static void StopHaJournalForTesting(MasterService& service) {
+        service.ha_journal_.Stop();
+    }
+
     static auto& PromotionAdmissionThreshold(MasterService& service) {
         return service.promotion_admission_threshold_;
     }
@@ -478,21 +499,11 @@ class MasterServiceTestPeer {
         return service.master_state_mutex_;
     }
 
-    // Restore lifecycle (RFC #4700, slice 1).
-    static MasterService::RestoreLifecycleState GetRestoreLifecycleState(
-        MasterService& service) {
-        return service.lifecycle_state_.load(std::memory_order_acquire);
-    }
-
     // Force a lifecycle state so worker-admission can be tested without
     // running a real promotion restore.
-    static void SetRestoreLifecycleStateForTesting(
-        MasterService& service, MasterService::RestoreLifecycleState state) {
-        service.lifecycle_state_.store(state, std::memory_order_release);
-    }
-
-    bool AdmitsBusinessWorkersForTesting() const {
-        return service_.AdmitsBusinessWorkers();
+    static void SetLifecycleStateForTesting(
+        MasterService& service, MasterService::LifecycleState state) {
+        service.state_.store(state, std::memory_order_release);
     }
 
     static auto& SoftPinDeadlineIndex(MasterService& service) {
@@ -510,7 +521,6 @@ class MasterServiceTestPeer {
     }
 
     static void StopDrainDispatchForTesting(MasterService& service) {
-        service.job_dispatch_active_.store(false, std::memory_order_release);
         service.job_dispatch_timer_.reset();
     }
 
@@ -631,6 +641,7 @@ class MasterServiceTestPeer {
         service_.ClearLocalDiskHandlesOwnedBy(owner);
     }
 
+    void NotifyPolicyRestored() { service_.NotifyPolicyRestored(); }
     void ClearInvalidHandles() { service_.ClearInvalidHandles(); }
 
     void DiscardExpiredProcessingReplicas(
