@@ -23,6 +23,7 @@
 
 #include "allocator.h"
 #include "client_service.h"
+#include "master_client.h"
 #include "topology.h"
 #include "real_client.h"
 #include "types.h"
@@ -786,6 +787,45 @@ TEST_F(ClientIntegrationTest, BasicPutGetOperations) {
     auto remove_result = test_client_->Remove(key);
     ASSERT_TRUE(remove_result.has_value())
         << "Remove operation failed: " << toString(remove_result.error());
+    client_buffer_allocator_->deallocate(buffer, test_data.size());
+}
+
+// A PROCESSING object left by a failed PutEnd is reported as
+// OBJECT_ALREADY_EXISTS by PutStart, but it is not readable. Client::Put must
+// not acknowledge the retry as success until a readable replica exists.
+TEST_F(ClientIntegrationTest, PutExistingUnreadableKeyRejects) {
+    const std::string key = "put_existing_unreadable_key";
+    MasterClient writer(generate_uuid());
+    ASSERT_EQ(writer.Connect(master_address_), ErrorCode::OK);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_TRUE(writer.PutStart(key, {4}, config).has_value());
+
+    const std::string test_data = "data";
+    void* buffer = client_buffer_allocator_->allocate(test_data.size());
+    memcpy(buffer, test_data.data(), test_data.size());
+    std::vector<Slice> slices{Slice{buffer, test_data.size()}};
+
+    auto put_result = test_client_->Put(key, slices, config);
+    ASSERT_FALSE(put_result.has_value());
+    EXPECT_EQ(put_result.error(), ErrorCode::REPLICA_IS_NOT_READY);
+
+    // Only the fresh key belongs to this batch. Neither occurrence of the
+    // other writer's key can succeed while its replica is still PROCESSING.
+    const std::string fresh = "batch_put_fresh";
+    std::vector<std::vector<Slice>> batch(3, slices);
+    auto results = test_client_->BatchPut({key, fresh, key}, batch, config);
+    ASSERT_EQ(results.size(), 3);
+    EXPECT_TRUE(results[1].has_value());
+    for (size_t i : {0, 2}) {
+        ASSERT_FALSE(results[i].has_value());
+        EXPECT_EQ(results[i].error(), ErrorCode::REPLICA_IS_NOT_READY);
+    }
+
+    auto revoke = writer.PutRevoke(key, ReplicaType::ALL);
+    ASSERT_TRUE(revoke.has_value()) << toString(revoke.error());
+    auto retry_result = test_client_->Put(key, slices, config);
+    ASSERT_TRUE(retry_result.has_value()) << toString(retry_result.error());
     client_buffer_allocator_->deallocate(buffer, test_data.size());
 }
 
@@ -1814,6 +1854,27 @@ TEST_F(ClientIntegrationTest, BatchPutDuplicateKeys) {
     auto remove_result = test_client_->Remove(key);
     // Remove might fail if the key wasn't actually put, which is fine
     ASSERT_TRUE(remove_result);
+}
+
+TEST_F(ClientIntegrationTest, BatchPutDuplicateFollowsFailedWrite) {
+    const std::string key = "batch_put_failed_duplicate";
+    std::string value = "data";
+    std::vector<std::vector<Slice>> batch(2, {{value.data(), value.size()}});
+    // Force at least one non-local replica so staging runs after allocation.
+    ReplicateConfig config;
+    config.replica_num = 2;
+    auto results = test_client_->BatchPut(
+        {key, key}, batch, config, [](const std::vector<Slice>&) {
+            return tl::unexpected(ErrorCode::TRANSFER_FAIL);
+        });
+    ASSERT_EQ(results.size(), 2);
+    for (const auto& result : results) {
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::TRANSFER_FAIL);
+    }
+    auto readable = test_client_->ProbeKey(key);
+    ASSERT_TRUE(readable.has_value());
+    EXPECT_FALSE(*readable);
 }
 
 // Regression test for duplicate keys in a batch read (#3876): the
