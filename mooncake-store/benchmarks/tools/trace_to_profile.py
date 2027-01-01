@@ -405,18 +405,30 @@ def arrival(gaps_us):
 
 
 def measure_trace_block_tokens(args):
-    # Flat traces record input_length, so one sample of rows gives the block size.
+    # Counting a partial final block, N IDs for L tokens imply
+    # (N - 1) * size < L <= N * size. Intersect the integer bounds.
+    lower, upper = 1, None
     ratios = []
     for row, blocks in read_rows(
         args.trace, args.format, args.session_field, args.limit_sessions
     ):
         length = row.get("input_length")
         if isinstance(length, int) and blocks:
-            ratios.append(length / len(blocks))
+            count = len(blocks)
+            ratios.append(length / count)
+            lower = max(lower, (length + count - 1) // count)
+            if length <= 0 or isinstance(length, bool):
+                upper = 0  # Invalid sample, keep the median fallback.
+            elif count > 1:
+                bound = (length - 1) // (count - 1)
+                upper = bound if upper is None else min(upper, bound)
         if len(ratios) >= 2000:
             break
     if not ratios:
         fail("--trace-block-tokens is required: the trace has no input_length field")
+    if lower == upper:
+        return lower
+    # Keep the previous estimate for ambiguous or inconsistent samples.
     return max(1, round(statistics.median(ratios)))
 
 
