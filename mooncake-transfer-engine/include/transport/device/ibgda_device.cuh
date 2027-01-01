@@ -159,13 +159,13 @@ __device__ __forceinline__ void mc_ibgda_post_send_db(mlx5gda_qp_devctx* qp) {
 // Issue an RDMA WRITE WQE.  laddr/raddr are device VAs; keys are big-endian.
 __device__ __forceinline__ void mc_ibgda_write_rdma_write_wqe(
     mlx5gda_qp_devctx* qp, uint64_t laddr, __be32 lkey, uint64_t raddr,
-    __be32 rkey, uint32_t bytes) {
+    __be32 rkey, uint32_t bytes, bool signaled = true) {
     auto* wqe = reinterpret_cast<mlx5gda_rdma_write_wqe*>(
         qp->wq + (qp->wq_head & qp->wqeid_mask));
 
     wqe->ctrl = {};
     wqe->ctrl.qpn_ds = mc_bswap32((qp->qpn << 8) | 3);
-    wqe->ctrl.fm_ce_se = MLX5_WQE_CTRL_CQ_UPDATE;
+    wqe->ctrl.fm_ce_se = signaled ? MLX5_WQE_CTRL_CQ_UPDATE : 0;
     wqe->ctrl.opmod_idx_opcode = mc_bswap32(
         (static_cast<uint32_t>(qp->wq_head) << 8) | MLX5_OPCODE_RDMA_WRITE);
 
@@ -274,19 +274,21 @@ __device__ __forceinline__ void mc_ibgda_write_rdma_write_inline_u64_wqe(
 // ---------------------------------------------------------------------------
 
 // RDMA WRITE: send `nbytes` from `send_ptr` to `recv_ptr` on `dst_rank`.
+// When `aggregate` is true, defer the doorbell to a subsequent non-aggregated
+// WQE on the same QP and signal every 32nd WQE to bound CQ accumulation.
 // Must be called by lane 0 only.
-__device__ __forceinline__ void mc_ibgda_put(const IbgdaContext& ctx,
-                                             int channel, int dst_rank,
-                                             int src_rank, int qps_per_rank,
-                                             const void* send_ptr,
-                                             uint64_t recv_raddr,
-                                             uint32_t nbytes) {
+__device__ __forceinline__ void mc_ibgda_put(
+    const IbgdaContext& ctx, int channel, int dst_rank, int src_rank,
+    int qps_per_rank, const void* send_ptr, uint64_t recv_raddr,
+    uint32_t nbytes, bool aggregate = false) {
     auto* qp = mc_ibgda_channel(ctx, channel, dst_rank, qps_per_rank);
     mc_ibgda_lock(qp);
+    const bool signaled = !aggregate || ((qp->wq_head & 31) == 0);
     mc_ibgda_write_rdma_write_wqe(qp, reinterpret_cast<uint64_t>(send_ptr),
                                   mc_bswap32(ctx.rkeys[src_rank]), recv_raddr,
-                                  mc_bswap32(ctx.rkeys[dst_rank]), nbytes);
-    mc_ibgda_post_send_db(qp);
+                                  mc_bswap32(ctx.rkeys[dst_rank]), nbytes,
+                                  signaled);
+    if (!aggregate) mc_ibgda_post_send_db(qp);
     mc_ibgda_unlock(qp);
 }
 

@@ -44,7 +44,7 @@ struct IbgdaOps {
     };
     static constexpr bool kIsNccl = false;
     static constexpr int kNumQPs = MAX_QP_COUNT;
-    static constexpr int kAggregateRequests = 0;
+    static constexpr int kAggregateRequests = 1;
     // Preserve the established IPC + IBGDA tail-publication granularity.
     static constexpr int kScaleoutUpdateInterval = 3;
 #ifdef MOONCAKE_EP_USE_MUSA
@@ -128,7 +128,7 @@ struct IbgdaOps {
     template <typename team_t>
     __device__ __forceinline__ void put(void* dst_ptr, const void* src_ptr,
                                         int num_bytes, int dst_rank,
-                                        int /*flags*/ = 0) const {
+                                        int flags = 0) const {
         dst_rank = transport_rank(world_rank<team_t>(dst_rank));
         auto routed = device::mc_route_put(ctx.comm, dst_rank, dst_ptr);
         if (routed != nullptr) {
@@ -168,7 +168,8 @@ struct IbgdaOps {
         } else {
             device::mc_rdma_put(ctx.comm, qp_idx, dst_rank, qps_per_rank,
                                 src_ptr, dst_ptr,
-                                static_cast<uint32_t>(num_bytes), 0);
+                                static_cast<uint32_t>(num_bytes), 0,
+                                (flags & kAggregateRequests) != 0);
         }
     }
 

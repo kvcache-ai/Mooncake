@@ -94,6 +94,10 @@ __global__ void instantiateIbgda(IbgdaOps::Context ctx, int channel, int peer,
                                  void* destination, uint32_t bytes, int lane) {
     exchange<IbgdaOps>(ctx, channel, peer, qps_per_rank, source, destination,
                        bytes, lane);
+    mc_rdma_put(ctx, channel, peer, qps_per_rank, source, destination, bytes,
+                lane, true);
+    mc_rdma_put(ctx, channel, peer, qps_per_rank, source, destination, bytes,
+                lane, false);
 }
 
 }  // namespace compatibility_test
