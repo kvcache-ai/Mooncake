@@ -426,6 +426,8 @@ def build_profile(args, stats):
     total_keys = read_keys + write_keys
     read_batches = len(stats["read_sizes"])
     write_batches = len(stats["write_sizes"])
+    if read_batches + write_batches == 0:
+        fail("trace produced no batches")
     # read_hit_ratio is a per-batch probability in GeneratePlan, so it has to be
     # the batch share: batch_ratio * mean_get : (1 - batch_ratio) * mean_put
     # reproduces the trace's key share as a consequence.
