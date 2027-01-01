@@ -13,6 +13,7 @@ from collections.abc import MutableMapping
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import chain, groupby
 from typing import (
     Any,
     Callable,
@@ -6177,45 +6178,20 @@ class _MooncakePayloadTransport:
             memoryview(destination) as destination_raw,
             destination_raw.cast("B") as destination_bytes,
         ):
-            cached_key: str | None = None
-            cached_view: memoryview | None = None
-            try:
-                for source_offset, destination_offset, byte_length in ranges:
-                    for (
-                        key,
-                        chunk_size,
-                        fragment_destination_offset,
-                        fragment_source_offset,
-                        size,
-                    ) in _payload_range_fragments(
-                        chunks, source_offset, byte_length, destination_offset
-                    ):
-                        if cached_view is None or key != cached_key:
-                            data = self._store.get(key)
-                            # cast("B") holds its own export of data's buffer, so
-                            # releasing raw_view keeps data_view valid without
-                            # retaining an extra export on data.
-                            with memoryview(data) as raw_view:
-                                data_view = raw_view.cast("B")
-                            actual_size = len(data_view)
-                            if actual_size != chunk_size:
-                                data_view.release()
-                                raise RuntimeError(
-                                    f"get failed for {key}: expected {chunk_size} bytes, got {actual_size}"
-                                )
-                            if cached_view is not None:
-                                cached_view.release()
-                            cached_key = key
-                            cached_view = data_view
-                        destination_bytes[
-                            fragment_destination_offset : fragment_destination_offset
-                            + size
-                        ] = cached_view[
-                            fragment_source_offset : fragment_source_offset + size
-                        ]
-            finally:
-                if cached_view is not None:
-                    cached_view.release()
+            fragments = _indexed_copy_fragments(chunks, ranges)
+            for key, group in groupby(fragments, key=lambda fragment: fragment[0]):
+                # Release this chunk before fetching the next one, including
+                # when the backend returns a view backed by a buffer lease.
+                with (
+                    memoryview(self._store.get(key)) as raw,
+                    raw.cast("B") as data,
+                ):
+                    for _, chunk_size, dst, src, size in group:
+                        if len(data) != chunk_size:
+                            raise RuntimeError(
+                                f"get failed for {key}: expected {chunk_size} bytes, got {len(data)}"
+                            )
+                        destination_bytes[dst : dst + size] = data[src : src + size]
 
     def _copy_payload_range_into_bytearray(
         self,
@@ -6626,6 +6602,48 @@ def _chunk_offsets(chunks: Sequence[Mapping[str, Any]]) -> list[int]:
     for chunk in chunks[:-1]:
         offsets.append(offsets[-1] + int(chunk["bytes"]))
     return offsets
+
+
+def _indexed_copy_fragments(
+    chunks: Sequence[Mapping[str, Any]],
+    ranges: Sequence[tuple[int, int, int]],
+) -> Iterator[tuple[str, int, int, int, int]]:
+    """Group shuffled reads by source chunk without changing output order."""
+    starts = _chunk_offsets(chunks) if len(ranges) > 1 and len(chunks) > 1 else None
+    fragments = (
+        fragment
+        for src, dst, size in ranges
+        for fragment in _payload_range_fragments(
+            chunks, src, size, dst, chunk_starts=starts
+        )
+    )
+    if starts is None:
+        yield from fragments
+        return
+
+    # Stream ordered reads. Preserve write order for arbitrary callers whose
+    # output ranges may overlap. Indexed gathers have increasing destinations.
+    src_end = dst_end = 0
+    shuffled = False
+    for src, dst, size in ranges:
+        if dst < dst_end or size < 0:
+            yield from fragments
+            return
+        shuffled |= src < src_end
+        src_end, dst_end = src + size, dst + size
+    if not shuffled:
+        yield from fragments
+        return
+
+    # A row may itself straddle chunks. Group fragments rather than whole rows.
+    groups: dict[str, list[tuple[str, int, int, int, int]]] = {}
+    for index, fragment in enumerate(fragments, start=1):
+        groups.setdefault(fragment[0], []).append(fragment)
+        # Keep the gather plan bounded even for very long index lists.
+        if index % MAX_MATRIX_RANGES == 0:
+            yield from chain.from_iterable(groups.values())
+            groups.clear()
+    yield from chain.from_iterable(groups.values())
 
 
 def _payload_range_fragments(

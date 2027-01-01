@@ -6283,6 +6283,52 @@ def test_kv_kind_survives_structured_physical_key_expansion(group_ids):
             sos._config_for_grouped_keys(config, 2)
 
 
+def test_dataproto_indexed_copy_fallback_groups_split_rows() -> None:
+    store, transfer = make_transfer(PlainStore())
+    data = np.arange(24, dtype=np.int16).reshape(6, 2, 2)
+    ref = transfer.put_dataproto(SimpleDataProto(batch={"field": data}), chunk_bytes=5)
+    spec = ref.stage_refs["default"].manifest["buffers"]["batch.field"]
+    keys = [chunk["key"] for chunk in spec["chunks"]]
+
+    rows = [5, 0, 5, 1, 0]
+    store.events.clear()
+    dest_array = np.empty_like(data[rows])
+    result = transfer.get_dataproto(ref, rows=rows, destinations={"field": dest_array})
+    assert result["batch"]["field"] is dest_array
+    np.testing.assert_array_equal(result["batch"]["field"], data[rows])
+    reads = [key for op, key in store.events if op == "get" and key in keys]
+    assert reads == [keys[i] for i in (8, 9, 0, 1, 2, 3)]
+
+    # A lower-level caller can overwrite part of a previous write. Grouping by
+    # source would let the middle write win instead of the last one.
+    dest = bytearray(4)
+    transfer._bundle_store.read_payload_ranges_into_bytearray(
+        spec, dest, [(0, 0, 2), (10, 2, 2), (2, 2, 2)]
+    )
+    assert dest == data.tobytes()[:4]
+    dest.append(0)
+
+
+def test_dataproto_indexed_copy_fallback_bounds_grouping(monkeypatch) -> None:
+    store, transfer = make_transfer(PlainStore())
+    values = np.arange(6, dtype=np.uint8)
+    ref = transfer.put_dataproto(
+        SimpleDataProto(batch={"field": values}), chunk_bytes=3
+    )
+    spec = ref.stage_refs["default"].manifest["buffers"]["batch.field"]
+    keys = [chunk["key"] for chunk in spec["chunks"]]
+    monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 4)
+    rows = [4, 0, 5, 2, 3, 2, 4, 1, 4]
+    dest = bytearray(len(rows))
+    store.events.clear()
+    transfer._bundle_store.read_payload_ranges_into_bytearray(
+        spec, dest, [(row, i, 1) for i, row in enumerate(rows)]
+    )
+    assert dest == values[rows].tobytes()
+    reads = [key for op, key in store.events if op == "get" and key in keys]
+    assert reads == [keys[i] for i in (1, 0, 1, 0, 1)]
+
+
 def test_dataproto_indexed_copy_fallback_preserves_bytes_and_reuses_chunk() -> None:
     store, transfer = make_transfer(PlainStore())
     values = np.arange(49, 58, dtype=np.uint8)
@@ -6305,7 +6351,7 @@ def test_dataproto_indexed_copy_fallback_preserves_bytes_and_reuses_chunk() -> N
         for op, key in store.events
         if op == "get" and key in chunk_index_by_key
     ]
-    assert payload_chunk_gets == [0, 1, 0]
+    assert payload_chunk_gets == [0, 1]
 
     # Empty selection performs zero payload chunk fetches.
     empty_dst = np.empty((0,), dtype=np.uint8)
@@ -6345,13 +6391,13 @@ def test_dataproto_indexed_copy_fallback_handles_binary_int16_bytearray_and_shor
         for op, key in store.events
         if op == "get" and key in chunk_index_by_key
     ]
-    assert payload_chunk_gets == [2, 0, 1, 2]
+    assert payload_chunk_gets == [2, 0, 1]
 
     # Implicit allocation path matches as well.
     inferred = transfer.get_dataproto(ref, rows=rows)
     assert np.array_equal(inferred["batch"]["field"], expected)
 
-    # Direct bytearray destination path preserves exact bytes, reuses consecutive chunks,
+    # Direct bytearray destination path preserves exact bytes, reuses chunks,
     # and releases exported memoryviews cleanly so the bytearray remains resizable.
     raw_dst = bytearray(expected.nbytes)
     ranges = [(row * 2, idx * 2, 2) for idx, row in enumerate(rows)]
@@ -6364,7 +6410,7 @@ def test_dataproto_indexed_copy_fallback_handles_binary_int16_bytearray_and_shor
         chunk_index_by_key[key]
         for op, key in store.events
         if op == "get" and key in chunk_index_by_key
-    ] == [2, 0, 1, 2]
+    ] == [2, 0, 1]
     raw_dst.append(0)
     assert len(raw_dst) == expected.nbytes + 1
 
