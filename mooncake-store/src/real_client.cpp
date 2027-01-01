@@ -236,7 +236,7 @@ RealClient::InitFileStorageAndOpenOffloadAdmission(
     auto rollback_failed_init = [this, drain_log_interval]() {
         offload_rpc_drain_.set_admitting(false);
         if (client_) {
-            client_->SetColdWriteHandler({});
+            client_->SetLocalDiskWriteHandler({});
         }
         StopColdWrites();
         if (file_storage_) {
@@ -309,6 +309,14 @@ RealClient::InitFileStorageAndOpenOffloadAdmission(
 }
 
 namespace {
+
+template <typename OptionalStr>
+const std::string &ResolveTenantScope(const OptionalStr &resolved_tenant_id,
+                                      const std::string &fallback_tenant_id) {
+    return resolved_tenant_id && !resolved_tenant_id->empty()
+               ? *resolved_tenant_id
+               : fallback_tenant_id;
+}
 constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
 
 // Unconditionally hops execution back to the caller's executor even if the
@@ -2070,14 +2078,17 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         // hits the scoped index and would report every healthy file gone.
         std::weak_ptr<FileStorage> weak_storage = file_storage_;
         client_->SetLocalDiskProbe(
-            [weak_storage,
-             tenant_id](const std::string &key) -> std::optional<bool> {
+            [weak_storage, tenant_id](
+                const std::string &key,
+                const std::string &resolved_tenant) -> std::optional<bool> {
                 auto storage = weak_storage.lock();
                 if (!storage) {
                     return std::nullopt;
                 }
+                const std::string &scope =
+                    resolved_tenant.empty() ? tenant_id : resolved_tenant;
                 auto exists =
-                    storage->Exists(TenantId(tenant_id).MakeScopedKey(key));
+                    storage->Exists(TenantId(scope).MakeScopedKey(key));
                 if (!exists) {
                     return std::nullopt;
                 }
@@ -2085,9 +2096,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             });
     }
     client_requester_ = std::make_shared<ClientRequester>();
-    client_->SetColdWriteHandler([this](const auto &key, const auto &replica,
-                                        const auto &slices, auto checksum) {
-        return WriteColdObject(key, replica, slices, checksum);
+    client_->SetLocalDiskWriteHandler([this](const auto &requests) {
+        return HandleLocalDiskWrites(requests);
     });
     if (enable_ssd_prefetch_) {
         // Prefetch needs the master-facing client for metadata and task
@@ -2353,7 +2363,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     closed_.store(true, std::memory_order_release);
     // Stop new offload work before draining any pool it can submit to.
     offload_rpc_drain_.set_admitting(false);
-    if (client_) client_->SetColdWriteHandler({});
+    if (client_) client_->SetLocalDiskWriteHandler({});
     StopColdWrites();
     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
@@ -4694,8 +4704,9 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         std::unordered_map<std::string, std::vector<Slice>> objects;
         objects.emplace(
             key, std::vector<Slice>{{buffer_handle->ptr(), total_length}});
-        auto read_result =
-            batch_get_into_offload_object_internal(endpoint, objects);
+        auto read_result = batch_get_into_offload_object_internal(
+            endpoint, objects, /*read_range=*/nullptr,
+            /*chunk_of_split_read=*/false, read_query.resolved_tenant_id);
         if (!read_result) {
             LOG(ERROR) << "SSD read failed for key '" << key
                        << "': " << toString(read_result.error());
@@ -5241,10 +5252,13 @@ RealClient::batch_get_buffer_internal(
             return IsLocalDiskMasterLeaseExpired(
                 disk_ops[disk_key_to_idx.at(key)].query_result, key);
         };
+        const auto &resolved_tenant =
+            disk_ops.front().query_result.resolved_tenant_id;
         for (auto &[endpoint, objects] : offload_objects) {
             if (objects.empty()) continue;
-            const auto read =
-                read_local_disk_objects(endpoint, objects, lease_expired);
+            const auto read = read_local_disk_objects(
+                endpoint, objects, lease_expired, /*read_chunk=*/nullptr,
+                resolved_tenant);
             for (auto &[key, slices] : objects) {
                 auto idx_it = disk_key_to_idx.find(key);
                 if (idx_it == disk_key_to_idx.end()) continue;
@@ -5678,8 +5692,9 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
             objects.emplace(
                 key, std::vector<Slice>{
                          {static_cast<char *>(buffer) + dst_offset, size}});
-            auto result =
-                batch_get_into_offload_object_internal(endpoint, objects);
+            auto result = batch_get_into_offload_object_internal(
+                endpoint, objects, /*read_range=*/nullptr,
+                /*chunk_of_split_read=*/false, query_result.resolved_tenant_id);
             if (!result) return tl::unexpected(result.error());
             if (verify_checksum) {
                 auto checksum_result = client_->VerifyObjectChecksum(
@@ -5846,7 +5861,8 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         }
         if (use_pinned_restore) {
             auto result = batch_get_into_offload_object_internal(
-                endpoint, objects, &read_range);
+                endpoint, objects, &read_range, /*chunk_of_split_read=*/false,
+                query_result.resolved_tenant_id);
             if (!result) return tl::unexpected(result.error());
             return static_cast<int64_t>(size);
         }
@@ -5856,8 +5872,10 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
                 std::unordered_map<std::string, std::vector<Slice>> objects;
                 objects.emplace(key, std::vector<Slice>{
                                          {static_cast<char *>(tmp_buf), size}});
-                return batch_get_into_offload_object_internal(endpoint, objects,
-                                                              &read_range);
+                return batch_get_into_offload_object_internal(
+                    endpoint, objects, &read_range,
+                    /*chunk_of_split_read=*/false,
+                    query_result.resolved_tenant_id);
             },
             size);
     }
@@ -8093,11 +8111,16 @@ RealClient::batch_get_into_internal(
             return IsLocalDiskMasterLeaseExpired(
                 valid_local_disk_operations.at(key).query_result, key);
         };
+    const std::optional<std::string> resolved_tenant =
+        valid_local_disk_operations.empty()
+            ? std::nullopt
+            : valid_local_disk_operations.begin()
+                  ->second.query_result.resolved_tenant_id;
     for (auto &offload_objects_it : offload_objects) {
         offload_object_count += offload_objects_it.second.size();
         const auto read = read_local_disk_objects(
             offload_objects_it.first, offload_objects_it.second, lease_expired,
-            local_disk_reader ? &local_disk_reader : nullptr);
+            local_disk_reader ? &local_disk_reader : nullptr, resolved_tenant);
         if (!read.failed_keys.empty()) {
             LOG(ERROR) << "Batch get store object from "
                        << offload_objects_it.first << " failed for "
@@ -8807,9 +8830,20 @@ void RealClient::execute_session_local_disk_range_reads(
             continue;
         }
 
-        auto restored = restore_offload_objects(
-            endpoint, restore_keys, restore_sizes, {},
-            /*allow_pinned=*/false, &restore_offsets, &object_sizes);
+        std::optional<std::string> resolved_tenant;
+        if (!keys.empty() && !keys.begin()->second.key_requests.empty()) {
+            const auto &desc =
+                keys.begin()
+                    ->second.key_requests.front()
+                    ->selected_replica.get_local_disk_descriptor();
+            if (desc.resolved_tenant_id && !desc.resolved_tenant_id->empty()) {
+                resolved_tenant = *desc.resolved_tenant_id;
+            }
+        }
+        auto restored =
+            restore_offload_objects(endpoint, restore_keys, restore_sizes, {},
+                                    /*allow_pinned=*/false, &restore_offsets,
+                                    &object_sizes, resolved_tenant);
         if (!restored) {
             for (const auto &key : restore_keys) {
                 for (const auto *request : keys.at(key).key_requests) {
@@ -9188,6 +9222,7 @@ std::vector<int> RealClient::batch_put_session_start(
     auto start_responses =
         client_->StartBatchPutForSizes(start_keys, start_sizes, start_config);
     std::vector<std::string> keys_to_revoke;
+    std::vector<LocalDiskObjectRef> direct_disk_revokes;
     {
         for (size_t j = 0; j < start_keys.size(); ++j) {
             const size_t i = start_indices[j];
@@ -9208,33 +9243,36 @@ std::vector<int> RealClient::batch_put_session_start(
             if (!has_memory_replica) {
                 if (replicas.size() == 1 &&
                     replicas.front().is_local_disk_replica()) {
+                    if (!config.group_ids || i >= config.group_ids->size() ||
+                        config.group_ids->at(i).empty()) {
+                        direct_disk_revokes.push_back(
+                            {keys[i], replicas.front().id, std::nullopt});
+                        results[i] = toInt(ErrorCode::NOT_SUPPORTED);
+                        continue;
+                    }
                     const auto &replica = replicas.front();
                     const auto &disk = replica.get_local_disk_descriptor();
                     const auto now =
                         std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch())
                             .count();
-                    cold_request = ColdWriteRequest{client_->getClientId(),
-                                                    disk.client_id,
-                                                    replica.id,
-                                                    client_->tenant_id(),
-                                                    keys[i],
-                                                    disk.object_size,
-                                                    now + 300000,
-                                                    std::nullopt,
-                                                    true};
+                    cold_request = ColdWriteRequest{
+                        client_->getClientId(),
+                        disk.client_id,
+                        replica.id,
+                        ResolveTenantScope(disk.resolved_tenant_id,
+                                           client_->tenant_id()),
+                        keys[i],
+                        disk.object_size,
+                        now + 300000,
+                        std::nullopt,
+                        true};
                     auto begin = client_requester_->cold_write_begin(
                         disk.transport_endpoint, *cold_request);
                     if (!begin) {
                         results[i] = toInt(begin.error());
-                        keys_to_revoke.push_back(keys[i]);
-                        std::lock_guard lock(session_mutex_);
-                        put_sessions_[keys[i]] = PutSessionEntry{
-                            .replicas = std::move(replicas),
-                            .object_size = static_cast<uint64_t>(sizes[i]),
-                            .write_mode = write_mode,
-                            .writable = false,
-                        };
+                        direct_disk_revokes.push_back(
+                            {keys[i], replica.id, std::nullopt});
                         continue;
                     }
                 } else {
@@ -9259,6 +9297,8 @@ std::vector<int> RealClient::batch_put_session_start(
             };
         }
     }
+    if (!direct_disk_revokes.empty())
+        (void)client_->BatchFinishLocalDiskPut(direct_disk_revokes, false);
     if (!keys_to_revoke.empty()) {
         if (auto hot_cache = client_->GetHotCache()) {
             hot_cache->RemoveHotKeys(keys_to_revoke);
@@ -10115,10 +10155,16 @@ RealClient::batch_get_into_multi_buffers_internal(
                     return IsLocalDiskMasterLeaseExpired(
                         valid_local_disk_ops.at(key).query_result, key);
                 };
+            const std::optional<std::string> resolved_tenant =
+                valid_local_disk_ops.empty()
+                    ? std::nullopt
+                    : valid_local_disk_ops.begin()
+                          ->second.query_result.resolved_tenant_id;
             for (auto &[endpoint, objects] : offload_objects) {
                 if (objects.empty()) continue;
-                const auto read =
-                    read_local_disk_objects(endpoint, objects, lease_expired);
+                const auto read = read_local_disk_objects(
+                    endpoint, objects, lease_expired, /*read_chunk=*/nullptr,
+                    resolved_tenant);
                 // On success: results[original_index] was already pre-filled
                 // with total_size when valid_local_disk_ops was built; nothing
                 // to update. Only overwrite on failure.
@@ -11312,6 +11358,53 @@ RealClient::cold_write_finish(const ColdWriteRequest &request) {
     co_return result.value();
 }
 
+Client::LocalDiskWriteOutcome RealClient::HandleLocalDiskWrites(
+    const std::vector<Client::LocalDiskWriteRequest> &requests) {
+    Client::LocalDiskWriteOutcome outcome{
+        {requests.size(), tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD)}, {}};
+    if (requests.empty()) return outcome;
+    std::shared_ptr<FileStorage> storage;
+    std::vector<size_t> direct_indices;
+    std::vector<FileStorage::DirectWriteItem> direct_items;
+    {
+        std::shared_lock lock(teardown_mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || closed_.load(std::memory_order_acquire) ||
+            !client_) {
+            outcome.results.assign(
+                requests.size(),
+                tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+            return outcome;
+        }
+        storage = file_storage_;
+        const UUID self = client_->getClientId();
+        for (size_t i = 0; i < requests.size(); ++i) {
+            const auto &req = requests[i];
+            const auto &disk = req.replica.get_local_disk_descriptor();
+            if (req.is_cold_weight || disk.client_id != self) {
+                outcome.results[i] = WriteColdObject(req.key, req.replica,
+                                                     req.slices, req.checksum);
+            } else {
+                const std::string &scope = ResolveTenantScope(
+                    disk.resolved_tenant_id, client_->tenant_id());
+                direct_indices.push_back(i);
+                direct_items.push_back({req.key,
+                                        TenantId(scope).MakeScopedKey(req.key),
+                                        req.slices});
+            }
+        }
+    }
+    if (direct_items.empty() || !storage) return outcome;
+    auto write_result = storage->WriteDirectBatch(direct_items);
+    for (size_t j = 0; j < direct_indices.size(); ++j) {
+        outcome.results[direct_indices[j]] =
+            j < write_result.item_results.size()
+                ? write_result.item_results[j]
+                : tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    outcome.lease = std::move(write_result.lease);
+    return outcome;
+}
+
 tl::expected<void, ErrorCode> RealClient::WriteColdObject(
     const std::string &key, const Replica::Descriptor &replica,
     const std::vector<Slice> &slices, std::optional<uint64_t> checksum) {
@@ -11321,10 +11414,12 @@ tl::expected<void, ErrorCode> RealClient::WriteColdObject(
     if (!inflight.ok())
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     const auto &disk = replica.get_local_disk_descriptor();
+    const std::string &scope =
+        ResolveTenantScope(disk.resolved_tenant_id, client_->tenant_id());
     ColdWriteRequest request{client_->getClientId(),
                              disk.client_id,
                              replica.id,
-                             client_->tenant_id(),
+                             scope,
                              key,
                              disk.object_size,
                              ColdWriteNowMs() + 300000,
@@ -11798,7 +11893,8 @@ RealClient::restore_offload_objects(
     const std::vector<int64_t> &restore_sizes,
     const std::unordered_map<std::string, std::vector<Slice>> &objects,
     bool allow_pinned, const std::vector<int64_t> *value_offsets,
-    const std::vector<int64_t> *object_sizes) {
+    const std::vector<int64_t> *object_sizes,
+    const std::optional<std::string> &resolved_tenant_id) {
     if (keys.size() != restore_sizes.size() ||
         (value_offsets != nullptr && value_offsets->size() != keys.size()) ||
         (object_sizes != nullptr && object_sizes->size() != keys.size()) ||
@@ -11831,7 +11927,8 @@ RealClient::restore_offload_objects(
         }
     }
 
-    const TenantId tenant_id(client->tenant_id());
+    const TenantId tenant_id(
+        ResolveTenantScope(resolved_tenant_id, client->tenant_id()));
     std::vector<std::string> storage_keys;
     storage_keys.reserve(keys.size());
     for (const auto &key : keys) {
@@ -11889,15 +11986,16 @@ RealClient::restore_offload_objects(
 RealClient::LocalDiskReadResult RealClient::read_local_disk_objects(
     const std::string &endpoint, LocalDiskOffloadObjects &objects,
     const LocalDiskLeaseCheck &lease_expired,
-    const LocalDiskOffloadReader *read_chunk) {
+    const LocalDiskOffloadReader *read_chunk,
+    const std::optional<std::string> &resolved_tenant_id) {
     const auto &config = offload_read_chunk_config_;
     const bool split = OffloadReadIsSplit(objects, config.chunk_bytes);
     const LocalDiskOffloadReader owner_reader =
-        [this, split](const std::string &target,
-                      LocalDiskOffloadObjects &chunk) {
+        [this, split, resolved_tenant_id](const std::string &target,
+                                          LocalDiskOffloadObjects &chunk) {
             return batch_get_into_offload_object_internal(
                 target, chunk, /*read_range=*/nullptr,
-                /*chunk_of_split_read=*/split);
+                /*chunk_of_split_read=*/split, resolved_tenant_id);
         };
     OffloadKeyCheck check_lease;
     if (lease_expired) {
@@ -11916,7 +12014,8 @@ tl::expected<void, ErrorCode>
 RealClient::batch_get_into_offload_object_internal(
     const std::string &target_rpc_service_addr,
     std::unordered_map<std::string, std::vector<Slice>> &objects,
-    const OffloadReadRange *read_range, bool chunk_of_split_read) {
+    const OffloadReadRange *read_range, bool chunk_of_split_read,
+    const std::optional<std::string> &resolved_tenant_id) {
     std::vector<std::string> keys;
     std::vector<int64_t> sizes;
     if (read_range && objects.size() != 1) {
@@ -11961,9 +12060,9 @@ RealClient::batch_get_into_offload_object_internal(
         offsets_arg = &value_offsets;
         object_sizes_arg = &object_sizes;
     }
-    auto restored =
-        restore_offload_objects(target_rpc_service_addr, keys, sizes, objects,
-                                true, offsets_arg, object_sizes_arg);
+    auto restored = restore_offload_objects(
+        target_rpc_service_addr, keys, sizes, objects, true, offsets_arg,
+        object_sizes_arg, resolved_tenant_id);
     if (!restored) {
         return tl::unexpected(restored.error());
     }

@@ -556,7 +556,9 @@ struct LocalDiskDescriptor {
     UUID client_id;
     uint64_t object_size = 0;
     std::string transport_endpoint;
-    YLT_REFL(LocalDiskDescriptor, client_id, object_size, transport_endpoint);
+    struct_pack::compatible<std::string, 1> resolved_tenant_id;
+    YLT_REFL(LocalDiskDescriptor, client_id, object_size, transport_endpoint,
+             resolved_tenant_id);
 };
 
 namespace detail {

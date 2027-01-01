@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -13,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -67,6 +69,7 @@ struct BucketMetadata {
     // BucketStorageBackend::mutex_ and not serialized. Advanced when eviction
     // is refused for a protected bucket so it rotates behind cold buckets.
     uint64_t fifo_seq_ = 0;
+    int64_t dead_data_size = 0;
     // Guarded by BucketStorageBackend::mutex_; not serialized.
     bool offload_notification_pending_ = false;
     // Index into BucketStorageBackend::disks_ identifying which disk holds
@@ -86,6 +89,7 @@ struct BucketMetadata {
           inflight_reads_(0),
           scan_pins_(0),
           last_access_ns_(0),
+          dead_data_size(other.dead_data_size),
           disk_index(other.disk_index) {}
 
     // Move constructor
@@ -97,6 +101,7 @@ struct BucketMetadata {
           inflight_reads_(0),
           scan_pins_(0),
           last_access_ns_(0),
+          dead_data_size(other.dead_data_size),
           disk_index(other.disk_index) {}
 
     // Copy assignment
@@ -106,6 +111,7 @@ struct BucketMetadata {
             data_size = other.data_size;
             keys = other.keys;
             metadatas = other.metadatas;
+            dead_data_size = other.dead_data_size;
             // disk_index routes file paths, so it is part of the bucket's
             // identity rather than ephemeral runtime state: it must be copied.
             disk_index = other.disk_index;
@@ -121,6 +127,7 @@ struct BucketMetadata {
             data_size = other.data_size;
             keys = std::move(other.keys);
             metadatas = std::move(other.metadatas);
+            dead_data_size = other.dead_data_size;
             disk_index = other.disk_index;
             // Don't move runtime state
         }
@@ -498,6 +505,11 @@ class StorageBackendInterface {
     // clean up physical SSD files alongside master metadata deletion.
     virtual void RemoveAll() {}
 
+    virtual bool SupportsDirectWriteRollback() const { return false; }
+    virtual void RemoveKeys(const std::vector<std::string>&) {}
+    virtual void PinDirectWriteKeys(std::span<const std::string>) {}
+    virtual void UnpinDirectWriteKeys(std::span<const std::string>) {}
+
     virtual tl::expected<std::vector<std::string>, ErrorCode>
     EvictAboveDiskWatermark(double /* high_watermark_ratio */,
                             double /* low_watermark_ratio */,
@@ -697,6 +709,8 @@ class StorageBackend {
      * Removes all files in the cluster subdirectory.
      */
     void RemoveAll();
+    void PinEvictionKeys(std::span<const std::string> keys);
+    void UnpinEvictionKeys(std::span<const std::string> keys);
 
     enum class FileMode { Read, Write };
     // Root directory path for storage and  subdirectory name
@@ -712,6 +726,7 @@ class StorageBackend {
     std::unordered_map<std::string, std::list<FileRecord>::iterator>
         file_queue_map_;
     std::unordered_set<std::string> pending_eviction_paths_;
+    std::unordered_map<std::string, uint32_t> pinned_eviction_keys_;
     mutable std::shared_mutex
         file_queue_mutex_;  // Mutex to protect file queue operations
     static constexpr size_t kFilePathLockCount = 64;
@@ -911,6 +926,14 @@ class StorageBackendAdaptor : public StorageBackendInterface {
     }
 
     void RemoveAll() override;
+    bool SupportsDirectWriteRollback() const override { return true; }
+    void RemoveKeys(const std::vector<std::string>& keys) override;
+    void PinDirectWriteKeys(std::span<const std::string> keys) override {
+        if (storage_backend_) storage_backend_->PinEvictionKeys(keys);
+    }
+    void UnpinDirectWriteKeys(std::span<const std::string> keys) override {
+        if (storage_backend_) storage_backend_->UnpinEvictionKeys(keys);
+    }
 
     tl::expected<std::vector<std::string>, ErrorCode> EvictAboveDiskWatermark(
         double high_watermark_ratio, double low_watermark_ratio,
@@ -1251,6 +1274,33 @@ class BucketStorageBackend : public StorageBackendInterface {
     void UnmapKeys(const std::unordered_map<int64_t, std::vector<std::string>>&
                        keys_by_bucket);
 
+    struct RollbackSource {
+        size_t key_index;
+        StorageObjectMetadata metadata;
+        BucketScanPin pin;
+    };
+    struct PendingBucketCommit {
+        int64_t bucket_id{-1};
+        int disk_index{-1};
+        std::vector<std::string> committed_keys;
+        std::vector<RollbackSource> rollback_sources;
+    };
+    bool SupportsDirectWriteRollback() const override { return true; }
+    tl::expected<PendingBucketCommit, ErrorCode> BatchOffloadDeferred(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+        EvictionHandler eviction_handler = nullptr) {
+        PendingBucketCommit pending;
+        auto result =
+            BatchOffloadImpl(batch_object, nullptr, std::move(eviction_handler),
+                             nullptr, &pending);
+        if (!result) return tl::make_unexpected(result.error());
+        return pending;
+    }
+    void SettleDeferredBucket(PendingBucketCommit&& commit,
+                              std::span<const std::string> rollback_keys);
+    size_t GetDiskCount() const { return disk_paths_.size(); }
+    const auto& GetBucketConfig() const { return bucket_backend_config_; }
+
     tl::expected<std::vector<std::string>, ErrorCode> EvictAboveDiskWatermark(
         double high_watermark_ratio, double low_watermark_ratio,
         EvictionHandler eviction_handler = nullptr) override;
@@ -1259,7 +1309,8 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         CompleteHandler complete_handler, EvictionHandler eviction_handler,
-        const StreamWriter* writer);
+        const StreamWriter* writer,
+        PendingBucketCommit* deferred_out = nullptr);
 
     tl::expected<void, ErrorCode> ReadBucketValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
@@ -1296,6 +1347,10 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     tl::expected<void, ErrorCode> StoreBucketMetadata(
         int64_t bucket_id, int disk_index, const std::string& serialized_meta);
+    int64_t UnmapAndRestoreLocked(
+        int64_t bucket_id, const std::vector<std::string>& keys,
+        const std::vector<RollbackSource>& sources,
+        const std::unordered_set<std::string_view>* filter = nullptr);
 
     tl::expected<void, ErrorCode> LoadBucketMetadata(
         int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
@@ -1340,15 +1395,6 @@ class BucketStorageBackend : public StorageBackendInterface {
      * @param disk_index The disk holding the bucket's files.
      */
     void CleanupOrphanedBucket(int64_t bucket_id, int disk_index);
-
-    // A duplicate write can publish its index while the old bucket awaits
-    // eviction. If restored, keep that bucket eligible for rollback until
-    // the new write's notification finishes.
-    struct RollbackSource {
-        size_t key_index;
-        StorageObjectMetadata metadata;
-        BucketScanPin pin;
-    };
 
     /**
      * @brief Rollback a committed bucket from the local index when
@@ -1798,6 +1844,12 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     }
 
     void RemoveAll() override;
+    bool SupportsDirectWriteRollback() const override { return true; }
+    void RemoveKeys(const std::vector<std::string>& keys) override {
+        (void)RemoveKeysImpl(keys);
+    }
+    void PinDirectWriteKeys(std::span<const std::string> keys) override;
+    void UnpinDirectWriteKeys(std::span<const std::string> keys) override;
 
     // On-disk record layout v3 (single definition, shared by the write,
     // read and recovery paths of this backend, and by future DMA writers
@@ -1934,7 +1986,11 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     };
 
    private:
-    tl::expected<void, ErrorCode> RollbackStreamWrite(const std::string& key);
+    tl::expected<void, ErrorCode> RemoveKeysImpl(
+        std::span<const std::string> keys);
+    tl::expected<void, ErrorCode> RollbackStreamWrite(const std::string& key) {
+        return RemoveKeysImpl({&key, 1});
+    }
 
     tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
@@ -2111,6 +2167,10 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // Entries allowed to be stale; lazy-repair at eviction time.
     std::map<uint64_t, std::string> fifo_index_;
 
+    // Direct-write keys whose master settlement is still pending.
+    // Guarded by eviction_mutex_.
+    std::unordered_map<std::string, uint32_t> pending_direct_keys_;
+
     // Monotonic sequence number source for fifo_index_.
     std::atomic<uint64_t> insert_seq_{0};
 
@@ -2147,8 +2207,7 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
 
     bool ShouldPersistNow() const;
 
-    tl::expected<void, ErrorCode> SaveMetadata(
-        const std::unordered_set<std::string>& evicted_keys_this_batch);
+    tl::expected<void, ErrorCode> SaveMetadata();
 
     tl::expected<OffsetAllocatorPersistedMetadata, ErrorCode> LoadMetadata();
 
@@ -2179,9 +2238,15 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     std::function<bool(const std::string& key)> test_failure_predicate_;
 
    private:
+    // Lock order: persist_mutex_ -> eviction_mutex_ -> shard.mutex.
+    mutable Mutex persist_mutex_;
+    mutable std::mutex read_drain_mutex_;
+    std::condition_variable read_drain_cv_;
+    std::atomic<size_t> read_drain_waiters_{0};
     // ---- Persistence state ----
     std::atomic<int64_t> last_persist_time_us_{0};
     std::unordered_set<std::string> all_evicted_this_batch_;
+    std::vector<AllocationPtr> pinned_unsynced_allocations_;
     std::atomic<bool> metadata_dirty_{false};
 
     // ---- Persistence metrics ----
@@ -2204,6 +2269,7 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         test_skip_final_checkpoint_.store(true, std::memory_order_relaxed);
     }
     size_t GetAllEvictedThisBatchSizeForTest() const {
+        MutexLocker ev_lock(&eviction_mutex_);
         return all_evicted_this_batch_.size();
     }
     int64_t GetMetadataSaveFailures() const {

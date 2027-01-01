@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <string>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -13,6 +14,12 @@ namespace mooncake {
 
 using detail::ConsumeIovecs;
 using detail::SkipEmptyIovecs;
+
+#ifdef IOV_MAX
+constexpr size_t kMaxIov = static_cast<size_t>(IOV_MAX);
+#else
+constexpr size_t kMaxIov = 1024;
+#endif
 
 PosixFile::PosixFile(const std::string &filename, int fd)
     : StorageFile(filename, fd) {
@@ -137,8 +144,9 @@ tl::expected<size_t, ErrorCode> PosixFile::vector_write(const iovec *iov,
     size_t first = 0;
     size_t written = 0;
     while (SkipEmptyIovecs(rest, first)) {
-        ssize_t ret = ::pwritev(fd_, rest.data() + first,
-                                static_cast<int>(rest.size() - first),
+        const int count =
+            static_cast<int>(std::min<size_t>(rest.size() - first, kMaxIov));
+        ssize_t ret = ::pwritev(fd_, rest.data() + first, count,
                                 offset + static_cast<off_t>(written));
         if (ret < 0) {
             if (errno == EINTR) continue;
@@ -172,8 +180,9 @@ tl::expected<size_t, ErrorCode> PosixFile::vector_read(const iovec *iov,
     size_t first = 0;
     size_t read_bytes = 0;
     while (SkipEmptyIovecs(rest, first)) {
-        ssize_t ret = ::preadv(fd_, rest.data() + first,
-                               static_cast<int>(rest.size() - first),
+        const int count =
+            static_cast<int>(std::min<size_t>(rest.size() - first, kMaxIov));
+        ssize_t ret = ::preadv(fd_, rest.data() + first, count,
                                offset + static_cast<off_t>(read_bytes));
         if (ret < 0) {
             if (errno == EINTR) continue;
