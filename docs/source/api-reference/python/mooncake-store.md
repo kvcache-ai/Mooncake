@@ -3442,6 +3442,21 @@ before talking to Master.
 Store-managed registered memory. DFS session reads use temporary staging; the
 staging allocation is released after the synchronous read and scatter finish.
 
+After `setup_dummy`, each DummyClient has its own sessions on the shared
+RealClient daemon. A client with a zero-size local pool can open a session
+before registering its first buffer. On disconnect, the daemon detaches the
+session and revokes unfinished puts. A failed revoke keeps only the affected
+keys reserved. The daemon retries after 2, 4, 8, 16 and 32 seconds, then
+defers unresolved revokes to shutdown. A reconnect starts a fresh session
+namespace and can use other keys while cleanup is pending.
+Use matching builds of DummyClient and the daemon for the session RPCs.
+
+Range calls copy registered buffers through one private SHM allocation per
+batch, using a temporary segment if the local pool is absent or too small.
+Keep buffers registered until the call returns and synchronize device producer
+streams before writes. After a timeout, the caller can reuse its buffers while
+the daemon retains the staging memory until the mapping is released.
+
 #### batch_get_session_start()
 
 Query replicas once and open a get session for the given keys.

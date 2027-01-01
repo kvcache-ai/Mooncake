@@ -180,7 +180,6 @@ void* ShmHelper::allocate(size_t size) {
             shm->size = alloc_size;
             shm->requested_size = alloc_size;
             shm->name = MOONCAKE_SHM_NAME;
-            shm->registered = false;
             shms_.push_back(shm);
             return base_addr;
         }
@@ -251,7 +250,6 @@ void* ShmHelper::allocate(size_t size) {
     shm->size = size;
     shm->requested_size = requested;
     shm->name = MOONCAKE_SHM_NAME;
-    shm->registered = false;
 #ifdef USE_NOF
     // Register the mapping with the NoF initiator so NoF (NVMe-oF) RDMA
     // transfers can DMA to/from this buffer directly (RDMA translation table).

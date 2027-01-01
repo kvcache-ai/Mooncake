@@ -36,12 +36,15 @@
 
 namespace mooncake {
 
+namespace test {
+class RealClientTeardownTest;
+}  // namespace test
+
 class BufferHandle;
 
 class NvmeKvObjectStore;
 class SharedNvmeKvBackend;
 struct SharedKvIORequest;
-
 class PutOperation;
 class DistributedStorageBackend;
 class RealClient;
@@ -95,6 +98,8 @@ class QueryResult {
  * @brief Client for interacting with the mooncake distributed object store
  */
 class Client {
+    friend class test::RealClientTeardownTest;
+
    public:
     virtual ~Client();
 
