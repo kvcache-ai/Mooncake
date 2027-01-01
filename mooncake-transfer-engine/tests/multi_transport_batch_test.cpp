@@ -31,6 +31,7 @@ namespace {
 class RecordingTransport : public Transport {
    public:
     std::vector<uint64_t> addresses;
+    static Slice *allocateSlice() { return getSliceCache().allocate(); }
     Status submitTransfer(BatchID,
                           const std::vector<TransferRequest> &) override {
         return Status::OK();
@@ -185,5 +186,123 @@ TEST_F(BatchRouting, MixedProtocolSameTargetStillRoutesByAddress) {
     EXPECT_EQ(tcp->addresses, (std::vector<uint64_t>{300, 316}));
 }
 #endif
+
+TEST_F(BatchRouting, ScatterStatusesConsumeLeadingZeroLengthSlice) {
+    // Leading 0-length request backed by a failed 0-length slice (as emitted
+    // by TcpTransport) followed by a successful non-zero request must not
+    // invert their per-request statuses.
+    std::vector<Transport::TransferRequest> requests(2);
+    requests[0].length = 0;
+    requests[1].length = 64;
+
+    auto batch = multi.allocateBatchID(1);
+    auto *desc = reinterpret_cast<Transport::BatchDesc *>(batch);
+    auto &task = desc->task_list.emplace_back();
+    task.batch_id = batch;
+    task.request = requests.data();
+    task.request_count = requests.size();
+
+    auto *zero_slice = RecordingTransport::allocateSlice();
+    zero_slice->length = 0;
+    zero_slice->status = Transport::Slice::FAILED;
+    zero_slice->task = &task;
+
+    auto *data_slice = RecordingTransport::allocateSlice();
+    data_slice->length = 64;
+    data_slice->status = Transport::Slice::SUCCESS;
+    data_slice->task = &task;
+
+    task.slice_list.push_back(zero_slice);
+    task.slice_list.push_back(data_slice);
+    task.slice_count = 2;
+    task.success_slice_count = 1;
+    task.failed_slice_count = 1;
+
+    std::vector<Transport::TransferStatusEnum> statuses;
+    ASSERT_EQ(multi.getScatterRequestStatuses(batch, 0, statuses),
+              Status::OK());
+    EXPECT_EQ(statuses, (std::vector<Transport::TransferStatusEnum>{
+                            Transport::TransferStatusEnum::FAILED,
+                            Transport::TransferStatusEnum::COMPLETED}));
+    EXPECT_TRUE(multi.freeBatchID(batch).ok());
+}
+
+TEST_F(BatchRouting, ScatterStatusesConsumeTrailingZeroLengthSlice) {
+    // Trailing 0-length slice must be consumed rather than leaving trailing
+    // slices that trigger InvalidArgument("Invalid grouped scatter slice
+    // layout").
+    std::vector<Transport::TransferRequest> requests(2);
+    requests[0].length = 64;
+    requests[1].length = 0;
+
+    auto batch = multi.allocateBatchID(1);
+    auto *desc = reinterpret_cast<Transport::BatchDesc *>(batch);
+    auto &task = desc->task_list.emplace_back();
+    task.batch_id = batch;
+    task.request = requests.data();
+    task.request_count = requests.size();
+
+    auto *data_slice = RecordingTransport::allocateSlice();
+    data_slice->length = 64;
+    data_slice->status = Transport::Slice::FAILED;
+    data_slice->task = &task;
+
+    auto *zero_slice = RecordingTransport::allocateSlice();
+    zero_slice->length = 0;
+    zero_slice->status = Transport::Slice::SUCCESS;
+    zero_slice->task = &task;
+
+    task.slice_list.push_back(data_slice);
+    task.slice_list.push_back(zero_slice);
+    task.slice_count = 2;
+    task.success_slice_count = 1;
+    task.failed_slice_count = 1;
+
+    std::vector<Transport::TransferStatusEnum> statuses;
+    ASSERT_EQ(multi.getScatterRequestStatuses(batch, 0, statuses),
+              Status::OK());
+    EXPECT_EQ(statuses, (std::vector<Transport::TransferStatusEnum>{
+                            Transport::TransferStatusEnum::FAILED,
+                            Transport::TransferStatusEnum::COMPLETED}));
+    EXPECT_TRUE(multi.freeBatchID(batch).ok());
+}
+
+TEST_F(BatchRouting, ScatterStatusesMarkAllFailedOnSingleUnstartedZeroSlice) {
+    // RdmaTransport::fail_unstarted_tasks fabricates a single 0-length FAILED
+    // slice for an entire unstarted grouped task; every request in the group
+    // (including 0-length ones) must be reported as FAILED.
+    for (const auto &lengths :
+         std::vector<std::vector<size_t>>{{0, 64}, {0, 0}, {64, 0}}) {
+        std::vector<Transport::TransferRequest> requests(lengths.size());
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            requests[i].length = lengths[i];
+        }
+
+        auto batch = multi.allocateBatchID(1);
+        auto *desc = reinterpret_cast<Transport::BatchDesc *>(batch);
+        auto &task = desc->task_list.emplace_back();
+        task.batch_id = batch;
+        task.request = requests.data();
+        task.request_count = requests.size();
+
+        auto *sentinel = RecordingTransport::allocateSlice();
+        sentinel->length = 0;
+        sentinel->status = Transport::Slice::FAILED;
+        sentinel->task = &task;
+
+        task.slice_list.push_back(sentinel);
+        task.slice_count = 1;
+        task.success_slice_count = 0;
+        task.failed_slice_count = 1;
+
+        std::vector<Transport::TransferStatusEnum> statuses;
+        ASSERT_EQ(multi.getScatterRequestStatuses(batch, 0, statuses),
+                  Status::OK());
+        EXPECT_EQ(statuses, (std::vector<Transport::TransferStatusEnum>{
+                                Transport::TransferStatusEnum::FAILED,
+                                Transport::TransferStatusEnum::FAILED}));
+        EXPECT_TRUE(multi.freeBatchID(batch).ok());
+    }
+}
 }  // namespace
 }  // namespace mooncake

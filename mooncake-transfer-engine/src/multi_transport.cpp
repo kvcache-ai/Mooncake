@@ -1180,9 +1180,24 @@ Status MultiTransport::getScatterRequestStatuses(
         return Status::InvalidArgument("Grouped scatter task is not complete");
 
     request_statuses.assign(task.request_count, TransferStatusEnum::COMPLETED);
+    if (task.request_count > 1 && task.slice_list.size() == 1 &&
+        task.slice_list[0]->length == 0 &&
+        task.slice_list[0]->status != Transport::Slice::SUCCESS) {
+        request_statuses.assign(task.request_count, TransferStatusEnum::FAILED);
+        return Status::OK();
+    }
     size_t slice_index = 0;
     for (size_t i = 0; i < task.request_count; ++i) {
         size_t remaining = task.request[i].length;
+        if (remaining == 0) {
+            if (slice_index < task.slice_list.size() &&
+                task.slice_list[slice_index]->length == 0) {
+                const auto* slice = task.slice_list[slice_index++];
+                if (slice->status != Transport::Slice::SUCCESS)
+                    request_statuses[i] = TransferStatusEnum::FAILED;
+            }
+            continue;
+        }
         while (remaining != 0 && slice_index < task.slice_list.size()) {
             const auto* slice = task.slice_list[slice_index++];
             if (slice->length > remaining)
