@@ -46,6 +46,15 @@ class FileStorageShutdownTestPeer {
         return std::weak_ptr<ClientBufferAllocator>(s.client_buffer_allocator_);
     }
     static auto Register(FileStorage& s) { return s.RegisterLocalMemory(); }
+    static bool StagingRegistered(FileStorage& s) {
+        std::lock_guard lock(s.shutdown_mutex_);
+        return s.staging_registered_;
+    }
+    static bool HasBufferLease(FileStorage& s, uint64_t batch_id) {
+        auto& shard = s.ShardFor(batch_id);
+        MutexLocker lock(&shard.mutex);
+        return shard.batches.contains(batch_id);
+    }
     static void* Staging(FileStorage& s) {
         return s.client_buffer_allocator_->getBase();
     }
@@ -258,11 +267,71 @@ TEST_F(RealClientShutdownTest, ExplicitCloseReleasesStorageAndClientOwners) {
     std::weak_ptr<Client> backend = client->client_;
     std::weak_ptr<FileStorage> storage = client->file_storage_;
     ASSERT_NE(client->offload_rpc_server_, nullptr);
-    EXPECT_EQ(client->tearDownAll(), 0);
+    // An empty lease table must not cost a full lease TTL.
+    client->file_storage_->config_.client_buffer_gc_ttl_ms = 10000;
+    auto closing =
+        std::async(std::launch::async, [&] { return client->tearDownAll(); });
+    EXPECT_EQ(closing.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(closing.get(), 0);
     EXPECT_EQ(client->offload_rpc_server_, nullptr);
     EXPECT_TRUE(storage.expired());
     EXPECT_TRUE(backend.expired());
     EXPECT_EQ(client->tearDownAll(), 0);
+}
+
+TEST_F(RealClientShutdownTest, CloseKeepsStagingRegisteredUntilRemoteRelease) {
+    auto storage = client->file_storage_;
+    ASSERT_TRUE(FileStorageShutdownTestPeer::Register(*storage));
+    auto backend = FileStorageShutdownTestPeer::Backend(*storage);
+    ASSERT_TRUE(backend->Init());
+    const auto key =
+        TenantId(client->client_->tenant_id()).MakeScopedKey("lease");
+    std::string payload = "offload payload";
+    const auto size = static_cast<int64_t>(payload.size());
+    ASSERT_TRUE(backend->BatchOffload(
+        {{key, {{payload.data(), payload.size()}}}}, nullptr));
+
+    // With no background GC in this fixture, only teardown can remove this
+    // expired batch. Its removal tells us the lease scan has started.
+    storage->config_.client_buffer_gc_ttl_ms = 0;
+    auto expired = storage->BatchGet({key}, {size});
+    ASSERT_TRUE(expired.has_value()) << expired.error();
+    storage->config_.client_buffer_gc_ttl_ms = 10000;
+    auto read = async_simple::coro::syncAwait(
+        client->batch_get_offload_object({key}, {size}));
+    ASSERT_TRUE(read.has_value()) << read.error();
+    ASSERT_EQ(read->pointers.size(), 1u);
+    // Hold a second lease so stopping the server cannot race the RPC reply.
+    auto last = storage->BatchGet({key}, {size});
+    ASSERT_TRUE(last.has_value()) << last.error();
+    auto expired_pending = [&] {
+        return FileStorageShutdownTestPeer::HasBufferLease(*storage,
+                                                           expired->batch_id);
+    };
+    ASSERT_TRUE(expired_pending());
+
+    coro_rpc::coro_rpc_client reader;
+    ASSERT_FALSE(async_simple::coro::syncAwait(reader.connect(
+        "127.0.0.1", std::to_string(client->offload_rpc_server_->port()))));
+    auto closing =
+        std::async(std::launch::async, [&] { return client->tearDownAll(); });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (expired_pending() && std::chrono::steady_clock::now() < deadline) {
+        if (closing.wait_for(1ms) == std::future_status::ready) break;
+    }
+    EXPECT_FALSE(expired_pending());
+    EXPECT_FALSE(RealClientShutdownTestPeer::Enter(*client)->ok());
+    EXPECT_EQ(closing.wait_for(0ms), std::future_status::timeout);
+    EXPECT_TRUE(FileStorageShutdownTestPeer::StagingRegistered(*storage));
+
+    auto released = async_simple::coro::syncAwait(
+        reader.call<&RealClient::release_offload_buffer>(read->batch_id));
+    EXPECT_TRUE(released.has_value() && released.value());
+    EXPECT_TRUE(FileStorageShutdownTestPeer::StagingRegistered(*storage));
+    EXPECT_TRUE(client->release_offload_buffer(last->batch_id));
+    EXPECT_EQ(closing.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(closing.get(), 0);
+    EXPECT_FALSE(FileStorageShutdownTestPeer::StagingRegistered(*storage));
 }
 
 TEST_F(RealClientShutdownTest, ConcurrentCloseWaitsForStorageRescan) {
