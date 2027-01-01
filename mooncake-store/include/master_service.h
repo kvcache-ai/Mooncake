@@ -217,6 +217,22 @@ class MasterService {
 
     WeightMetadataStore::Result<WeightRevisionMetadata> UpdateWeightPolicy(
         const UpdateWeightPolicyRequest& request);
+    WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightUpsert(
+        const BeginWeightUpsertRequest& request) {
+        return weight_manager_.BeginWeightUpsert(request);
+    }
+    WeightMetadataStore::Result<WeightLineageMetadata> CommitWeightUpsert(
+        const CommitWeightUpsertRequest& request) {
+        return weight_manager_.CommitWeightUpsert(request);
+    }
+    WeightMetadataStore::Result<WeightLineageMetadata> AbortWeightUpsert(
+        const AbortWeightUpsertRequest& request) {
+        return weight_manager_.AbortWeightUpsert(request);
+    }
+    WeightMetadataStore::Result<WeightLineageMetadata> GetWeightLineage(
+        const GetWeightLineageRequest& request) const {
+        return weight_manager_.GetWeightLineage(request);
+    }
     WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request);
     WeightMetadataStore::Result<WeightRevisionMetadata> CommitWeightImport(
@@ -2261,6 +2277,7 @@ class MasterService {
     const uint64_t oplog_prune_chunk_batch_count_;
     const uint64_t oplog_prune_max_batches_per_second_;
     const bool weight_management_mutations_enabled_;
+    const bool weight_lineage_mutations_enabled_;
     const uint64_t restore_repair_durable_timeout_ms_;
 
     // cluster id for persistent sub directory

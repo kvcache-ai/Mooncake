@@ -185,7 +185,8 @@ std::string ParseVllmObjectKey(const std::string& object_key,
     // Current vLLM-Ascend layerwise GVA keys use a compact layout without
     // field labels: model@hash@head_or_tp_rank, or
     // model@group_id@hash@head_or_tp_rank for multi-group models.
-    // Handle this before the labelled layouts, which have six or more parts.
+    // Handle this before the labelled layouts, which can be as short as four
+    // parts.
     if (parts.size() == 3 || parts.size() == 4) {
         const size_t hash_index = parts.size() == 3 ? 1 : 2;
         const size_t rank_index = parts.size() - 1;
@@ -202,7 +203,7 @@ std::string ParseVllmObjectKey(const std::string& object_key,
         }
     }
 
-    if (parts.size() < 6) {
+    if (parts.size() < 4) {
         return "vLLM object_key has too few fields";
     }
 

@@ -713,6 +713,7 @@ pub(super) struct EvictionToken {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PendingEvictionKind {
     RouteCas,
+    ClockCandidate,
     AllocationCandidate,
 }
 

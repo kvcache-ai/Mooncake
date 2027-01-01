@@ -1363,9 +1363,12 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     // direct_write (Write only): an aligned direct bucket data file, opened
     // for O_DIRECT where the file system allows it.
+    // open_errno (optional): receives errno on open failure; when non-null,
+    // EMFILE suppresses logging/NotifyDiskError so the caller can flush and
+    // retry before treating it as a failure.
     tl::expected<std::unique_ptr<StorageFile>, ErrorCode> OpenFile(
         const std::string& path, FileMode mode, int disk_index,
-        bool direct_write = false) const;
+        bool direct_write = false, int* open_errno = nullptr) const;
 
     tl::expected<void, ErrorCode> GroupOffloadingKeysByBucket(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
