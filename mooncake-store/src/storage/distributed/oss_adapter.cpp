@@ -7,7 +7,6 @@
 #include <boost/algorithm/string.hpp>
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -25,6 +24,7 @@
 
 #include "config/oss_adapter_config.h"
 #include "storage/distributed/object_storage_http.h"
+#include "storage/distributed/object_storage_xml.h"
 
 namespace mooncake {
 namespace {
@@ -71,35 +71,6 @@ std::string UriDecode(std::string_view value) {
         result.push_back(value[i]);
     }
     return result;
-}
-
-std::string XmlDecode(std::string value) {
-    const std::array<std::pair<std::string_view, std::string_view>, 5>
-        entities = {{{"&amp;", "&"},
-                     {"&lt;", "<"},
-                     {"&gt;", ">"},
-                     {"&quot;", "\""},
-                     {"&apos;", "'"}}};
-    for (const auto& [encoded, decoded] : entities) {
-        size_t pos = 0;
-        while ((pos = value.find(encoded, pos)) != std::string::npos) {
-            value.replace(pos, encoded.size(), decoded);
-            pos += decoded.size();
-        }
-    }
-    return value;
-}
-
-std::string XmlValue(std::string_view xml, std::string_view tag,
-                     size_t start = 0) {
-    const std::string open = "<" + std::string(tag) + ">";
-    const std::string close = "</" + std::string(tag) + ">";
-    size_t begin = xml.find(open, start);
-    if (begin == std::string_view::npos) return {};
-    begin += open.size();
-    size_t end = xml.find(close, begin);
-    if (end == std::string_view::npos) return {};
-    return XmlDecode(std::string(xml.substr(begin, end - begin)));
 }
 
 std::string Hex(const unsigned char* data, size_t size) {
@@ -898,33 +869,19 @@ OssObjectStorageAdapter::ListKeys() {
         if (!IsSuccess(response->status))
             return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
 
-        size_t pos = 0;
-        while ((pos = response->body.find("<Contents>", pos)) !=
-               std::string::npos) {
-            const size_t end = response->body.find("</Contents>", pos);
-            if (end == std::string::npos) break;
-            const std::string_view item(response->body.data() + pos,
-                                        end + 11 - pos);
-            std::string physical_key = UriDecode(XmlValue(item, "Key"));
-            const std::string size_value = XmlValue(item, "Size");
-            auto logical_key = PhysicalToLogicalKey(physical_key);
-            if (!logical_key) return tl::make_unexpected(logical_key.error());
-            try {
-                const auto value = std::stoull(size_value);
-                if (value > std::numeric_limits<size_t>::max())
-                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-                keys.push_back(
-                    {std::move(*logical_key), static_cast<size_t>(value)});
-            } catch (...) {
-                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-            }
-            pos = end + 11;
+        auto page = object_storage_xml::ParseListObjectsV2(response->body);
+        if (!page) {
+            LOG(ERROR) << "OSS LIST response rejected: " << page.error();
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
         }
-        token = UriDecode(XmlValue(response->body, "NextContinuationToken"));
-        const std::string truncated = boost::algorithm::to_lower_copy(
-            XmlValue(response->body, "IsTruncated"));
-        if (truncated != "true") token.clear();
-        if (truncated == "true" && token.empty())
+        for (const auto& object : page->objects) {
+            auto logical_key = PhysicalToLogicalKey(UriDecode(object.key));
+            if (!logical_key) return tl::make_unexpected(logical_key.error());
+            keys.push_back({std::move(*logical_key), object.size});
+        }
+        token = UriDecode(page->next_continuation_token);
+        if (!page->is_truncated) token.clear();
+        if (page->is_truncated && token.empty())
             return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     } while (!token.empty());
     return keys;

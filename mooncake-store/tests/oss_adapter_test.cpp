@@ -1335,6 +1335,48 @@ TEST(OssObjectStorageAdapterTest, DecodesPaginatedLogicalKeys) {
               std::string::npos);
 }
 
+TEST(OssObjectStorageAdapterTest, RejectsUnclosedContentsInListResponse) {
+    ScriptedOssServer server({
+        {200,
+         "<ListBucketResult>"
+         "<EncodingType>url</EncodingType>"
+         "<IsTruncated>false</IsTruncated>"
+         "<Contents><Key>test-prefix%2Falpha</Key><Size>3</Size>"},
+    });
+    ScopedEnvironment environment;
+    ConfigureFaultEndpoint(environment, server.port(), "bucket", "region");
+
+    OssObjectStorageAdapter adapter("/test-prefix/");
+    ASSERT_TRUE(adapter.Init());
+    auto keys = adapter.ListKeys();
+    server.Wait();
+    ASSERT_TRUE(server.error().empty()) << server.error();
+
+    ASSERT_FALSE(keys);
+    EXPECT_EQ(keys.error(), ErrorCode::FILE_READ_FAIL);
+}
+
+TEST(OssObjectStorageAdapterTest, RejectsListResponseMissingIsTruncated) {
+    ScriptedOssServer server({
+        {200,
+         "<ListBucketResult>"
+         "<EncodingType>url</EncodingType>"
+         "<Contents><Key>test-prefix%2Falpha</Key><Size>3</Size></Contents>"
+         "</ListBucketResult>"},
+    });
+    ScopedEnvironment environment;
+    ConfigureFaultEndpoint(environment, server.port(), "bucket", "region");
+
+    OssObjectStorageAdapter adapter("/test-prefix/");
+    ASSERT_TRUE(adapter.Init());
+    auto keys = adapter.ListKeys();
+    server.Wait();
+    ASSERT_TRUE(server.error().empty()) << server.error();
+
+    ASSERT_FALSE(keys);
+    EXPECT_EQ(keys.error(), ErrorCode::FILE_READ_FAIL);
+}
+
 TEST(OssObjectStorageAdapterTest, HealthCheckWritesReadsAndDeletesProbe) {
     ScriptedOssServer server({
         {200, ""},
