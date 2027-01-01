@@ -252,18 +252,30 @@ std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
 
     const Json::Value cfg = ReadConfigDocument(in, config_path);
 
+    // Require an in-range JSON integer before narrowing; asInt() truncates
+    // fractions and can throw on oversized values.
+    constexpr int kMaxPort = 65535;
+    auto parsePort = [&](const char* key, int* port, bool zero_when_absent) {
+        if (!cfg.isMember(key)) {
+            if (zero_when_absent) *port = 0;
+            return;
+        }
+        int64_t parsed = 0;
+        if (!JsonInt64(cfg[key], &parsed) || parsed < 0 || parsed > kMaxPort) {
+            LOG(ERROR) << "Invalid " << key << "; expected an integer in 0.."
+                       << kMaxPort << ", got " << cfg[key];
+            std::exit(1);
+        }
+        *port = static_cast<int>(parsed);
+    };
+
     // An absent http_server_port field leaves the port as 0.
-    *http_server_port =
-        cfg.isMember("http_server_port") && cfg["http_server_port"].isNumeric()
-            ? cfg["http_server_port"].asInt()
-            : 0;
+    parsePort("http_server_port", http_server_port, /*zero_when_absent=*/true);
 
     // An absent rpc_server_port field keeps the caller's incoming value, so
     // the compiled-in default stays in effect; an explicit 0 disables the
     // RPC channel.
-    if (cfg.isMember("rpc_server_port") && cfg["rpc_server_port"].isNumeric()) {
-        *rpc_server_port = cfg["rpc_server_port"].asInt();
-    }
+    parsePort("rpc_server_port", rpc_server_port, /*zero_when_absent=*/false);
 
     // An absent max_blocks_per_context field keeps the caller's incoming
     // value, so the compiled-in default stays in effect; 0 disables capacity
