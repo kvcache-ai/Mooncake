@@ -170,7 +170,7 @@ AllocatedBuffer::~AllocatedBuffer() {
     auto alloc = allocator_.lock();
     if (alloc) {
         alloc->deallocate(this);
-        VLOG(1) << "buf_handle_deallocated size=" << size_;
+        VLOG(2) << "buf_handle_deallocated size=" << size_;
     }
 }
 
@@ -421,7 +421,7 @@ std::unique_ptr<AllocatedBuffer> CachelibBufferAllocator::allocate(
         LOG(ERROR) << "allocation_unknown_exception";
         return nullptr;
     }
-    VLOG(1) << "allocation_succeeded size=" << size
+    VLOG(2) << "allocation_succeeded size=" << size
             << " segment=" << segment_name_ << " address=" << buffer;
     RecordAllocation(size);
     return std::make_unique<AllocatedBuffer>(shared_from_this(), buffer, size);
@@ -436,7 +436,7 @@ void CachelibBufferAllocator::deallocate(AllocatedBuffer* handle) {
         size_t freed_size =
             handle->size_;  // Store size before handle might become invalid
         RecordDeallocation(freed_size);
-        VLOG(1) << "deallocation_succeeded address=" << handle->buffer_ptr_
+        VLOG(2) << "deallocation_succeeded address=" << handle->buffer_ptr_
                 << " size=" << freed_size << " segment=" << segment_name_;
     } catch (const std::exception& e) {
         LOG(ERROR) << "deallocation_exception error=" << e.what();
@@ -566,7 +566,7 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
         // OffsetAllocationHandle
         allocated_buffer = std::make_unique<AllocatedBuffer>(
             shared_from_this(), buffer_ptr, size, std::move(allocation_handle));
-        VLOG(1) << "allocation_succeeded size=" << size
+        VLOG(2) << "allocation_succeeded size=" << size
                 << " segment=" << segment_name_ << " address=" << buffer_ptr;
     } catch (const std::exception& e) {
         LOG(ERROR) << "allocation_exception error=" << e.what();
@@ -587,7 +587,7 @@ void OffsetBufferAllocator::deallocate(AllocatedBuffer* handle) {
         size_t freed_size = handle->size();
         handle->offset_handle_.reset();
         RecordDeallocation(freed_size);
-        VLOG(1) << "deallocation_succeeded address=" << handle->data()
+        VLOG(2) << "deallocation_succeeded address=" << handle->data()
                 << " size=" << freed_size << " segment=" << segment_name_;
     } catch (const std::exception& e) {
         LOG(ERROR) << "deallocation_exception error=" << e.what();
@@ -791,7 +791,7 @@ void* SimpleAllocator::allocate(size_t size) {
             LOG(WARNING) << "allocation_failed size=" << size;
             return nullptr;
         }
-        VLOG(1) << "allocation_succeeded size=" << size << " address=" << ptr;
+        VLOG(2) << "allocation_succeeded size=" << size << " address=" << ptr;
         return ptr;
     } catch (const std::exception& e) {
         LOG(ERROR) << "allocation_exception error=" << e.what();
@@ -812,7 +812,7 @@ void SimpleAllocator::deallocate(void* ptr, size_t size) {
 
     try {
         memory_allocator_->free(ptr);
-        VLOG(1) << "deallocation_succeeded size=" << size << " address=" << ptr;
+        VLOG(2) << "deallocation_succeeded size=" << size << " address=" << ptr;
     } catch (const std::exception& e) {
         LOG(ERROR) << "deallocation_exception error=" << e.what();
     } catch (...) {

@@ -994,6 +994,133 @@ TEST_F(BufferAllocatorTest,
     EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
 }
 
+namespace {
+
+class AllocatorVLogCaptureSink : public google::LogSink {
+   public:
+    AllocatorVLogCaptureSink() : old_verbosity_(FLAGS_v) {
+        google::AddLogSink(this);
+    }
+    ~AllocatorVLogCaptureSink() override {
+        google::RemoveLogSink(this);
+        FLAGS_v = old_verbosity_;
+    }
+
+    void send(google::LogSeverity severity, const char*,
+              const char* base_filename, int, const struct ::tm*,
+              const char* message, size_t message_len) override {
+        if (severity != google::GLOG_INFO ||
+            std::string_view(base_filename) != "allocator.cpp") {
+            return;
+        }
+        const std::string_view text(message, message_len);
+        if (text.find("deallocation_succeeded") != std::string_view::npos) {
+            dealloc_succeeded.fetch_add(1);
+        } else if (text.find("allocation_succeeded") !=
+                   std::string_view::npos) {
+            alloc_succeeded.fetch_add(1);
+        } else if (text.find("buf_handle_deallocated") !=
+                   std::string_view::npos) {
+            handle_deallocated.fetch_add(1);
+        } else if (text.find("allocation_failed") != std::string_view::npos) {
+            alloc_failed.fetch_add(1);
+        }
+    }
+
+    void Reset() {
+        alloc_succeeded.store(0);
+        dealloc_succeeded.store(0);
+        handle_deallocated.store(0);
+        alloc_failed.store(0);
+    }
+
+    std::atomic<int> alloc_succeeded{0};
+    std::atomic<int> dealloc_succeeded{0};
+    std::atomic<int> handle_deallocated{0};
+    std::atomic<int> alloc_failed{0};
+
+   private:
+    int old_verbosity_;
+};
+
+}  // namespace
+
+TEST_F(BufferAllocatorTest, HotPathAllocAndDeallocLogsRequireVLog2) {
+    AllocatorVLogCaptureSink sink;
+
+    for (auto type : allocator_types_) {
+        SCOPED_TRACE(type == BufferAllocatorType::OFFSET ? "OFFSET"
+                                                         : "CACHELIB");
+        auto allocator =
+            CreateTestAllocator("vlog-seg", 0, 16 * 1024 * 1024, type);
+
+        // At -v=1, routine per-buffer alloc/dealloc logs must stay silent.
+        FLAGS_v = 1;
+        sink.Reset();
+        {
+            auto buf = allocator->allocate(4096);
+            ASSERT_NE(buf, nullptr);
+        }
+        EXPECT_EQ(sink.alloc_succeeded.load(), 0);
+        EXPECT_EQ(sink.dealloc_succeeded.load(), 0);
+        EXPECT_EQ(sink.handle_deallocated.load(), 0);
+
+        // At -v=2, per-buffer alloc/dealloc logs are emitted for debugging.
+        FLAGS_v = 2;
+        sink.Reset();
+        {
+            auto buf = allocator->allocate(4096);
+            ASSERT_NE(buf, nullptr);
+        }
+        EXPECT_EQ(sink.alloc_succeeded.load(), 1);
+        EXPECT_EQ(sink.dealloc_succeeded.load(), 1);
+        EXPECT_EQ(sink.handle_deallocated.load(), 1);
+
+        // Verify allocation_failed threshold: silent at -v=0, visible at -v=1
+        // (and routine alloc/dealloc logs remain silent at -v=1).
+        FLAGS_v = 0;
+        sink.Reset();
+        {
+            std::vector<std::unique_ptr<AllocatedBuffer>> hold;
+            while (auto b = allocator->allocate(1024 * 1024)) {
+                hold.push_back(std::move(b));
+            }
+            EXPECT_EQ(sink.alloc_failed.load(), 0);
+        }
+
+        FLAGS_v = 1;
+        sink.Reset();
+        {
+            std::vector<std::unique_ptr<AllocatedBuffer>> hold;
+            while (auto b = allocator->allocate(1024 * 1024)) {
+                hold.push_back(std::move(b));
+            }
+            EXPECT_GT(sink.alloc_failed.load(), 0);
+        }
+        EXPECT_EQ(sink.alloc_succeeded.load(), 0);
+        EXPECT_EQ(sink.dealloc_succeeded.load(), 0);
+        EXPECT_EQ(sink.handle_deallocated.load(), 0);
+    }
+
+    // SimpleAllocator follows the same VLOG(2) convention.
+    SimpleAllocator simple(16 * 1024 * 1024);
+    FLAGS_v = 1;
+    sink.Reset();
+    void* ptr1 = simple.allocate(4096);
+    ASSERT_NE(ptr1, nullptr);
+    simple.deallocate(ptr1, 4096);
+    EXPECT_EQ(sink.alloc_succeeded.load(), 0);
+    EXPECT_EQ(sink.dealloc_succeeded.load(), 0);
+
+    FLAGS_v = 2;
+    sink.Reset();
+    void* ptr2 = simple.allocate(4096);
+    ASSERT_NE(ptr2, nullptr);
+    simple.deallocate(ptr2, 4096);
+    EXPECT_EQ(sink.alloc_succeeded.load(), 1);
+    EXPECT_EQ(sink.dealloc_succeeded.load(), 1);
+}
+
 }  // namespace mooncake
 
 int main(int argc, char** argv) {
