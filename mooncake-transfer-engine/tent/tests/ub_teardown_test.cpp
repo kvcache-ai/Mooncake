@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "tent/thirdparty/nlohmann/json.h"
 #include "tent/transport/ub/buffers.h"
 #include "tent/transport/ub/context.h"
 #include "tent/transport/ub/endpoint.h"
@@ -314,13 +316,145 @@ BufferDesc makeLocalBuffer(uint64_t address) {
     return desc;
 }
 
+TEST(UbBufferMetadata, SingleChunkStaysV1AndV2RequiresExactCoverage) {
+    UbBufferMetadata metadata;
+    metadata.generation = 1;
+    metadata.base = 0x1000;
+    metadata.length = 4096;
+    const UbBufferSegmentMetadata segment{
+        0, "ub0", makeDevice(0).eid, 0,
+        makeDescriptor(metadata.base, metadata.length)};
+    metadata.chunks = {{0, metadata.length, {segment}}};
+    std::string encoded;
+    ASSERT_TRUE(encodeBufferMetadata(metadata, encoded).ok());
+    const auto v1 = nlohmann::json::parse(encoded);
+    EXPECT_EQ(v1.at("schema_version"), 1);
+    EXPECT_TRUE(v1.contains("segments"));
+    EXPECT_FALSE(v1.contains("chunks"));
+    UbBufferMetadata decoded;
+    ASSERT_TRUE(decodeBufferMetadata(encoded, decoded).ok());
+    ASSERT_EQ(decoded.chunks.size(), 1u);
+    EXPECT_EQ(decoded.chunks.front().length, metadata.length);
+
+    metadata.chunks = {{0, 2048, {segment}}, {2048, 2048, {segment}}};
+    ASSERT_TRUE(encodeBufferMetadata(metadata, encoded).ok());
+    const auto v2 = nlohmann::json::parse(encoded);
+    EXPECT_EQ(v2.at("schema_version"), 2);
+    EXPECT_FALSE(v2.contains("segments"));
+    ASSERT_TRUE(decodeBufferMetadata(encoded, decoded).ok());
+    EXPECT_EQ(decoded.findChunk(metadata.base + 2047, 2), nullptr);
+    for (int offset : {2047, 2049, -1}) {
+        auto invalid = v2;
+        invalid["chunks"][1]["offset"] = offset;
+        EXPECT_FALSE(decodeBufferMetadata(invalid.dump(), decoded).ok());
+    }
+    auto short_tail = v2;
+    short_tail["chunks"][1]["length"] = 2047;
+    EXPECT_FALSE(decodeBufferMetadata(short_tail.dump(), decoded).ok());
+}
+
+TEST(UbBufferChunkPlanning, AlignsHugeTlbSeamsAndHandlesMixedMappings) {
+    constexpr uint64_t k2MiB = 2ULL << 20;
+    constexpr uint64_t k4KiB = 4096;
+    std::vector<PlannedChunk> chunks;
+
+    // Single chunk below cap.
+    ASSERT_TRUE(planBufferChunks(0x10000, 4096, 4096, {}, chunks).ok());
+    ASSERT_EQ(chunks.size(), 1u);
+    EXPECT_EQ(chunks[0].base, 0x10000u);
+    EXPECT_EQ(chunks[0].length, 4096u);
+
+    // Aligned 2 MiB HugeTLB mapping rounds seams down without widening.
+    const std::vector<HugePageMapping> aligned_huge{{k2MiB, 3 * k2MiB, k2MiB}};
+    ASSERT_TRUE(
+        planBufferChunks(k2MiB, 2 * k2MiB, k2MiB + k4KiB, aligned_huge, chunks)
+            .ok());
+    ASSERT_EQ(chunks.size(), 2u);
+    EXPECT_EQ(chunks[0].base, k2MiB);
+    EXPECT_EQ(chunks[0].length, k2MiB);
+    EXPECT_EQ(chunks[1].base, 2 * k2MiB);
+    EXPECT_EQ(chunks[1].length, k2MiB);
+
+    // Cap smaller than the HugeTLB page size cannot form a valid seam.
+    EXPECT_TRUE(
+        planBufferChunks(k2MiB, 2 * k2MiB, k2MiB / 2, aligned_huge, chunks)
+            .IsInvalidArgument());
+
+    // Mixed normal pages followed by a 2 MiB HugeTLB mapping: a seam landing
+    // inside the huge VMA snaps back to the huge VMA boundary.
+    const uint64_t normal_base = k2MiB - 64 * k4KiB;
+    ASSERT_TRUE(planBufferChunks(normal_base, 64 * k4KiB + 2 * k2MiB,
+                                 k2MiB + k4KiB, aligned_huge, chunks)
+                    .ok());
+    ASSERT_EQ(chunks.size(), 3u);
+    EXPECT_EQ(chunks[0].base, normal_base);
+    EXPECT_EQ(chunks[0].length, 64 * k4KiB);
+    EXPECT_EQ(chunks[1].base, k2MiB);
+    EXPECT_EQ(chunks[1].length, k2MiB);
+    EXPECT_EQ(chunks[2].base, 2 * k2MiB);
+    EXPECT_EQ(chunks[2].length, k2MiB);
+
+    // Unaligned start inside a HugeTLB mapping still aligns internal seams.
+    ASSERT_TRUE(planBufferChunks(k2MiB + k4KiB, 2 * k2MiB - k4KiB, k2MiB,
+                                 aligned_huge, chunks)
+                    .ok());
+    ASSERT_EQ(chunks.size(), 2u);
+    EXPECT_EQ(chunks[0].base, k2MiB + k4KiB);
+    EXPECT_EQ(chunks[0].length, k2MiB - k4KiB);
+    EXPECT_EQ(chunks[1].base, 2 * k2MiB);
+    EXPECT_EQ(chunks[1].length, k2MiB);
+}
+
+TEST(UbTeardown, HugeTlbSeamsRoundDownWithoutWideningRegistration) {
+    constexpr size_t kPageSize = 2u << 20;
+    constexpr size_t kLength = 2 * kPageSize;
+    constexpr int kHuge2MiB = 21 << MAP_HUGE_SHIFT;
+    void* addr =
+        mmap(nullptr, kLength, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | kHuge2MiB, -1, 0);
+    if (addr == MAP_FAILED) GTEST_SKIP() << "No 2 MiB HugeTLB pages available";
+    const std::unique_ptr<void, void (*)(void*)> mapping(
+        addr, [](void* p) { munmap(p, kLength); });
+
+    auto adapter = std::make_shared<FailOnceAdapter>();
+    auto context = makeActiveContext(adapter, 0);
+    auto desc = makeLocalBuffer(reinterpret_cast<uint64_t>(addr));
+    desc.length = kLength;
+    UbBufferManager manager(adapter, {context}, kPageSize + 4096);
+    ASSERT_TRUE(manager.addBuffer(desc, MemoryOptions{}).ok());
+    UbBufferMetadata metadata;
+    ASSERT_TRUE(decodeBufferMetadata(desc, metadata).ok());
+    ASSERT_EQ(metadata.chunks.size(), 2u);
+    EXPECT_EQ(metadata.chunks.front().length, kPageSize);
+    EXPECT_EQ(metadata.chunks.back().offset, kPageSize);
+    EXPECT_EQ(metadata.chunks.back().length, kPageSize);
+    EXPECT_TRUE(manager.removeBuffer(desc).ok());
+
+    UbBufferManager too_small(adapter, {context}, kPageSize / 2);
+    EXPECT_TRUE(too_small.addBuffer(desc, MemoryOptions{}).IsInvalidArgument());
+    EXPECT_EQ(adapter->register_calls, 2);
+    EXPECT_EQ(adapter->live_local_segments, 0);
+    EXPECT_TRUE(context->shutdown().ok());
+}
+
 TEST(UbTeardown, RemoveBufferRetainsOwnershipAndMetadataForRetry) {
     auto adapter = std::make_shared<FailOnceAdapter>();
     auto context = makeActiveContext(adapter, 0);
-    UbBufferManager manager(adapter, {context});
+    UbBufferManager manager(adapter, {context}, 1536);
     auto desc = makeLocalBuffer(0x10000);
     ASSERT_TRUE(manager.addBuffer(desc, MemoryOptions{}).ok());
     ASSERT_EQ(manager.localBufferCount(), 1u);
+    ASSERT_EQ(adapter->live_local_segments, 3);
+    EXPECT_EQ(desc.addr, 0x10000u);
+    EXPECT_EQ(desc.length, 4096u);
+
+    std::vector<uint64_t> chunk_ends{0xdeadbeefULL};
+    ASSERT_TRUE(
+        manager.localChunkEnds(desc.addr, desc.length, chunk_ends).ok());
+    ASSERT_EQ(chunk_ends.size(), 3u);
+    EXPECT_EQ(chunk_ends[0], 0x10000u + 1536u);
+    EXPECT_EQ(chunk_ends[1], 0x10000u + 3072u);
+    EXPECT_EQ(chunk_ends[2], 0x10000u + 4096u);
 
     adapter->unregister_failures = 1;
     EXPECT_FALSE(manager.removeBuffer(desc).ok());
@@ -331,7 +465,12 @@ TEST(UbTeardown, RemoveBufferRetainsOwnershipAndMetadataForRetry) {
                         TransportType::UB),
               desc.transports.end());
 
+    LocalSegmentRef local;
+    EXPECT_TRUE(
+        manager.findLocal(desc.addr, 1, 0, local).IsAddressNotRegistered());
     EXPECT_TRUE(manager.removeBuffer(desc).ok());
+    EXPECT_TRUE(manager.removeBuffer(desc).ok());
+    EXPECT_EQ(adapter->unregister_calls, 4);
     EXPECT_EQ(manager.localBufferCount(), 0u);
     EXPECT_EQ(adapter->live_local_segments, 0);
     EXPECT_FALSE(desc.transport_attrs.contains(TransportType::UB));
@@ -350,7 +489,8 @@ TEST(UbTeardown, ClearRetainsLocalAndImportedSegmentsForRetry) {
     metadata.base = 0x1000;
     metadata.length = 0x1000;
     metadata.permission = kGlobalReadWrite;
-    metadata.segments.push_back(UbBufferSegmentMetadata{
+    metadata.chunks.push_back({0, metadata.length, {}});
+    metadata.chunks.front().segments.push_back(UbBufferSegmentMetadata{
         9, "remote", makeDevice(9).eid, 9,
         makeDescriptor(metadata.base, metadata.length)});
     BufferDesc remote;
@@ -393,9 +533,13 @@ TEST(UbTeardown, NewGenerationProceedsWhileStaleImportCleanupRetries) {
     metadata.base = 0x1000;
     metadata.length = 0x1000;
     metadata.permission = kGlobalReadWrite;
-    metadata.segments.push_back(UbBufferSegmentMetadata{
-        9, "remote", makeDevice(9).eid, 9,
-        makeDescriptor(metadata.base, metadata.length)});
+    for (uint64_t offset : {0u, 2048u}) {
+        metadata.chunks.push_back(
+            {offset,
+             2048,
+             {{9, "remote", makeDevice(9).eid, 9,
+               makeDescriptor(metadata.base + offset, 2048)}}});
+    }
     BufferDesc remote;
     remote.addr = metadata.base;
     remote.length = metadata.length;
@@ -408,6 +552,20 @@ TEST(UbTeardown, NewGenerationProceedsWhileStaleImportCleanupRetries) {
                     .importRemote(123, 0, 9, remote, Request::READ,
                                   metadata.base, 64, old_generation)
                     .ok());
+    ImportedSegmentRef old_tail;
+    ASSERT_TRUE(manager
+                    .importRemote(123, 0, 9, remote, Request::READ,
+                                  metadata.base + metadata.length / 2, 64,
+                                  old_tail)
+                    .ok());
+    EXPECT_NE(old_generation.segment, old_tail.segment);
+    EXPECT_EQ(old_generation.buffer_base, metadata.base);
+    EXPECT_EQ(old_generation.buffer_length, 2048u);
+    EXPECT_EQ(old_tail.buffer_base, metadata.base + 2048u);
+    EXPECT_EQ(old_tail.buffer_length, 2048u);
+    EXPECT_EQ(manager.importedSegmentCount(), 2u);
+    old_tail.segment.reset();
+
     metadata.generation = 8;
     ASSERT_TRUE(encodeBufferMetadata(metadata,
                                      remote.transport_attrs[TransportType::UB])
@@ -443,16 +601,23 @@ TEST(UbTeardown, FailedRegistrationRollbackIsRetainedUntilClear) {
     auto adapter = std::make_shared<FailOnceAdapter>();
     auto first = makeActiveContext(adapter, 0);
     auto second = makeActiveContext(adapter, 1);
-    UbBufferManager manager(adapter, {first, second});
+    UbBufferManager manager(adapter, {first, second}, 1536);
     auto desc = makeLocalBuffer(0x30000);
-    adapter->fail_register_call = 2;
+    // Fail on the second rail of chunk two, after three successful calls.
+    adapter->fail_register_call = 4;
     adapter->partial_register_on_failure = true;
     adapter->unregister_failures = 1;
 
     EXPECT_FALSE(manager.addBuffer(desc, MemoryOptions{}).ok());
+    EXPECT_FALSE(desc.transport_attrs.contains(TransportType::UB));
+    EXPECT_TRUE(desc.transports.empty());
     EXPECT_EQ(manager.localBufferCount(), 0u);
+    EXPECT_EQ(adapter->register_calls, 4);
+    EXPECT_EQ(adapter->unregister_calls, 4);
     EXPECT_EQ(adapter->live_local_segments, 1);
     EXPECT_TRUE(manager.clear().ok());
+    EXPECT_TRUE(manager.clear().ok());
+    EXPECT_EQ(adapter->unregister_calls, 5);
     EXPECT_EQ(adapter->live_local_segments, 0);
     EXPECT_TRUE(first->shutdown().ok());
     EXPECT_TRUE(second->shutdown().ok());
@@ -468,7 +633,8 @@ TEST(UbTeardown, FailedPartialImportIsRetainedUntilClear) {
     metadata.base = 0x1000;
     metadata.length = 0x1000;
     metadata.permission = kGlobalReadWrite;
-    metadata.segments.push_back(UbBufferSegmentMetadata{
+    metadata.chunks.push_back({0, metadata.length, {}});
+    metadata.chunks.front().segments.push_back(UbBufferSegmentMetadata{
         9, "remote", makeDevice(9).eid, 9,
         makeDescriptor(metadata.base, metadata.length)});
     BufferDesc remote;

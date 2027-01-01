@@ -595,22 +595,23 @@ class RealLocalSegment final : public LocalSegment {
     }
 
     Status close() {
-        Status status = Status::OK();
         if (native_ != nullptr) {
             const int rc = urma_unregister_seg(native_);
-            if (rc != URMA_SUCCESS) {
-                status = nativeError("urma_unregister_seg", rc);
-            } else {
-                native_ = nullptr;
-            }
+            if (rc != URMA_SUCCESS)
+                return nativeError("urma_unregister_seg", rc);
+            native_ = nullptr;
         }
 
+        // The segment can still reference its token until unregister succeeds.
+        // If freeing the token fails, retry just that step on the next close.
         if (token_id_ != nullptr) {
-            (void)urma_free_token_id(token_id_);
+            const int rc = urma_free_token_id(token_id_);
+            if (rc != URMA_SUCCESS)
+                return nativeError("urma_free_token_id", rc);
             token_id_ = nullptr;
         }
 
-        return status;
+        return Status::OK();
     }
 
    private:

@@ -69,14 +69,35 @@ uint8_t pattern(size_t i, size_t seed) {
 
 class UbLoopbackEngineTest : public ::testing::Test {
    protected:
+    virtual size_t serverLimit() const { return 0; }
+    virtual size_t clientLimit() const { return 0; }
+
+    static std::unique_ptr<TransferEngine> makeEngine(size_t limit) {
+        if (limit == 0)
+            return std::make_unique<TransferEngine>(makeUbOnlyConfig());
+        const char* old_value = std::getenv("MC_MAX_SEG_SIZE");
+        const std::string saved = old_value ? old_value : "";
+        const bool had_value = old_value != nullptr;
+        setenv("MC_MAX_SEG_SIZE", std::to_string(limit).c_str(), 1);
+        ub::mock::setLoopbackRegistrationLimit(limit);
+        auto engine = std::make_unique<TransferEngine>(makeUbOnlyConfig());
+        ub::mock::setLoopbackRegistrationLimit(0);
+        if (had_value) {
+            setenv("MC_MAX_SEG_SIZE", saved.c_str(), 1);
+        } else {
+            unsetenv("MC_MAX_SEG_SIZE");
+        }
+        return engine;
+    }
+
     void SetUp() override {
         if (!ub::mock::loopbackRequested()) {
             GTEST_SKIP() << ub::mock::kLoopbackEnv << " is not set";
         }
         ub::mock::resetLoopbackStats();
 
-        server_ = std::make_unique<TransferEngine>(makeUbOnlyConfig());
-        client_ = std::make_unique<TransferEngine>(makeUbOnlyConfig());
+        server_ = makeEngine(serverLimit());
+        client_ = makeEngine(clientLimit());
         ASSERT_TRUE(server_->available());
         ASSERT_TRUE(client_->available());
 
@@ -161,6 +182,38 @@ TEST_F(UbLoopbackEngineTest, WriteThenReadThroughUb) {
     EXPECT_GT(stats.write_requests, 0u);
     EXPECT_GT(stats.read_requests, 0u);
     EXPECT_EQ(stats.bytes, 2 * kBufferLength);
+}
+
+class UbChunkedLoopbackEngineTest : public UbLoopbackEngineTest {
+   protected:
+    // Neither limit is a multiple of the slice size or of the other limit.
+    size_t serverLimit() const override { return 900 * 1024; }
+    size_t clientLimit() const override { return 700 * 1024; }
+};
+
+TEST_F(UbChunkedLoopbackEngineTest, WriteThenReadAcrossDifferentSeams) {
+    SegmentInfo info;
+    ASSERT_TRUE(client_->getSegmentInfo(segment_, info).ok());
+    ASSERT_EQ(info.buffers.size(), 1u);
+    EXPECT_EQ(info.buffers.front().base,
+              reinterpret_cast<uint64_t>(server_buffer_.data()));
+    EXPECT_EQ(info.buffers.front().length, kBufferLength);
+
+    // A single logical 4 MiB request must route through UB and cross both
+    // peers' seams. The fake checks each WR against both segment handles.
+    for (size_t i = 0; i < kBufferLength; ++i) {
+        client_buffer_[i] = pattern(i, 1);
+    }
+    ASSERT_EQ(run({makeRequest(Request::WRITE, 0, kBufferLength, UB)}), 1);
+    EXPECT_EQ(server_buffer_, client_buffer_);
+
+    for (size_t i = 0; i < kBufferLength; ++i) {
+        server_buffer_[i] = pattern(i, 2);
+    }
+    std::fill(client_buffer_.begin(), client_buffer_.end(), 0);
+    ASSERT_EQ(run({makeRequest(Request::READ, 0, kBufferLength, UB)}), 1);
+    EXPECT_EQ(client_buffer_, server_buffer_);
+    EXPECT_EQ(ub::mock::loopbackStats().bytes, 2 * kBufferLength);
 }
 
 // Without a transport hint the engine must still pick UB, since it is the only
