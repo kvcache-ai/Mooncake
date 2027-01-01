@@ -272,6 +272,13 @@ Status RdmaTransport::convertConfToRdmaParams(const TentConfigBundle& bundle,
     endpoint.max_rd_atomic = conf_->get(
         "transports/rdma/endpoint/max_rd_atomic", endpoint.max_rd_atomic);
 
+    if (endpoint.endpoint_store_cap <= 0) {
+        std::stringstream ss;
+        ss << "Invalid RDMA endpoint.endpoint_store_cap: "
+           << endpoint.endpoint_store_cap << ", expected a positive integer";
+        return Status::InvalidArgument(ss.str() + LOC_MARK);
+    }
+
     const auto interval = resolver.tryGet(bootstrap, keys.rdma_signal_interval);
     if (interval && *interval <= 0) {
         std::stringstream ss;
