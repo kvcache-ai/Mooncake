@@ -290,6 +290,9 @@ class TransferEngine {
    public:
     bool available() const;
 
+    // See TransferEngineImpl::isTcpOnly. False when the engine is unavailable.
+    bool isTcpOnly() const;
+
     // Redacted, immutable startup settings. Requires a successful
     // initialization.
     Status getConfigReportJson(std::string& out) const;
