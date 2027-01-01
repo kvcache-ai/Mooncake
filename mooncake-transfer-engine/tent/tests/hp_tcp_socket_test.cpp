@@ -524,6 +524,109 @@ TEST(HighPerformanceTcpSocketTest, ClientProgressTimeoutCompletesTask) {
     peer.join();
 }
 
+TEST(HighPerformanceTcpSocketTest, IncarnationMismatchDoesNotCancelBusyLane) {
+    constexpr char kOtherIncarnation[] = "ffeeddccbbaa99887766554433221100";
+    constexpr size_t kReads = 2;
+    asio::io_context peer_io;
+    asio::ip::tcp::acceptor acceptor(peer_io, {asio::ip::tcp::v4(), 0});
+    std::promise<void> first_request_received;
+    std::promise<void> release;
+    auto released = release.get_future();
+    std::thread peer([&] {
+        asio::ip::tcp::socket socket(peer_io);
+        std::error_code error;
+        acceptor.accept(socket, error);
+        for (size_t i = 0; i < kReads && !error; ++i) {
+            std::array<uint8_t, kHighPerformanceTcpRequestSize> request{};
+            asio::read(socket, asio::buffer(request), error);
+            if (i == 0) {
+                first_request_received.set_value();
+                released.wait();
+            }
+            if (error) break;
+            HighPerformanceTcpRequestFrame frame;
+            if (!DecodeHighPerformanceTcpRequest(request.data(), request.size(),
+                                                 &frame)
+                     .ok()) {
+                break;
+            }
+            const auto response = EncodeHighPerformanceTcpResponse(
+                {HighPerformanceTcpStatus::kOk, frame.request_id,
+                 frame.length});
+            asio::write(socket, asio::buffer(response), error);
+            std::array<uint8_t, 64> payload{};
+            payload.fill(static_cast<uint8_t>(frame.request_id));
+            asio::write(socket, asio::buffer(payload), error);
+        }
+    });
+    // Bound but not listening: connecting to it is refused, and the port
+    // cannot be handed to anyone else while the test runs.
+    asio::ip::tcp::acceptor refusing(peer_io);
+    refusing.open(asio::ip::tcp::v4());
+    refusing.bind({asio::ip::make_address("127.0.0.1"), 0});
+
+    HighPerformanceTcpWorkers workers({.worker_count = 1});
+    ASSERT_TRUE(workers.start().ok());
+    HighPerformanceTcpClient client({4096, 128, 500, 3000, 1}, &workers);
+    const auto submit = [&](HighPerformanceTcpClient::Operation operation) {
+        std::vector<HighPerformanceTcpWorkers::Command> commands;
+        commands.push_back(
+            {.worker_id = 0,
+             .run =
+                 [&client, operation = std::move(operation)](size_t) mutable {
+                     client.enqueueOnOwner(0, std::move(operation));
+                 },
+             .cancel = {}});
+        return workers.tryCommitBatch(commands, nullptr, 0, 0, [] {});
+    };
+
+    // The peer holds the first READ in flight and a second one queued behind
+    // it on the same lane.
+    std::array<std::array<uint8_t, 64>, kReads> local{};
+    std::array<Completion, kReads> reads;
+    for (size_t i = 0; i < kReads; ++i) {
+        EXPECT_TRUE(
+            submit(Operation(local[i].data(), local[i].size(), 0x1000, 1,
+                             11 + i, HighPerformanceTcpOpcode::kRead, &reads[i],
+                             acceptor.local_endpoint().port()))
+                .ok());
+    }
+    EXPECT_EQ(first_request_received.get_future().wait_for(2s),
+              std::future_status::ready);
+
+    // A caller whose cached descriptor still names another incarnation of the
+    // same peer must fail on its own without disturbing the busy lane.
+    std::array<uint8_t, 64> other_local{};
+    Completion other;
+    auto other_operation =
+        Operation(other_local.data(), other_local.size(), 0x1000, 1, 13,
+                  HighPerformanceTcpOpcode::kRead, &other,
+                  refusing.local_endpoint().port());
+    other_operation.incarnation = kOtherIncarnation;
+    EXPECT_TRUE(submit(std::move(other_operation)).ok());
+    EXPECT_TRUE(other.wait());
+    EXPECT_EQ(other.status, FAILED);
+    EXPECT_EQ(other.protocol_status,
+              HighPerformanceTcpStatus::kStaleRegistration);
+    for (const auto& read : reads) {
+        EXPECT_FALSE(read.done.load(std::memory_order_acquire));
+    }
+
+    release.set_value();
+    for (size_t i = 0; i < kReads; ++i) {
+        EXPECT_TRUE(reads[i].wait());
+        EXPECT_EQ(reads[i].status, COMPLETED);
+        EXPECT_EQ(reads[i].bytes, local[i].size());
+        std::array<uint8_t, 64> expected{};
+        expected.fill(static_cast<uint8_t>(11 + i));
+        EXPECT_EQ(local[i], expected);
+    }
+    EXPECT_EQ(client.connectionsCreatedForTest(), 1u);
+    EXPECT_TRUE(client.cancelAll().ok());
+    EXPECT_TRUE(workers.stop().ok());
+    peer.join();
+}
+
 TEST(HighPerformanceTcpSocketTest, FragmentedReadBodyCompletesAcrossChunkTail) {
     constexpr size_t kChunk = 1 << 20;
     constexpr size_t kLength = kChunk + 17;
