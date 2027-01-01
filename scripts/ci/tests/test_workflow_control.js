@@ -36,7 +36,7 @@ const CI_CFG = {
   label: 'Heavy CI',
   runLinkLabel: 'CI run',
   statusContext: 'Heavy CI',
-  targets: ['src', 'tent', 'store_rs'],
+  targets: ['src', 'tent', 'store_rs', 'kvcs'],
   defaultMode: 'paths',
   pathsFile: PATHS_FILE,
   allowSubset: false,
@@ -246,6 +246,20 @@ test('handleCommentRequest enforces permissions, single-line feedback, help, and
   await wc.handleCommentRequest(h, CI_CFG);
   assert.equal(h.outputs.accepted, undefined);
   assert.equal(h.createdStatuses[0].state, 'success');
+});
+
+test('/ci selects the KVCS disk test for adapter and Compose changes', async () => {
+  for (const [filename, targets] of [
+    ['mooncake-store/src/storage/distributed/kvcs/kvcs_capi_driver.cpp', 'src,kvcs'],
+    ['mooncake-store/src/storage_backend.cpp', 'src,kvcs'],
+    ['mooncake-store/include/config/distributed_storage_config.h', 'src,kvcs'],
+    ['scripts/ci/kvcs/compose.yaml', 'kvcs'],
+    ['mooncake-pg/CMakeLists.txt', 'src'],
+  ]) {
+    const h = makeHarness({ body: '/ci', files: [{ filename }] });
+    await wc.handleCommentRequest(h, CI_CFG);
+    assert.equal(h.outputs.targets, targets, filename);
+  }
 });
 
 test('handleCommentReport fences stale runs and merges jobs across Re-run failed jobs attempts', async () => {

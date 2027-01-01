@@ -26,8 +26,8 @@ inline code-review comment):
 
 | Command | Who may request it | Work performed |
 | --- | --- | --- |
-| `/ci` | Effective repository Write, Maintain, or Admin permission | Heavy groups selected by changed paths (`src`, `tent`, `store_rs`); skips ordinary checks and marks **Heavy CI** green immediately when no heavy paths changed. |
-| `/ci all` | Effective repository Write, Maintain, or Admin permission | All heavy groups (`src`, `tent`, `store_rs`), regardless of changed paths. |
+| `/ci` | Effective repository Write, Maintain, or Admin permission | Heavy groups selected by changed paths (`src`, `tent`, `store_rs`, `kvcs`); skips ordinary checks and marks **Heavy CI** green immediately when no heavy paths changed. |
+| `/ci all` | Effective repository Write, Maintain, or Admin permission | All heavy groups (`src`, `tent`, `store_rs`, `kvcs`), regardless of changed paths. |
 
 Commands must occupy the whole comment (trailing whitespace is ignored; the
 comment must start with `/ci`) and be posted by a human GitHub user account.
@@ -50,6 +50,27 @@ while rapid merges coalesce into a single pending run, and
 `e2e-ci.yml` builds its own CUDA 13 wheel, and macOS builds remain on
 `main`/`release/**` pushes in `ci-macos.yml` per #6118 using the same
 concurrency and base-resolution behavior.
+
+### KVCS disk integration
+
+The `kvcs` job builds the checked-out Store and master with libkvcs 0.6.0.
+It writes one DFS replica without mounting a memory segment, checks the
+bytes directly through EFC, then reads and removes the key from a fresh
+Mooncake client. Both Mooncake and EFC must report the key absent.
+
+Run on an x86-64 Linux host with Docker Compose, BuildKit, Python 3 and
+`/dev/loop-control`. Only EFC gets `SYS_ADMIN` and loop device access.
+Its entrypoint creates two 20 GiB sparse files and detaches the loops on
+shutdown. No host data disk is configured.
+
+```bash
+git submodule update --init extern/pybind11
+cd scripts/ci/kvcs
+docker pull ubuntu:24.04
+docker tag ubuntu:24.04 local/mooncake-kvcs-ci:base
+docker compose build --builder default --build-arg BASE_IMAGE=local/mooncake-kvcs-ci:base master
+python3 test.py
+```
 
 ### Revision and permission boundaries
 

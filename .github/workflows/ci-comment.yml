@@ -29,6 +29,7 @@ jobs:
       src: ${{ steps.request.outputs.src }}
       tent: ${{ steps.request.outputs.tent }}
       store_rs: ${{ steps.request.outputs.store_rs }}
+      kvcs: ${{ steps.request.outputs.kvcs }}
     steps:
       # Never load the command handler or path rules from the PR checkout.
       - uses: actions/checkout@v4
@@ -51,7 +52,7 @@ jobs:
                 label: 'Heavy CI',
                 runLinkLabel: 'CI run',
                 statusContext: 'Heavy CI',
-                targets: ['src', 'tent', 'store_rs'],
+                targets: ['src', 'tent', 'store_rs', 'kvcs'],
                 defaultMode: 'paths',
                 pathsFile: '.github/ci-paths.json',
                 allowSubset: false,
@@ -76,6 +77,7 @@ jobs:
       src: ${{ needs.request.outputs.src == 'true' }}
       tent: ${{ needs.request.outputs.tent == 'true' }}
       store_rs: ${{ needs.request.outputs.store_rs == 'true' }}
+      kvcs: ${{ needs.request.outputs.kvcs == 'true' }}
 
   report:
     needs: [request, ci]

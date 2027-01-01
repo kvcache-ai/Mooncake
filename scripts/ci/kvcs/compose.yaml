@@ -1,0 +1,67 @@
+x-mooncake: &mooncake
+  image: local/mooncake-kvcs-ci:dev
+  pull_policy: never
+  ipc: service:efc
+  volumes:
+    - efc-socket:/var/run/kvcs
+    - ./test.py:/opt/mooncake/test.py:ro
+  environment:
+    MOONCAKE_DFS_FS_ADAPTER: kvcs-lowlevel
+    MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: "16777216"
+    MOONCAKE_KVCS_MAX_VALUE_SIZE: "65536"
+    MOONCAKE_KVCS_GET_WORKERS: "1"
+    MOONCAKE_KVCS_SET_WORKERS: "1"
+    MOONCAKE_KVCS_SIMPLE_WORKERS: "1"
+
+services:
+  efc:
+    image: kvcs-prod-image-registry.cn-shanghai.cr.aliyuncs.com/kvcs/kvcs-efc:1.0.0@sha256:5b5ab8cfd422071de7a83f475c9fb0a14ce8c52e4f92255744f281a27779d685
+    cap_add: [SYS_ADMIN]
+    devices: [/dev/loop-control]
+    device_cgroup_rules: ["b 7:* rwm"]
+    ipc: shareable
+    shm_size: 512m
+    volumes:
+      - efc-socket:/var/run/kvcs
+    environment:
+      KVCS_BACKEND: disk
+      # With KVCS_DISKS unset, the entrypoint creates two temporary loop devices
+      # and exports KVCS_DISKS=/dev/kvcs-disk1,/dev/kvcs-disk2 to EFC.
+      # An explicit KVCS_DISKS list selects existing block devices instead.
+      KVCS_DISK_SIZE: 20G
+      KVCS_LOG_OUTPUT: stdout
+    healthcheck:
+      test: ["CMD", "kvcs_cli", "stat", "--timeout", "2"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  master:
+    <<: *mooncake
+    build:
+      context: ../../..
+      dockerfile: scripts/ci/kvcs/Dockerfile
+    depends_on:
+      efc:
+        condition: service_healthy
+    command: ["mooncake_master", "--rpc_port=50051", "--rpc_thread_num=2"]
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - |
+          import json, urllib.request
+          with urllib.request.urlopen("http://127.0.0.1:9003/health", timeout=1) as r:
+              raise SystemExit(0 if json.load(r)["service_ready"] else 1)
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  client:
+    <<: *mooncake
+    profiles: [test]
+    entrypoint: ["python3", "-u", "test.py"]
+
+volumes:
+  efc-socket:
