@@ -37,12 +37,15 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <set>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "common.h"
 #include "config.h"
@@ -1904,6 +1907,166 @@ class TestableTransferMetadata : public TransferMetadata {
         std::shared_ptr<MetadataStoragePlugin> storage_plugin)
         : TransferMetadata(std::move(storage_plugin)) {}
 };
+
+// Storage whose next segment-descriptor set() can be held before it stores, to
+// control the order in which concurrent publications reach the backend.
+class HeldSetStoragePlugin : public FakeMetadataStoragePlugin {
+   public:
+    bool get(const std::string &key, Json::Value &value) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return FakeMetadataStoragePlugin::get(key, value);
+    }
+    GetResult getWithStatus(const std::string &key,
+                            Json::Value &value) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return FakeMetadataStoragePlugin::getWithStatus(key, value);
+    }
+    bool set(const std::string &key, const Json::Value &value) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (hold_next_) {
+            hold_next_ = false;
+            held_ = true;
+            cv_.notify_all();
+            cv_.wait(lock, [this] { return released_; });
+            if (fail_held_) return false;
+        }
+        FakeMetadataStoragePlugin::set(key, value);
+        ++stored_;
+        cv_.notify_all();
+        return true;
+    }
+
+    void holdNextSet(bool fail) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        hold_next_ = true;
+        held_ = released_ = false;
+        fail_held_ = fail;
+        stored_ = 0;
+    }
+    bool waitUntilHeld() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::seconds(10),
+                            [this] { return held_; });
+    }
+    // True if another set() stored its value while one is held.
+    bool overtakenWithin(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, timeout, [this] { return stored_ > 0; });
+    }
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = true;
+        cv_.notify_all();
+    }
+
+   private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool hold_next_ = false, held_ = false, released_ = false;
+    bool fail_held_ = false;
+    int stored_ = 0;
+};
+
+class SegmentPublishOrderTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        storage_ = std::make_shared<HeldSetStoragePlugin>();
+        metadata_ = std::make_unique<TestableTransferMetadata>(storage_);
+        auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+        desc->name = "publish-order";
+        desc->protocol = "tcp";
+        ASSERT_EQ(metadata_->addLocalSegment(LOCAL_SEGMENT_ID, desc->name,
+                                             std::move(desc)),
+                  0);
+    }
+
+    int add(uint64_t addr) {
+        TransferMetadata::BufferDesc buffer;
+        buffer.name = "cpu:0";
+        buffer.addr = addr;
+        buffer.length = 0x100;
+        return metadata_->addLocalMemoryBuffer(buffer, true);
+    }
+    int remove(uint64_t addr) {
+        return metadata_->removeLocalMemoryBuffer(
+            reinterpret_cast<void *>(addr), true);
+    }
+    std::set<uint64_t> publishedAddrs() {
+        std::set<uint64_t> addrs;
+        TestableTransferMetadata peer(storage_);
+        auto desc = peer.getSegmentDesc("publish-order");
+        EXPECT_NE(desc, nullptr);
+        if (desc)
+            for (const auto &buffer : desc->buffers) addrs.insert(buffer.addr);
+        return addrs;
+    }
+
+    // Holds the publication of `first`, runs `second` concurrently, and lets
+    // `first` go once `second` has overtaken it or had time to do so.
+    std::pair<int, int> runOverlapped(const std::function<int()> &first,
+                                      const std::function<int()> &second,
+                                      bool fail_first = false) {
+        storage_->holdNextSet(fail_first);
+        int first_ret = -1, second_ret = -1;
+        std::thread first_thread([&] { first_ret = first(); });
+        EXPECT_TRUE(storage_->waitUntilHeld());
+        std::thread second_thread([&] { second_ret = second(); });
+        EXPECT_FALSE(storage_->overtakenWithin(std::chrono::milliseconds(500)));
+        storage_->release();
+        first_thread.join();
+        second_thread.join();
+        return {first_ret, second_ret};
+    }
+
+    std::shared_ptr<HeldSetStoragePlugin> storage_;
+    std::unique_ptr<TestableTransferMetadata> metadata_;
+};
+
+TEST_F(SegmentPublishOrderTest, ConcurrentAddKeepsBothBuffers) {
+    auto [first, second] =
+        runOverlapped([&] { return add(0x1000); }, [&] { return add(0x2000); });
+    EXPECT_EQ(first, 0);
+    EXPECT_EQ(second, 0);
+    EXPECT_EQ(publishedAddrs(), (std::set<uint64_t>{0x1000, 0x2000}));
+}
+
+TEST_F(SegmentPublishOrderTest, ConcurrentRemoveIsNotResurrected) {
+    ASSERT_EQ(add(0x1000), 0);
+    auto [first, second] = runOverlapped([&] { return add(0x2000); },
+                                         [&] { return remove(0x1000); });
+    EXPECT_EQ(first, 0);
+    EXPECT_EQ(second, 0);
+    EXPECT_EQ(publishedAddrs(), (std::set<uint64_t>{0x2000}));
+}
+
+TEST_F(SegmentPublishOrderTest, FailedPublishReleasesWaiters) {
+    auto [first, second] =
+        runOverlapped([&] { return add(0x1000); }, [&] { return add(0x2000); },
+                      /*fail_first=*/true);
+    EXPECT_EQ(first, ERR_METADATA);
+    EXPECT_EQ(second, 0);
+    // The failed call leaves its buffer in the local descriptor, so the next
+    // publication carries it.
+    EXPECT_EQ(publishedAddrs(), (std::set<uint64_t>{0x1000, 0x2000}));
+}
+
+TEST_F(SegmentPublishOrderTest, ManyConcurrentAddsAreAllPublished) {
+    constexpr int kThreads = 8, kPerThread = 32;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    std::set<uint64_t> expected;
+    for (int t = 0; t < kThreads; ++t) {
+        for (int i = 0; i < kPerThread; ++i)
+            expected.insert(0x100000ull * (t + 1) + 0x1000ull * i);
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < kPerThread; ++i)
+                if (add(0x100000ull * (t + 1) + 0x1000ull * i)) ++failures;
+        });
+    }
+    for (auto &thread : threads) thread.join();
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_EQ(publishedAddrs(), expected);
+}
 
 class RpcOwnershipStoragePlugin : public FakeMetadataStoragePlugin {
    public:

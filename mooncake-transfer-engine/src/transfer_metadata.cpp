@@ -2151,6 +2151,63 @@ TransferMetadata::SegmentID TransferMetadata::getSegmentID(
 }
 
 int TransferMetadata::updateLocalSegmentDesc(uint64_t segment_id) {
+    if (p2p_handshake_mode_) {
+        {
+            RWSpinlock::ReadGuard guard(segment_lock_);
+            auto it = segment_id_to_desc_map_.find(segment_id);
+            if (it == segment_id_to_desc_map_.end() || !it->second) {
+                LOG(ERROR) << "Segment descriptor " << segment_id
+                           << " not found";
+                return ERR_METADATA;
+            }
+        }
+        if (segment_id == LOCAL_SEGMENT_ID) notifySubscribers();
+        return 0;
+    }
+
+    std::unique_lock<std::mutex> lock(publish_mutex_);
+    auto &state = publish_states_[segment_id];
+    const uint64_t ticket = ++state.last_ticket;
+    state.cv.wait(lock, [&] {
+        return state.finished_ticket >= ticket || !state.in_progress;
+    });
+    // Check success first: a later publication may have failed after the one
+    // that already stored this caller's change.
+    if (state.succeeded_ticket >= ticket) return 0;
+    if (state.finished_ticket >= ticket) return state.last_error;
+
+    state.in_progress = true;
+    // Callers change the local descriptor before taking a ticket, so the
+    // snapshot below contains the change of every ticket issued so far.
+    const uint64_t covered_ticket = state.last_ticket;
+    lock.unlock();
+
+    int ret = ERR_METADATA;
+    {
+        // Hand the turn over on every exit, or waiters would block forever.
+        struct TurnGuard {
+            std::unique_lock<std::mutex> &lock;
+            PublishState &state;
+            const uint64_t covered_ticket;
+            const int &ret;
+            ~TurnGuard() {
+                lock.lock();
+                state.in_progress = false;
+                state.finished_ticket = covered_ticket;
+                if (ret == 0) {
+                    state.succeeded_ticket = covered_ticket;
+                } else {
+                    state.last_error = ret;
+                }
+                state.cv.notify_all();
+            }
+        } turn_guard{lock, state, covered_ticket, ret};
+        ret = publishLocalSegmentSnapshot(segment_id);
+    }
+    return ret;
+}
+
+int TransferMetadata::publishLocalSegmentSnapshot(SegmentID segment_id) {
     uint64_t published_version = 0;
     std::string segment_name;
     {
@@ -2161,11 +2218,6 @@ int TransferMetadata::updateLocalSegmentDesc(uint64_t segment_id) {
             return ERR_METADATA;
         }
         segment_name = it->second->name;
-    }
-
-    if (p2p_handshake_mode_) {
-        if (segment_id == LOCAL_SEGMENT_ID) notifySubscribers();
-        return 0;
     }
 
     Json::Value existing;

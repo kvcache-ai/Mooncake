@@ -299,6 +299,11 @@ class TransferMetadata {
         return it == segment_id_to_desc_map_.end() ? nullptr : it->second;
     }
 
+    // Publishes the local descriptor. Safe to call concurrently: publications
+    // of one segment never overlap, so an older snapshot cannot overwrite a
+    // newer one. Returns 0 only once a snapshot taken after this call started
+    // has been stored; callers that arrive during a publication share the next
+    // one and its result.
     int updateLocalSegmentDesc(SegmentID segment_id = LOCAL_SEGMENT_ID);
 
     int updateSegmentDesc(const std::string &segment_name,
@@ -446,6 +451,9 @@ class TransferMetadata {
                                 RpcMetaDesc &desc, bool force_update);
     int publishSegmentDesc(const std::string &segment_name,
                            const SegmentDesc &desc);
+    // Snapshots, versions and stores the descriptor. Only the caller that owns
+    // the segment's PublishState::in_progress may run it.
+    int publishLocalSegmentSnapshot(SegmentID segment_id);
     int encodeSegmentDesc(const SegmentDesc &desc, Json::Value &segmentJSON);
     std::shared_ptr<TransferMetadata::SegmentDesc> decodeSegmentDesc(
         Json::Value &segmentJSON, const std::string &segment_name);
@@ -477,6 +485,23 @@ class TransferMetadata {
     // segment's backend fetch fails; reset to 0 on a successful fetch. Once it
     // reaches kStaleSegmentFailureThreshold the cached entry is invalidated.
     std::unordered_map<std::string, int> segment_failure_counts_;
+
+    // Orders updateLocalSegmentDesc() publications of one segment. Each call
+    // takes the next ticket; a publication covers every ticket issued before
+    // its snapshot. The backend I/O runs with in_progress set but without
+    // publish_mutex_ held.
+    struct PublishState {
+        bool in_progress{false};
+        uint64_t last_ticket{0};
+        uint64_t finished_ticket{0};   // covered by a finished publication
+        uint64_t succeeded_ticket{0};  // covered by a successful publication
+        int last_error{0};
+        std::condition_variable cv;
+    };
+    std::mutex publish_mutex_;
+    // Guarded by publish_mutex_. Entries are never erased, so references stay
+    // valid while a caller waits.
+    std::unordered_map<SegmentID, PublishState> publish_states_;
 
     RWSpinlock notify_lock_;
     std::vector<NotifyDesc> notifys;
