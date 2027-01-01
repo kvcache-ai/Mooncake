@@ -48,21 +48,31 @@ Refer to the [vLLM official repository](https://github.com/vllm-project/vllm) an
 **Start:**
 
 ```shell
-mooncake_master --port 50063
+mooncake_master --rpc_port 50051 --metrics_port 9003
 ```
+
+> **Note:** `--port` is deprecated in favor of `--rpc_port` (default `50051`). If you use an HTTP metadata server instead of `P2PHANDSHAKE`, pass `--enable_http_metadata_server=true --http_metadata_server_port=8080` (HTTP metadata is disabled by default).
 
 **Configure Mooncake**: Create a JSON configuration file (e.g., `mooncake_config.json`):
 
+*Single-node embedded mode (non-RDMA / cloud VM over TCP):*
+
 ```json
 {
-  "metadata_server": "http://127.0.0.1:8092/metadata",
-  "master_server_address": "127.0.0.1:50063",
-  "global_segment_size": "0",
-  "local_buffer_size": "2147483648",
-  "protocol": "rdma",
+  "local_hostname": "127.0.0.1",
+  "metadata_server": "P2PHANDSHAKE",
+  "master_server_address": "127.0.0.1:50051",
+  "mode": "embedded",
+  "global_segment_size": "64GB",
+  "local_buffer_size": "4GB",
+  "protocol": "tcp",
   "device_name": ""
 }
 ```
+
+> **Important (`global_segment_size` & `protocol`):**
+> - In `embedded` mode (the default for single-node offloading), `global_segment_size` **must be greater than `0`** (e.g. `"64GB"`). Setting `"global_segment_size": "0"` raises `ValueError: embedded mode requires global_segment_size > 0` in vLLM V1 (`vllm/distributed/mooncake_store.py`). Use `"global_segment_size": "0"` only with `"mode": "standalone-store"` when external `mooncake_store_service` nodes provide the DRAM pool.
+> - On InfiniBand / RoCE clusters, switch `"protocol"` to `"rdma"`, set `"device_name"` (e.g. `"mlx5_0"`), and replace `127.0.0.1` with your node's routable IP. On non-RDMA single-node cloud VMs, `"protocol": "rdma"` fails with `NO_INFINIBAND_DEVICES` — use `"tcp"` instead.
 
 **Set environment variable:**
 
@@ -79,6 +89,10 @@ MOONCAKE_CONFIG_PATH=mooncake_config.json \
 vllm serve meta-llama/Llama-3.1-8B-Instruct \
     --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}'
 ```
+
+Optional tuning for multi-turn agentic workloads under host-DRAM pressure:
+- Keep `mooncake_master`'s default `--default_kv_lease_ttl=10000` (10 s). Shortening the lease TTL (e.g. `2000` ms) increases premature eviction churn on multi-turn sessions; see the [Single-Node H200 KV Cache Offloading Benchmark](../../../performance/vllm/vllm-v1-single-node-h200-offload.md).
+- Set `VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1` to avoid holding unnecessary leases on cold blocks when host DRAM is oversubscribed.
 
 **3.2 XpYd Disaggregated Prefill-Decode** (`kv_producer/kv_consumer`):
 
@@ -395,6 +409,7 @@ curl -s http://localhost:8000/v1/completions \
   - Firewall rules allow traffic on the specified ports
   - RDMA devices are properly configured
   - `mooncake_master` is running and reachable
-- For missing library errors, rebuild `mooncake-transfer-engine` from source
+- For missing library errors, rebuild `mooncake-transfer-engine` from source. On CUDA 13 hosts (for example `torch+cu130` with `vllm >= 0.36.0`), pre-built PyPI wheels of `mooncake-transfer-engine` linked against CUDA 12 may fail with `ImportError: libcudart.so.12: cannot open shared object file`; either build from source against CUDA 13 or install `nvidia-cuda-runtime-cu12` and prepend its `lib` directory (`site-packages/nvidia/cuda_runtime/lib`) to `LD_LIBRARY_PATH`.
+- If `vllm serve` fails on startup with `ValueError: embedded mode requires global_segment_size > 0`, set `"global_segment_size"` to a non-zero pool size (e.g. `"64GB"`) in `embedded` mode, or switch to `"mode": "standalone-store"` with dedicated store nodes.
 - If vLLM instances exit unexpectedly, restart `mooncake_master` to clean up corrupted metadata
 - Enable debug logging with `VLLM_LOGGING_LEVEL=DEBUG` for detailed diagnostics
