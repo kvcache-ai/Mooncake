@@ -201,7 +201,8 @@ int mc_tpu_pjrt_init(void) {
     if (TpuSyntheticAddrRegistry::instance().deviceCount() == 0) {
         tpuAdapterLog(
             "no TPU buffers are registered. Register them (e.g. with "
-            "mooncake.tpu.prepare) before creating the TransferEngine.");
+            "mooncake.allocator_tpu.prepare) before creating the "
+            "TransferEngine.");
         return 1;
     }
     return 0;

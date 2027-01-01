@@ -16,7 +16,7 @@
 //
 // This library maintains a shared address registry used by two callers:
 //
-// 1. Python (mooncake.tpu):
+// 1. Python (mooncake.allocator_tpu):
 //    Calls this control API to bind the buffer provider and register device
 //    buffers before creating the TransferEngine.
 //
