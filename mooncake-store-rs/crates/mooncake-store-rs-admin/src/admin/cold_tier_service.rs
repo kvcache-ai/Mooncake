@@ -688,16 +688,23 @@ impl AdminService {
             "cold tier device {device_id} has {blocked_objects} route-visible cold backing objects; {reclaimable_objects} are reclaimable"
         )));
         }
+        let ensure_no_inflight = |record: &ColdTierDeviceRecord| -> AdminResult<()> {
+            if record.reserved_bytes > 0 {
+                return Err(StoreError::Conflict(format!(
+                    "cold tier device {device_id} has {} bytes reserved by inflight operations",
+                    record.reserved_bytes
+                )));
+            }
+            Ok(())
+        };
+        ensure_no_inflight(&device)?;
         if blocked_objects > 0 {
+            let latest = require_device(backend.as_ref(), device_id)?;
+            ensure_no_inflight(&latest)?;
             Self::mark_cold_tier_backings_pending_delete(routes.as_ref(), device_id)?;
         }
         let latest = require_device(backend.as_ref(), device_id)?;
-        if latest.reserved_bytes > 0 {
-            return Err(StoreError::Conflict(format!(
-                "cold tier device {device_id} has {} bytes reserved by inflight operations",
-                latest.reserved_bytes
-            )));
-        }
+        ensure_no_inflight(&latest)?;
         let mut update = ColdTierDeviceUpdate::new(now_ms());
         update.expected_updated_at_ms = Some(latest.updated_at_ms);
         update.state = Some(ColdTierDeviceState::Unregistered);

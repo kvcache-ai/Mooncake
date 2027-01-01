@@ -251,6 +251,64 @@ fn cold_tier_unregister_rejects_inflight_reservations() {
 }
 
 #[test]
+fn cold_tier_force_unregister_rejects_inflight_reservations_without_mutating_routes() {
+    let service = test_service();
+    let mut device = sample_cold_tier_device("ssd-inflight-force");
+    device.reserved_bytes = 8;
+    service
+        .backend()
+        .put_cold_tier_device_if_absent(&device)
+        .expect("device should seed");
+    let mut route = sample_active_route("hot-backed-inflight", "seg-a", &[]);
+    route.cold_backing = Some(sample_cold_backing(
+        "ssd-inflight-force",
+        ColdBackingState::Materialized,
+    ));
+    let original_version = route.version;
+    service
+        .route_store()
+        .compare_exchange(&route.key, None, Some(&route))
+        .expect("route should seed");
+
+    let error = service
+        .unregister_cold_tier_device(
+            None,
+            "ssd-inflight-force",
+            ColdTierUnregisterRequest {
+                dry_run: false,
+                force: true,
+            },
+        )
+        .expect_err("force unregister should reject inflight reservations");
+    assert!(error
+        .to_string()
+        .contains("reserved by inflight operations"));
+
+    let stored_device = service
+        .backend()
+        .get_cold_tier_device("ssd-inflight-force")
+        .expect("device should load")
+        .expect("device should exist");
+    assert_eq!(stored_device.state, ColdTierDeviceState::Healthy);
+    assert_eq!(stored_device.reserved_bytes, 8);
+
+    let stored_route = service
+        .route_store()
+        .get_object_route(&route.key)
+        .expect("route should load")
+        .expect("route should remain");
+    assert_eq!(stored_route.version, original_version);
+    assert_eq!(
+        stored_route
+            .cold_backing
+            .as_ref()
+            .expect("cold backing should remain")
+            .state,
+        ColdBackingState::Materialized
+    );
+}
+
+#[test]
 fn cold_tier_force_unregister_rejects_cold_only_backing() {
     let service = test_service();
     let device = sample_cold_tier_device("ssd-cold-only");
