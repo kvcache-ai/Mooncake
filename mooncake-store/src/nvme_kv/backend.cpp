@@ -392,8 +392,8 @@ tl::expected<NvmeKvPutResult, ErrorCode> LocalNvmeKvPolicy::HandleWriteFailure(
                         write_error = existing_chunk_res.error();
                     } else {
                         write_error = ErrorCode::OBJECT_ALREADY_EXISTS;
+                        slot_collision = true;
                     }
-                    slot_collision = true;
                 } else {
                     write_error = error;
                 }
@@ -451,6 +451,7 @@ tl::expected<NvmeKvPutResult, ErrorCode> LocalNvmeKvPolicy::HandleWriteFailure(
             }
             if (!existing_res) {
                 write_error = existing_res.error();
+                slot_collision = false;
             } else {
                 slot_collision = true;
                 cleanup_new_writes();
