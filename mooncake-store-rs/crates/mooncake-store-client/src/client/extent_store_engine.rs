@@ -465,10 +465,11 @@ use extent_store_io_worker::{
     direct_reads_enabled, env_bool_default, env_u64, io_uring_unavailable, iouring_read_lane,
     iouring_reads_enabled, packed_block_entry_count, packed_span_max_read_bytes,
     pinned_cold_ordinary_fallback_enabled, pinned_prefetch_mode, read_io_worker_thread_count,
-    segment_preallocate_enabled, submit_read_batch_io_worker, submit_write_batch_io_worker,
-    ExtentStoreBufferLease, ExtentStoreBufferPoolState, ExtentStoreIoPriority,
-    ExtentStoreIoPriorityPermit, ExtentStoreIoPriorityState, ExtentStoreIoWorkerPool,
-    ExtentStoreReadWorker, ExtentStoreScratchArena, ExtentStoreScratchLease,
+    read_pipeline_max_inflight_ops, segment_preallocate_enabled, submit_read_batch_io_worker,
+    submit_write_batch_io_worker, ExtentStoreBufferLease, ExtentStoreBufferPoolState,
+    ExtentStoreIoPriority, ExtentStoreIoPriorityPermit, ExtentStoreIoPriorityState,
+    ExtentStoreIoWorkerPool, ExtentStoreReadWorker, ExtentStoreScratchArena,
+    ExtentStoreScratchLease,
 };
 #[cfg(test)]
 use extent_store_io_worker::{direct_scratch_read_len, ExtentStoreScratchArenaState};
@@ -1271,6 +1272,87 @@ struct ReservedExtentStoreRead<'a> {
     dst: &'a mut [u8],
     allow_intermediate_buffer: bool,
     allow_padded_direct_read: bool,
+    is_live_packed_block: bool,
+}
+
+struct ExtentStoreRawRead<'a> {
+    file: &'a Arc<ExtentStoreFile>,
+    fixed_file_key: ExtentStoreFixedFileKey,
+    is_direct: bool,
+    offset: u64,
+    dst: &'a mut [u8],
+}
+
+enum PackedExtentStoreReadUnit {
+    Span {
+        blocks: Vec<PackedExtentStoreReadBlock>,
+        span_start: u64,
+        span_end: u64,
+    },
+    SingleBlock(PackedExtentStoreReadBlock),
+}
+
+impl PackedExtentStoreReadUnit {
+    fn read_offset(&self) -> u64 {
+        match self {
+            Self::Span { span_start, .. } => *span_start,
+            Self::SingleBlock(block) => block.offset,
+        }
+    }
+
+    fn read_len(&self) -> usize {
+        match self {
+            Self::Span {
+                span_start,
+                span_end,
+                ..
+            } => (*span_end - *span_start) as usize,
+            Self::SingleBlock(block) => block.record_len as usize,
+        }
+    }
+
+    fn first_read_index(&self) -> usize {
+        match self {
+            Self::Span { blocks, .. } => blocks[0].indices[0],
+            Self::SingleBlock(block) => block.indices[0],
+        }
+    }
+
+    fn mark_ok(&self, completed: &mut [bool]) {
+        match self {
+            Self::Span { blocks, .. } => {
+                for block in blocks {
+                    for index in &block.indices {
+                        completed[*index] = true;
+                    }
+                }
+            }
+            Self::SingleBlock(block) => {
+                for index in &block.indices {
+                    completed[*index] = true;
+                }
+            }
+        }
+    }
+
+    fn mark_error(&self, completed: &mut [bool], results: &mut [Result<()>], error: &StoreError) {
+        match self {
+            Self::Span { blocks, .. } => {
+                for block in blocks {
+                    for index in &block.indices {
+                        completed[*index] = true;
+                        results[*index] = Err(error.clone());
+                    }
+                }
+            }
+            Self::SingleBlock(block) => {
+                for index in &block.indices {
+                    completed[*index] = true;
+                    results[*index] = Err(error.clone());
+                }
+            }
+        }
+    }
 }
 
 struct ReservedExtentStorePinnedRead {
@@ -1281,12 +1363,18 @@ struct ReservedExtentStorePinnedRead {
     packed: bool,
 }
 
-type ExtentStoreReadFiles = (Arc<ExtentStoreFile>, Option<Arc<ExtentStoreFile>>, bool);
+type ExtentStoreReadFiles = (
+    Arc<ExtentStoreFile>,
+    Option<Arc<ExtentStoreFile>>,
+    bool,
+    bool,
+);
 type ReservedExtentStoreReadWithFiles = (
     usize,
     ExtentStoreLocator,
     Arc<ExtentStoreFile>,
     Option<Arc<ExtentStoreFile>>,
+    bool,
     bool,
 );
 
@@ -1755,14 +1843,14 @@ impl ExtentStoreEngine {
         let reserved_results = self.reserve_reads(&ordered);
         let mut reserved = Vec::new();
         for ((index, locator), reserve_result) in ordered.iter().copied().zip(reserved_results) {
-            let (file, direct_file, packed) = match reserve_result {
+            let (file, direct_file, packed, live_packed) = match reserve_result {
                 Ok(files) => files,
                 Err(error) => {
                     results[index] = Err(error);
                     continue;
                 }
             };
-            reserved.push((index, locator, file, direct_file, packed));
+            reserved.push((index, locator, file, direct_file, packed, live_packed));
         }
         record_stage("engine_reserve_reads", reserve_started.elapsed());
 
@@ -2090,10 +2178,19 @@ impl ExtentStoreEngine {
                     .entry(locator.segment_id)
                     .or_insert_with(|| Ok((segment.file.clone(), segment.direct_file.clone())))
                     .clone()?;
-                let packed = segment
+                let packed_state = segment
                     .packed_blocks
-                    .contains_key(&(locator.offset, locator.record_len));
-                Ok((files_for_segment.0, files_for_segment.1, packed))
+                    .get(&(locator.offset, locator.record_len));
+                let packed = packed_state.is_some();
+                let live_packed = packed_state.is_some_and(|state| {
+                    state.live_count > 0 && state.live_count <= state.entry_count
+                });
+                Ok((
+                    files_for_segment.0,
+                    files_for_segment.1,
+                    packed,
+                    live_packed,
+                ))
             })
             .collect()
     }
@@ -2118,7 +2215,7 @@ impl ExtentStoreEngine {
             .collect::<Vec<_>>();
         let mut reserved_reads = reserved
             .into_iter()
-            .map(|(index, locator, file, direct_file, packed)| {
+            .map(|(index, locator, file, direct_file, packed, live_packed)| {
                 let dst = slots[index]
                     .take()
                     .expect("each extent store batch read index should be unique");
@@ -2131,6 +2228,7 @@ impl ExtentStoreEngine {
                         dst,
                         allow_intermediate_buffer: allow_intermediate_buffers[index],
                         allow_padded_direct_read: allow_padded_direct_reads[index] && !packed,
+                        is_live_packed_block: live_packed,
                     },
                 )
             })
@@ -2805,44 +2903,16 @@ impl ExtentStoreEngine {
         );
         record_stage("engine_read_packed_blocks", packed_read_started.elapsed());
         let fallback_started = std::time::Instant::now();
-        for (index, (_, read)) in reads.iter_mut().enumerate() {
-            if completed.get(index).copied().unwrap_or(false) {
-                continue;
+        if completed.iter().any(|done| !done) {
+            let fallback_results = self.read_batch_at_with_completed(reads, &completed);
+            for (index, fallback_result) in fallback_results.into_iter().enumerate() {
+                if !completed[index] {
+                    results[index] = fallback_result;
+                }
             }
-            let value_len = read.locator.value_len as usize;
-            let direct_len = read.direct_file.as_ref().and_then(|_| {
-                direct_read_len(&read.locator, read.dst, read.allow_padded_direct_read)
-            });
-            let (file, fixed_file_key, read_len) = match (read.direct_file.as_ref(), direct_len) {
-                (Some(file), Some(direct_len)) => (
-                    file,
-                    ExtentStoreFixedFileKey::for_direct(read.locator.segment_id),
-                    direct_len,
-                ),
-                _ => (
-                    &read.file,
-                    ExtentStoreFixedFileKey::for_buffered(read.locator.segment_id),
-                    value_len,
-                ),
-            };
-            results[index] = self.read_exact_at(
-                file,
-                fixed_file_key,
-                read.locator.offset + read.locator.value_offset,
-                &mut read.dst[..read_len],
-            );
         }
         record_stage("engine_read_fallback_values", fallback_started.elapsed());
         results
-    }
-
-    fn is_live_packed_block(&self, segment_id: u64, offset: u64, record_len: u64) -> bool {
-        let inner = self.inner.lock();
-        inner
-            .segments
-            .get(&segment_id)
-            .and_then(|segment| segment.packed_blocks.get(&(offset, record_len)))
-            .is_some_and(|state| state.live_count > 0 && state.live_count <= state.entry_count)
     }
 
     fn read_packed_block_spans(
@@ -2856,7 +2926,7 @@ impl ExtentStoreEngine {
         let mut blocks = packed_blocks
             .into_iter()
             .filter_map(|((segment_id, offset, record_len), indices)| {
-                if !self.is_live_packed_block(segment_id, offset, record_len) {
+                if !reads[indices[0]].1.is_live_packed_block {
                     return None;
                 }
                 let packed_entry_count =
@@ -2871,16 +2941,15 @@ impl ExtentStoreEngine {
             })
             .collect::<Vec<_>>();
         blocks.sort_by_key(|block| (block.segment_id, block.offset));
-        let mut cursor = 0usize;
-        while cursor < blocks.len() {
-            let start = cursor;
-            let segment_id = blocks[cursor].segment_id;
-            let span_start = blocks[cursor].offset;
-            let mut span_end = blocks[cursor].offset + blocks[cursor].record_len;
-            let mut requested_bytes = blocks[cursor].record_len;
-            cursor += 1;
-            while cursor < blocks.len() {
-                let next = &blocks[cursor];
+        let mut units = Vec::new();
+        let mut block_iter = blocks.into_iter().peekable();
+        while let Some(first_block) = block_iter.next() {
+            let segment_id = first_block.segment_id;
+            let span_start = first_block.offset;
+            let mut span_end = first_block.offset + first_block.record_len;
+            let mut requested_bytes = first_block.record_len;
+            let mut span_blocks = vec![first_block];
+            while let Some(next) = block_iter.peek() {
                 if next.segment_id != segment_id {
                     break;
                 }
@@ -2898,76 +2967,209 @@ impl ExtentStoreEngine {
                 }
                 span_end = next_span_end;
                 requested_bytes = next_requested;
-                cursor += 1;
+                span_blocks.push(block_iter.next().expect("peeked packed block should exist"));
             }
-            let span_blocks = &blocks[start..cursor];
             if span_blocks.len() >= EXTENT_STORE_PACKED_SPAN_MIN_BLOCKS {
-                match self.read_packed_block_span(reads, span_blocks, span_start, span_end) {
-                    Ok(()) => {
-                        for block in span_blocks {
-                            for index in &block.indices {
-                                completed[*index] = true;
-                            }
-                        }
+                units.push(PackedExtentStoreReadUnit::Span {
+                    blocks: span_blocks,
+                    span_start,
+                    span_end,
+                });
+            } else {
+                units.push(PackedExtentStoreReadUnit::SingleBlock(
+                    span_blocks
+                        .pop()
+                        .expect("single packed block group should not be empty"),
+                ));
+            }
+        }
+
+        let max_wave_ops = read_pipeline_max_inflight_ops().max(1);
+        let wave_byte_budget = (self.buffer_pool.max_bytes / 2).max(1);
+        let mut unit_cursor = 0usize;
+        while unit_cursor < units.len() {
+            let mut wave: Vec<(usize, ExtentStoreBufferLease)> = Vec::new();
+            let mut wave_bytes = 0usize;
+            while unit_cursor < units.len() && wave.len() < max_wave_ops {
+                let read_len = units[unit_cursor].read_len();
+                if !wave.is_empty() && wave_bytes.saturating_add(read_len) > wave_byte_budget {
+                    break;
+                }
+                match self.buffer_pool.lease(read_len) {
+                    Ok(buffer) => {
+                        wave_bytes = wave_bytes.saturating_add(read_len);
+                        wave.push((unit_cursor, buffer));
+                        unit_cursor += 1;
                     }
+                    Err(StoreError::Backpressure(_)) if !wave.is_empty() => break,
                     Err(error) => {
-                        for block in span_blocks {
-                            for index in &block.indices {
-                                completed[*index] = true;
-                                results[*index] = Err(error.clone());
-                            }
-                        }
+                        units[unit_cursor].mark_error(completed, results, &error);
+                        unit_cursor += 1;
                     }
                 }
+            }
+            if wave.is_empty() {
                 continue;
             }
-            let block = &span_blocks[0];
-            match self.read_packed_block_group(reads, &block.indices) {
-                Ok(()) => {
-                    for index in &block.indices {
-                        completed[*index] = true;
-                    }
+            let io_results = {
+                let mut raw_reads = wave
+                    .iter_mut()
+                    .map(|(unit_idx, buffer)| {
+                        let unit = &units[*unit_idx];
+                        let first = &reads[unit.first_read_index()].1;
+                        let offset = unit.read_offset();
+                        let read_len = unit.read_len();
+                        let (file, fixed_file_key, is_direct) = first
+                            .direct_file
+                            .as_ref()
+                            .filter(|_| {
+                                is_aligned_u64(offset)
+                                    && is_aligned_u64(read_len as u64)
+                                    && direct_payload_io_compatible(offset, &buffer[..read_len])
+                            })
+                            .map(|file| {
+                                (
+                                    file,
+                                    ExtentStoreFixedFileKey::for_direct(first.locator.segment_id),
+                                    true,
+                                )
+                            })
+                            .unwrap_or((
+                                &first.file,
+                                ExtentStoreFixedFileKey::for_buffered(first.locator.segment_id),
+                                false,
+                            ));
+                        ExtentStoreRawRead {
+                            file,
+                            fixed_file_key,
+                            is_direct,
+                            offset,
+                            dst: &mut buffer[..read_len],
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                self.read_exact_batch_at(&mut raw_reads)
+            };
+            for ((unit_idx, buffer), io_result) in wave.into_iter().zip(io_results) {
+                let unit = &units[unit_idx];
+                if let Err(error) = io_result {
+                    unit.mark_error(completed, results, &error);
+                    continue;
                 }
-                Err(error) => {
-                    for index in &block.indices {
-                        completed[*index] = true;
-                        results[*index] = Err(error.clone());
-                    }
+                let unpack_result = match unit {
+                    PackedExtentStoreReadUnit::Span {
+                        blocks,
+                        span_start,
+                        span_end,
+                    } => self.finish_packed_block_span(
+                        reads,
+                        blocks,
+                        *span_start,
+                        *span_end,
+                        &buffer[..(*span_end - *span_start) as usize],
+                    ),
+                    PackedExtentStoreReadUnit::SingleBlock(block) => self
+                        .finish_packed_block_group(
+                            reads,
+                            &block.indices,
+                            &buffer[..block.record_len as usize],
+                        ),
+                };
+                match unpack_result {
+                    Ok(()) => unit.mark_ok(completed),
+                    Err(error) => unit.mark_error(completed, results, &error),
                 }
             }
         }
     }
 
-    fn read_packed_block_span(
+    fn read_exact_batch_at(&self, ops: &mut [ExtentStoreRawRead<'_>]) -> Vec<Result<()>> {
+        if ops.is_empty() {
+            return Vec::new();
+        }
+        match &self.io {
+            ExtentStoreIo::WorkerPair(pair) => {
+                if !iouring_reads_enabled() && ops.iter().all(|op| !op.is_direct) {
+                    if self.parallel_buffered_reads.enabled() && ops.len() >= 2 {
+                        return self.parallel_buffered_reads.read_raw_batch(ops);
+                    }
+                    return ops
+                        .iter_mut()
+                        .map(|op| read_exact_at_blocking(op.file, op.offset, op.dst))
+                        .collect();
+                }
+                let mut results = (0..ops.len()).map(|_| Ok(())).collect::<Vec<_>>();
+                let mut offsets = vec![0usize; ops.len()];
+                loop {
+                    let mut pending_indices = Vec::new();
+                    let mut submissions = Vec::new();
+                    for (index, op) in ops.iter_mut().enumerate() {
+                        if results[index].is_err() || offsets[index] >= op.dst.len() {
+                            continue;
+                        }
+                        let done = offsets[index];
+                        let remaining = (op.dst.len() - done).min(u32::MAX as usize);
+                        let buf = op.dst[done..done + remaining].as_mut_ptr();
+                        submissions.push(ExtentStoreIoSubmission {
+                            op: ExtentStoreIoOp::Read {
+                                fd: op.file.as_raw_fd(),
+                                buf,
+                                len: remaining as u32,
+                                offset: op.offset.saturating_add(done as u64),
+                                fixed_file_key: Some(op.fixed_file_key),
+                                fixed_buffer: None,
+                            },
+                            len: remaining,
+                        });
+                        pending_indices.push(index);
+                    }
+                    if submissions.is_empty() {
+                        break;
+                    }
+                    let completions = pair.read_worker.submit_batch(submissions);
+                    let mut completion_iter = completions.into_iter();
+                    for index in pending_indices {
+                        match completion_iter.next() {
+                            Some(Ok(0)) => {
+                                results[index] = Err(StoreError::NotFound(
+                                    "extent store read reached EOF".to_string(),
+                                ));
+                            }
+                            Some(Ok(read)) => {
+                                offsets[index] = offsets[index].saturating_add(read);
+                            }
+                            Some(Err(error)) => {
+                                results[index] = Err(error);
+                            }
+                            None => {
+                                results[index] = Err(StoreError::Transport(
+                                    "extent store io worker returned too few read results"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                results
+            }
+            ExtentStoreIo::Blocking(lock) => {
+                let _blocking = lock.lock();
+                ops.iter_mut()
+                    .map(|op| read_exact_at_blocking(op.file, op.offset, op.dst))
+                    .collect()
+            }
+        }
+    }
+
+    fn finish_packed_block_span(
         &self,
         reads: &mut [(usize, ReservedExtentStoreRead<'_>)],
         blocks: &[PackedExtentStoreReadBlock],
         span_start: u64,
         span_end: u64,
+        buffer: &[u8],
     ) -> Result<()> {
-        let first = &reads[blocks[0].indices[0]].1;
         let span_len = (span_end - span_start) as usize;
-        let mut buffer = self.buffer_pool.lease(span_len)?;
-        let (file, fixed_file_key) = first
-            .direct_file
-            .as_ref()
-            .filter(|_| {
-                is_aligned_u64(span_start)
-                    && is_aligned_u64(span_end - span_start)
-                    && direct_payload_io_compatible(span_start, &buffer[..span_len])
-            })
-            .map(|file| {
-                (
-                    file,
-                    ExtentStoreFixedFileKey::for_direct(first.locator.segment_id),
-                )
-            })
-            .unwrap_or((
-                &first.file,
-                ExtentStoreFixedFileKey::for_buffered(first.locator.segment_id),
-            ));
-        self.read_exact_at(file, fixed_file_key, span_start, &mut buffer[..span_len])?;
-        let buffer = &buffer[..span_len];
         let logical_reads = blocks
             .iter()
             .map(|block| block.packed_entry_count)
@@ -2995,41 +3197,16 @@ impl ExtentStoreEngine {
         Ok(())
     }
 
-    fn read_packed_block_group(
+    fn finish_packed_block_group(
         &self,
         reads: &mut [(usize, ReservedExtentStoreRead<'_>)],
         indices: &[usize],
+        buffer: &[u8],
     ) -> Result<()> {
-        let first = &reads[indices[0]].1;
-        let record_len = first.locator.record_len as usize;
-        let mut buffer = self.buffer_pool.lease(record_len)?;
-        let (file, fixed_file_key) = first
-            .direct_file
-            .as_ref()
-            .filter(|_| {
-                is_aligned_u64(first.locator.offset)
-                    && is_aligned_u64(first.locator.record_len)
-                    && direct_payload_io_compatible(first.locator.offset, &buffer[..record_len])
-            })
-            .map(|file| {
-                (
-                    file,
-                    ExtentStoreFixedFileKey::for_direct(first.locator.segment_id),
-                )
-            })
-            .unwrap_or((
-                &first.file,
-                ExtentStoreFixedFileKey::for_buffered(first.locator.segment_id),
-            ));
-        self.read_exact_at(
-            file,
-            fixed_file_key,
-            first.locator.offset,
-            &mut buffer[..record_len],
-        )?;
-        let buffer = &buffer[..record_len];
-        validate_packed_block_buffer(buffer, &first.locator)?;
-        maybe_validate_packed_block_payload(buffer, &first.locator)?;
+        let first_locator = reads[indices[0]].1.locator;
+        let record_len = first_locator.record_len as usize;
+        validate_packed_block_buffer(buffer, &first_locator)?;
+        maybe_validate_packed_block_payload(buffer, &first_locator)?;
         self.io_counters.record_coalesced_read_group(
             indices.len(),
             indices
@@ -3043,6 +3220,15 @@ impl ExtentStoreEngine {
     }
 
     fn read_batch_at(&self, reads: &mut [(usize, ReservedExtentStoreRead<'_>)]) -> Vec<Result<()>> {
+        let no_completed = vec![false; reads.len()];
+        self.read_batch_at_with_completed(reads, &no_completed)
+    }
+
+    fn read_batch_at_with_completed(
+        &self,
+        reads: &mut [(usize, ReservedExtentStoreRead<'_>)],
+        already_completed: &[bool],
+    ) -> Vec<Result<()>> {
         if !self.local_read_lanes.gds.enabled() && matches!(&self.io, ExtentStoreIo::WorkerPair(_))
         {
             if iouring_reads_enabled() {
@@ -3050,15 +3236,16 @@ impl ExtentStoreEngine {
                     ExtentStoreIo::WorkerPair(p) => &p.read_worker,
                     _ => unreachable!(),
                 };
-                let no_completed = vec![false; reads.len()];
-                return submit_read_batch_io_worker(worker, reads, &no_completed);
+                return submit_read_batch_io_worker(worker, reads, already_completed);
             }
-            return self
-                .parallel_buffered_reads
-                .read_batch(reads, &[], &self.io_counters);
+            return self.parallel_buffered_reads.read_batch(
+                reads,
+                already_completed,
+                &self.io_counters,
+            );
         }
 
-        let gds_completed = self.try_gds_reads(reads);
+        let gds_completed = self.try_gds_reads_with_completed(reads, already_completed);
         match &self.io {
             ExtentStoreIo::WorkerPair(pair) => {
                 if iouring_reads_enabled() {
@@ -3147,9 +3334,18 @@ impl ExtentStoreEngine {
         }
     }
 
-    fn try_gds_reads(&self, reads: &mut [(usize, ReservedExtentStoreRead<'_>)]) -> Vec<bool> {
-        let mut completed = vec![false; reads.len()];
+    fn try_gds_reads_with_completed(
+        &self,
+        reads: &mut [(usize, ReservedExtentStoreRead<'_>)],
+        already_completed: &[bool],
+    ) -> Vec<bool> {
+        let mut completed = (0..reads.len())
+            .map(|index| already_completed.get(index).copied().unwrap_or(false))
+            .collect::<Vec<_>>();
         for (index, (_, read)) in reads.iter_mut().enumerate() {
+            if completed[index] {
+                continue;
+            }
             match self.local_read_lanes.gds.eligible(read) {
                 Ok(()) => {
                     let value_len = read.locator.value_len as usize;
@@ -8179,5 +8375,506 @@ mod extent_store_engine_tests {
             parse_locator_hex(Some("ffffffffffffffff"), "f").unwrap(),
             u64::MAX
         );
+    }
+
+    #[test]
+    fn packed_batch_read_submits_multiple_disjoint_blocks_in_single_worker_batch() {
+        let root = test_extent_store_root("packed-batch-single-worker-submit");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 1024)
+                .expect("engine should start");
+
+        let mut locators = Vec::new();
+        let mut expected_payloads = Vec::new();
+        let spacer_payload =
+            vec![0x99u8; (EXTENT_STORE_PACKED_BLOCK_MAX_PAYLOAD_BYTES + 4096) as usize];
+
+        for group in 0..8usize {
+            let first = vec![(group as u8).wrapping_mul(17).wrapping_add(1); 1024];
+            let second = vec![(group as u8).wrapping_mul(17).wrapping_add(2); 1536];
+            let writes = [
+                ExtentStoreWrite {
+                    logical_locator: &format!("packed/group-{group}/a"),
+                    payload: first.as_slice(),
+                    checksum: None,
+                },
+                ExtentStoreWrite {
+                    logical_locator: &format!("packed/group-{group}/b"),
+                    payload: second.as_slice(),
+                    checksum: None,
+                },
+            ];
+            let group_locators = engine
+                .put_batch(&writes)
+                .into_iter()
+                .map(|result| result.expect("packed write should succeed"))
+                .collect::<Vec<_>>();
+            locators.extend(group_locators);
+            expected_payloads.push(first);
+            expected_payloads.push(second);
+            // Insert a large record between packed blocks so they cannot coalesce into one span.
+            engine
+                .put(&format!("packed/spacer-{group}"), &spacer_payload)
+                .expect("spacer write should succeed");
+        }
+
+        let mut dsts = expected_payloads
+            .iter()
+            .map(|payload| vec![0u8; payload.len()])
+            .collect::<Vec<_>>();
+        let mut reads = locators
+            .iter()
+            .zip(expected_payloads.iter())
+            .zip(dsts.iter_mut())
+            .map(|((locator, payload), dst)| ExtentStoreRead {
+                locator: locator.as_str(),
+                expected_len: payload.len() as u64,
+                dst: dst.as_mut_slice(),
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
+            })
+            .collect::<Vec<_>>();
+
+        let before = engine.io_stats();
+        let results = engine.get_batch_into(&mut reads);
+        let delta = engine.io_stats().delta_since(before);
+
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(
+                *result.as_ref().expect("packed read should succeed"),
+                Some(expected_payloads[index].len())
+            );
+            assert_eq!(dsts[index], expected_payloads[index]);
+        }
+        assert_eq!(delta.coalesced_read_groups, 8);
+        if matches!(&engine.io, ExtentStoreIo::WorkerPair(_)) && iouring_reads_enabled() {
+            assert_eq!(delta.worker_read_batches, 1);
+            assert_eq!(delta.worker_read_batch_ops, 8);
+        }
+    }
+
+    #[test]
+    fn mixed_packed_and_unpacked_batch_read_batches_fallback_reads() {
+        let root = test_extent_store_root("mixed-packed-unpacked-batch");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 1024)
+                .expect("engine should start");
+
+        let mut locators = Vec::new();
+        let mut expected_payloads = Vec::new();
+
+        let small_a = vec![0x11u8; 1024];
+        let small_b = vec![0x22u8; 1024];
+        let packed_writes = [
+            ExtentStoreWrite {
+                logical_locator: "mixed/packed/a",
+                payload: small_a.as_slice(),
+                checksum: None,
+            },
+            ExtentStoreWrite {
+                logical_locator: "mixed/packed/b",
+                payload: small_b.as_slice(),
+                checksum: None,
+            },
+        ];
+        for locator in engine.put_batch(&packed_writes) {
+            locators.push(locator.expect("packed write should succeed"));
+        }
+        expected_payloads.push(small_a);
+        expected_payloads.push(small_b);
+
+        let mut contiguous_locators = locators.clone();
+        let mut contiguous_expected = expected_payloads.clone();
+        for i in 0..8usize {
+            let payload = vec![0x40u8.wrapping_add(i as u8); 20 * 1024 + 13];
+            let locator = engine
+                .put(&format!("mixed/contiguous/{i}"), &payload)
+                .expect("contiguous large write should succeed");
+            contiguous_locators.push(locator);
+            contiguous_expected.push(payload);
+        }
+
+        let mut contiguous_dsts = contiguous_expected
+            .iter()
+            .map(|payload| vec![0u8; payload.len()])
+            .collect::<Vec<_>>();
+        let mut contiguous_reads = contiguous_locators
+            .iter()
+            .zip(contiguous_expected.iter())
+            .zip(contiguous_dsts.iter_mut())
+            .map(|((locator, payload), dst)| ExtentStoreRead {
+                locator: locator.as_str(),
+                expected_len: payload.len() as u64,
+                dst: dst.as_mut_slice(),
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
+            })
+            .collect::<Vec<_>>();
+
+        // Warm the direct-scratch fixed-buffer pool so RegisterBuffer ops do not
+        // skew steady-state worker_read_batches assertions.
+        let warmup_contiguous = engine.get_batch_into(&mut contiguous_reads);
+        for (index, result) in warmup_contiguous.iter().enumerate() {
+            assert_eq!(
+                *result
+                    .as_ref()
+                    .expect("contiguous warmup read should succeed"),
+                Some(contiguous_expected[index].len())
+            );
+        }
+        let before_contiguous = engine.io_stats();
+        let contiguous_results = engine.get_batch_into(&mut contiguous_reads);
+        let contiguous_delta = engine.io_stats().delta_since(before_contiguous);
+
+        for (index, result) in contiguous_results.iter().enumerate() {
+            assert_eq!(
+                *result
+                    .as_ref()
+                    .expect("contiguous mixed batch read should succeed"),
+                Some(contiguous_expected[index].len())
+            );
+            assert_eq!(contiguous_dsts[index], contiguous_expected[index]);
+        }
+        if matches!(&engine.io, ExtentStoreIo::WorkerPair(_)) && iouring_reads_enabled() {
+            assert_eq!(
+                contiguous_delta.worker_read_batches, 2,
+                "expected 2 worker read batches (1 packed + 1 batched fallback), got {}",
+                contiguous_delta.worker_read_batches
+            );
+            assert!(contiguous_delta.coalesced_read_groups >= 1);
+        }
+
+        // Also test disjoint unpacked reads separated by spacers so they cannot coalesce
+        // into a single span and must submit all 8 fallback ops in one worker batch.
+        let spacer = vec![0x88u8; 32 * 1024];
+        for i in 0..8usize {
+            let payload = vec![0x50u8.wrapping_add(i as u8); 80 * 1024 + 13];
+            let locator = engine
+                .put(&format!("mixed/disjoint/{i}"), &payload)
+                .expect("disjoint large write should succeed");
+            locators.push(locator);
+            expected_payloads.push(payload);
+            engine
+                .put(&format!("mixed/disjoint-spacer/{i}"), &spacer)
+                .expect("spacer write should succeed");
+        }
+
+        let mut dsts = expected_payloads
+            .iter()
+            .map(|payload| vec![0u8; payload.len()])
+            .collect::<Vec<_>>();
+        let mut reads = locators
+            .iter()
+            .zip(expected_payloads.iter())
+            .zip(dsts.iter_mut())
+            .map(|((locator, payload), dst)| ExtentStoreRead {
+                locator: locator.as_str(),
+                expected_len: payload.len() as u64,
+                dst: dst.as_mut_slice(),
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
+            })
+            .collect::<Vec<_>>();
+
+        let warmup_disjoint = engine.get_batch_into(&mut reads);
+        for (index, result) in warmup_disjoint.iter().enumerate() {
+            assert_eq!(
+                *result
+                    .as_ref()
+                    .expect("disjoint warmup read should succeed"),
+                Some(expected_payloads[index].len())
+            );
+        }
+        let before = engine.io_stats();
+        let results = engine.get_batch_into(&mut reads);
+        let delta = engine.io_stats().delta_since(before);
+
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(
+                *result.as_ref().expect("mixed batch read should succeed"),
+                Some(expected_payloads[index].len())
+            );
+            assert_eq!(dsts[index], expected_payloads[index]);
+        }
+        assert_eq!(delta.coalesced_read_groups, 1);
+        if matches!(&engine.io, ExtentStoreIo::WorkerPair(_)) && iouring_reads_enabled() {
+            assert_eq!(
+                delta.worker_read_batches, 2,
+                "expected 2 worker read batches (1 packed + 1 batched fallback), got {}",
+                delta.worker_read_batches
+            );
+            assert_eq!(delta.worker_read_batch_ops, 9);
+            assert!(
+                delta.buffered_read_ops + delta.direct_read_ops + delta.direct_scratch_read_ops
+                    >= 8
+            );
+        }
+    }
+
+    #[test]
+    fn packed_batch_read_isolates_corrupt_block_error_within_wave() {
+        let root = test_extent_store_root("packed-batch-error-isolation");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 1024)
+                .expect("engine should start");
+
+        let spacer = vec![0x7au8; (EXTENT_STORE_PACKED_BLOCK_MAX_PAYLOAD_BYTES + 4096) as usize];
+        let mut locators = Vec::new();
+        let mut expected_payloads = Vec::new();
+
+        for group in 0..3usize {
+            let first = vec![0x20u8 + group as u8; 1024];
+            let second = vec![0x30u8 + group as u8; 1024];
+            let writes = [
+                ExtentStoreWrite {
+                    logical_locator: &format!("corrupt-wave/g{group}/a"),
+                    payload: first.as_slice(),
+                    checksum: None,
+                },
+                ExtentStoreWrite {
+                    logical_locator: &format!("corrupt-wave/g{group}/b"),
+                    payload: second.as_slice(),
+                    checksum: None,
+                },
+            ];
+            for locator in engine.put_batch(&writes) {
+                locators.push(locator.expect("packed write should succeed"));
+            }
+            expected_payloads.push(first);
+            expected_payloads.push(second);
+            engine
+                .put(&format!("corrupt-wave/spacer-{group}"), &spacer)
+                .expect("spacer write should succeed");
+        }
+
+        // Corrupt the header magic of the middle packed block on disk.
+        let corrupt_locator =
+            ExtentStoreLocator::decode(&locators[2]).expect("middle locator should decode");
+        let segment_path = root
+            .path()
+            .join("segments")
+            .join(format!("{:016x}.seg", corrupt_locator.segment_id));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&segment_path)
+            .expect("segment file should open for corruption");
+        file.write_all_at(&[0xffu8; 4], corrupt_locator.offset)
+            .expect("corrupting packed header should succeed");
+        file.sync_data().expect("sync corrupt header");
+
+        let mut dsts = expected_payloads
+            .iter()
+            .map(|payload| vec![0u8; payload.len()])
+            .collect::<Vec<_>>();
+        let mut reads = locators
+            .iter()
+            .zip(expected_payloads.iter())
+            .zip(dsts.iter_mut())
+            .map(|((locator, payload), dst)| ExtentStoreRead {
+                locator: locator.as_str(),
+                expected_len: payload.len() as u64,
+                dst: dst.as_mut_slice(),
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
+            })
+            .collect::<Vec<_>>();
+
+        let results = engine.get_batch_into(&mut reads);
+        for index in [0, 1, 4, 5] {
+            assert_eq!(
+                *results[index]
+                    .as_ref()
+                    .expect("healthy packed block should succeed"),
+                Some(expected_payloads[index].len())
+            );
+            assert_eq!(dsts[index], expected_payloads[index]);
+        }
+        assert!(
+            results[2].is_err(),
+            "corrupted packed block entry 0 must fail"
+        );
+        assert!(
+            results[3].is_err(),
+            "corrupted packed block entry 1 must fail"
+        );
+    }
+
+    #[test]
+    fn packed_batch_read_handles_tight_buffer_pool_budget_across_waves() {
+        let root = test_extent_store_root("packed-batch-tight-pool");
+        let mut engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 1024)
+                .expect("engine should start");
+
+        let spacer = vec![0x55u8; (EXTENT_STORE_PACKED_BLOCK_MAX_PAYLOAD_BYTES + 4096) as usize];
+        let mut locators = Vec::new();
+        let mut expected_payloads = Vec::new();
+        let mut single_block_len = 0usize;
+
+        for group in 0..6usize {
+            let first = vec![0x60u8 + group as u8; 1024];
+            let second = vec![0x70u8 + group as u8; 1024];
+            let writes = [
+                ExtentStoreWrite {
+                    logical_locator: &format!("tight-pool/g{group}/a"),
+                    payload: first.as_slice(),
+                    checksum: None,
+                },
+                ExtentStoreWrite {
+                    logical_locator: &format!("tight-pool/g{group}/b"),
+                    payload: second.as_slice(),
+                    checksum: None,
+                },
+            ];
+            for locator in engine.put_batch(&writes) {
+                let locator = locator.expect("packed write should succeed");
+                single_block_len = single_block_len.max(
+                    ExtentStoreLocator::decode(&locator)
+                        .expect("locator should decode")
+                        .record_len as usize,
+                );
+                locators.push(locator);
+            }
+            expected_payloads.push(first);
+            expected_payloads.push(second);
+            engine
+                .put(&format!("tight-pool/spacer-{group}"), &spacer)
+                .expect("spacer write should succeed");
+        }
+
+        // Constrain the buffer pool to fit only a single packed block at a time.
+        engine.buffer_pool = std::sync::Arc::new(ExtentStoreBufferPool::new_with_max_bytes(
+            engine.io_counters.clone(),
+            single_block_len,
+        ));
+
+        let mut dsts = expected_payloads
+            .iter()
+            .map(|payload| vec![0u8; payload.len()])
+            .collect::<Vec<_>>();
+        let mut reads = locators
+            .iter()
+            .zip(expected_payloads.iter())
+            .zip(dsts.iter_mut())
+            .map(|((locator, payload), dst)| ExtentStoreRead {
+                locator: locator.as_str(),
+                expected_len: payload.len() as u64,
+                dst: dst.as_mut_slice(),
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
+            })
+            .collect::<Vec<_>>();
+
+        let results = engine.get_batch_into(&mut reads);
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(
+                *result
+                    .as_ref()
+                    .expect("tight-pool packed read should succeed across waves"),
+                Some(expected_payloads[index].len())
+            );
+            assert_eq!(dsts[index], expected_payloads[index]);
+        }
+    }
+
+    #[test]
+    fn mixed_batch_read_works_under_blocking_io_and_parallel_buffered_pool() {
+        let root = test_extent_store_root("mixed-blocking-and-parallel-pool");
+        let mut engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 1024)
+                .expect("engine should start");
+        engine.io = ExtentStoreIo::Blocking(Mutex::new(ExtentStoreBlockingIo));
+
+        let small_a = vec![0xa1u8; 1024];
+        let small_b = vec![0xb2u8; 1024];
+        let mut locators = engine
+            .put_batch(&[
+                ExtentStoreWrite {
+                    logical_locator: "blocking-mixed/packed/a",
+                    payload: small_a.as_slice(),
+                    checksum: None,
+                },
+                ExtentStoreWrite {
+                    logical_locator: "blocking-mixed/packed/b",
+                    payload: small_b.as_slice(),
+                    checksum: None,
+                },
+            ])
+            .into_iter()
+            .map(|r| r.expect("packed write should succeed"))
+            .collect::<Vec<_>>();
+        let mut expected_payloads = vec![small_a, small_b];
+        for i in 0..4usize {
+            let payload = vec![0xc0u8 + i as u8; 20 * 1024 + 7];
+            locators.push(
+                engine
+                    .put(&format!("blocking-mixed/large/{i}"), &payload)
+                    .expect("large write should succeed"),
+            );
+            expected_payloads.push(payload);
+        }
+
+        let mut dsts = expected_payloads
+            .iter()
+            .map(|payload| vec![0u8; payload.len()])
+            .collect::<Vec<_>>();
+        let mut reads = locators
+            .iter()
+            .zip(expected_payloads.iter())
+            .zip(dsts.iter_mut())
+            .map(|((locator, payload), dst)| ExtentStoreRead {
+                locator: locator.as_str(),
+                expected_len: payload.len() as u64,
+                dst: dst.as_mut_slice(),
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
+            })
+            .collect::<Vec<_>>();
+
+        let results = engine.get_batch_into(&mut reads);
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(
+                *result.as_ref().expect("blocking mixed read should succeed"),
+                Some(expected_payloads[index].len())
+            );
+            assert_eq!(dsts[index], expected_payloads[index]);
+        }
+
+        // Also exercise parallel buffered pool raw batch read directly.
+        let pool = ExtentStoreParallelBufferedReadPool {
+            workers: (0..2)
+                .map(ExtentStoreParallelBufferedReadWorker::new)
+                .collect(),
+        };
+        let mut raw_dsts = vec![vec![0u8; 20 * 1024 + 7]; 4];
+        let decoded_large = locators[2..]
+            .iter()
+            .map(|loc| ExtentStoreLocator::decode(loc).expect("decode large"))
+            .collect::<Vec<_>>();
+        let files = {
+            let inner = engine.inner.lock();
+            decoded_large
+                .iter()
+                .map(|loc| inner.segments.get(&loc.segment_id).unwrap().file.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut raw_ops = decoded_large
+            .iter()
+            .zip(files.iter())
+            .zip(raw_dsts.iter_mut())
+            .map(|((loc, file), dst)| ExtentStoreRawRead {
+                file,
+                fixed_file_key: ExtentStoreFixedFileKey::for_buffered(loc.segment_id),
+                is_direct: false,
+                offset: loc.offset + loc.value_offset,
+                dst: dst.as_mut_slice(),
+            })
+            .collect::<Vec<_>>();
+        let raw_results = pool.read_raw_batch(&mut raw_ops);
+        for (i, result) in raw_results.into_iter().enumerate() {
+            result.expect("parallel raw buffered read should succeed");
+            assert_eq!(raw_dsts[i], expected_payloads[2 + i]);
+        }
     }
 }

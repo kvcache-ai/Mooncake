@@ -607,7 +607,7 @@ impl ExtentStoreParallelBufferedReadPool {
         Self { workers }
     }
 
-    fn enabled(&self) -> bool {
+    pub(super) fn enabled(&self) -> bool {
         !self.workers.is_empty()
     }
 
@@ -617,8 +617,68 @@ impl ExtentStoreParallelBufferedReadPool {
         completed: &[bool],
         counters: &ExtentStoreIoCounters,
     ) -> Vec<Result<()>> {
-        if !self.enabled() || reads.len() < 2 {
+        let pending_indices = (0..reads.len())
+            .filter(|index| !completed.get(*index).copied().unwrap_or(false))
+            .collect::<Vec<_>>();
+        if !self.enabled() || pending_indices.len() < 2 {
             return read_buffered_batch_blocking_serial(reads, completed, counters);
+        }
+
+        let chunk_size = pending_indices.len().div_ceil(self.workers.len()).max(1);
+        let mut receivers = Vec::new();
+        for (worker, chunk) in self.workers.iter().zip(pending_indices.chunks(chunk_size)) {
+            let mut worker_reads = Vec::with_capacity(chunk.len());
+            for &index in chunk {
+                let read = &mut reads[index].1;
+                let len = read.locator.value_len as usize;
+                counters.record_buffered_read(len);
+                worker_reads.push(ExtentStoreParallelBufferedRead {
+                    file: read.file.clone(),
+                    offset: read.locator.offset + read.locator.value_offset,
+                    dst: read.dst[..len].as_mut_ptr(),
+                    len,
+                });
+            }
+            let (tx, rx) = extent_store_channel();
+            let completion = match worker.submit(ExtentStoreParallelBufferedReadRequest {
+                reads: worker_reads,
+                completion: tx,
+            }) {
+                Ok(()) => Ok(rx),
+                Err(error) => Err(error),
+            };
+            receivers.push((chunk, completion));
+        }
+
+        let mut results = (0..reads.len()).map(|_| Ok(())).collect::<Vec<_>>();
+        for (chunk, completion) in receivers {
+            let mut worker_results = match completion {
+                Ok(rx) => match rx.recv() {
+                    Ok(results) => results.into_iter(),
+                    Err(error) => vec![Err(StoreError::Transport(format!(
+                        "parallel buffered read worker completion channel closed: {error}"
+                    )))]
+                    .into_iter(),
+                },
+                Err(error) => vec![Err(error)].into_iter(),
+            };
+            for &index in chunk {
+                results[index] = worker_results.next().unwrap_or_else(|| {
+                    Err(StoreError::InvalidState(
+                        "parallel buffered read worker returned too few results".to_string(),
+                    ))
+                });
+            }
+        }
+        results
+    }
+
+    pub(super) fn read_raw_batch(&self, reads: &mut [ExtentStoreRawRead<'_>]) -> Vec<Result<()>> {
+        if !self.enabled() || reads.len() < 2 {
+            return reads
+                .iter_mut()
+                .map(|read| read_exact_at_blocking(read.file, read.offset, read.dst))
+                .collect();
         }
 
         let chunk_size = reads.len().div_ceil(self.workers.len()).max(1);
@@ -629,66 +689,44 @@ impl ExtentStoreParallelBufferedReadPool {
                 break;
             }
             let end = (start + chunk_size).min(reads.len());
-            let mut worker_reads = Vec::with_capacity(end - start);
-            let mut completed_in_chunk = Vec::with_capacity(end - start);
-            for (index, (_, read)) in reads.iter_mut().enumerate().take(end).skip(start) {
-                let is_completed = completed.get(index).copied().unwrap_or(false);
-                completed_in_chunk.push(is_completed);
-                if is_completed {
-                    continue;
-                }
-                let len = read.locator.value_len as usize;
-                counters.record_buffered_read(len);
-                worker_reads.push(ExtentStoreParallelBufferedRead {
+            let worker_reads = reads[start..end]
+                .iter_mut()
+                .map(|read| ExtentStoreParallelBufferedRead {
                     file: read.file.clone(),
-                    offset: read.locator.offset + read.locator.value_offset,
-                    dst: read.dst[..len].as_mut_ptr(),
-                    len,
-                });
-            }
-            if worker_reads.is_empty() {
-                receivers.push((completed_in_chunk, Ok(None)));
-                continue;
-            }
+                    offset: read.offset,
+                    dst: read.dst.as_mut_ptr(),
+                    len: read.dst.len(),
+                })
+                .collect::<Vec<_>>();
             let (tx, rx) = extent_store_channel();
             let completion = match worker.submit(ExtentStoreParallelBufferedReadRequest {
                 reads: worker_reads,
                 completion: tx,
             }) {
-                Ok(()) => Ok(Some(rx)),
+                Ok(()) => Ok(rx),
                 Err(error) => Err(error),
             };
-            receivers.push((completed_in_chunk, completion));
+            receivers.push((end - start, completion));
         }
 
         let mut results = Vec::with_capacity(reads.len());
-        for (completed_in_chunk, completion) in receivers {
+        for (expected_len, completion) in receivers {
             let mut worker_results = match completion {
-                Ok(Some(rx)) => match rx.recv() {
+                Ok(rx) => match rx.recv() {
                     Ok(results) => results.into_iter(),
                     Err(error) => vec![Err(StoreError::Transport(format!(
                         "parallel buffered read worker completion channel closed: {error}"
                     )))]
                     .into_iter(),
                 },
-                Ok(None) => Vec::new().into_iter(),
                 Err(error) => vec![Err(error)].into_iter(),
             };
-            for completed in completed_in_chunk {
-                if completed {
-                    results.push(Ok(()));
-                } else {
-                    results.push(worker_results.next().unwrap_or_else(|| {
-                        Err(StoreError::InvalidState(
-                            "parallel buffered read worker returned too few results".to_string(),
-                        ))
-                    }));
-                }
-            }
-            if worker_results.next().is_some() {
-                results.push(Err(StoreError::InvalidState(
-                    "parallel buffered read worker returned too many results".to_string(),
-                )));
+            for _ in 0..expected_len {
+                results.push(worker_results.next().unwrap_or_else(|| {
+                    Err(StoreError::InvalidState(
+                        "parallel buffered read worker returned too few results".to_string(),
+                    ))
+                }));
             }
         }
         results
@@ -696,7 +734,7 @@ impl ExtentStoreParallelBufferedReadPool {
 }
 
 impl ExtentStoreParallelBufferedReadWorker {
-    fn new(index: usize) -> Self {
+    pub(super) fn new(index: usize) -> Self {
         let queue = std::sync::Arc::new(ExtentStoreParallelBufferedReadQueue {
             state: Mutex::new(ExtentStoreParallelBufferedReadState::default()),
             changed: Condvar::new(),
@@ -847,7 +885,7 @@ impl ExtentStoreIoWorker {
         Ok(())
     }
 
-    fn submit_batch(&self, entries: Vec<ExtentStoreIoSubmission>) -> Vec<Result<usize>> {
+    pub(super) fn submit_batch(&self, entries: Vec<ExtentStoreIoSubmission>) -> Vec<Result<usize>> {
         if entries.is_empty() {
             return Vec::new();
         }
@@ -1207,7 +1245,7 @@ fn direct_scratch_max_read_len() -> u64 {
     })
 }
 
-fn read_pipeline_max_inflight_ops() -> usize {
+pub(super) fn read_pipeline_max_inflight_ops() -> usize {
     static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
         env_u64(
@@ -2312,14 +2350,25 @@ pub(super) fn submit_read_batch_io_worker(
             &mut batch_entries,
             &mut entries,
         );
+        let mut covered_in_batch = vec![false; reads.len()];
+        for entry in &batch_entries {
+            match entry {
+                ExtentStoreReadBatchEntry::Single { index } => {
+                    covered_in_batch[*index] = true;
+                }
+                ExtentStoreReadBatchEntry::Coalesced { group } => {
+                    for &index in &group.indices {
+                        covered_in_batch[index] = true;
+                    }
+                }
+            }
+        }
         let mut staged_bytes = entries.iter().map(|entry| entry.len).sum::<usize>();
         for index in 0..reads.len() {
             if completed.get(index).copied().unwrap_or(false)
                 || results[index].is_err()
                 || read_offsets[index] >= reads[index].1.locator.value_len as usize
-                || batch_entries
-                    .iter()
-                    .any(|entry| read_batch_entry_contains(entry, index))
+                || covered_in_batch[index]
             {
                 continue;
             }
@@ -2501,13 +2550,6 @@ pub(super) fn packed_block_entry_count(
         .value_offset
         .checked_sub(EXTENT_STORE_HEADER_LEN as u64)?;
     Some((index_bytes / EXTENT_STORE_PACKED_ENTRY_INDEX_LEN) as usize)
-}
-
-fn read_batch_entry_contains(entry: &ExtentStoreReadBatchEntry, index: usize) -> bool {
-    match entry {
-        ExtentStoreReadBatchEntry::Single { index: entry_index } => *entry_index == index,
-        ExtentStoreReadBatchEntry::Coalesced { group } => group.indices.contains(&index),
-    }
 }
 
 fn generic_span_reads_enabled() -> bool {
@@ -3627,7 +3669,7 @@ impl ExtentStoreIoWorkerPool {
         Ok(())
     }
 
-    fn submit_batch(&self, entries: Vec<ExtentStoreIoSubmission>) -> Vec<Result<usize>> {
+    pub(super) fn submit_batch(&self, entries: Vec<ExtentStoreIoSubmission>) -> Vec<Result<usize>> {
         if entries.is_empty() {
             return Vec::new();
         }
@@ -3857,7 +3899,7 @@ impl ExtentStoreReadWorker {
         }
     }
 
-    fn submit_batch(&self, entries: Vec<ExtentStoreIoSubmission>) -> Vec<Result<usize>> {
+    pub(super) fn submit_batch(&self, entries: Vec<ExtentStoreIoSubmission>) -> Vec<Result<usize>> {
         match self {
             Self::Single(w) => w.submit_batch(entries),
             Self::Pool(p) => p.submit_batch(entries),
