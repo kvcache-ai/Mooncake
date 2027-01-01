@@ -724,6 +724,17 @@ class Client {
         const std::vector<std::string>& keys,
         const GrantLeasePolicy& policy = {});
 
+    // See MasterService for both.
+    tl::expected<void, ErrorCode> CommitPrefixSnapshot(
+        const PrefixSnapshot& snapshot) {
+        return master_client_.CommitPrefixSnapshot(snapshot);
+    }
+    tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(const std::string& ids,
+                                                         uint32_t id_size,
+                                                         bool lease) {
+        return master_client_.MatchPrefixSnapshot(ids, id_size, lease);
+    }
+
     /**
      * @brief Create a copy task to copy an object's replicas to target segments
      * @param key Object key

@@ -1911,6 +1911,133 @@ compatibility. `is_exist()`, `batch_is_exist()`, and `probe_key()` are unchanged
 
 ---
 
+#### commit_prefix_snapshot()
+Tell the master which stored objects make up a *prefix snapshot*: a point of a
+prefix that a request can resume from. Needed for models that keep more than KV,
+such as recurrent states or attention windows. `match_prefix_snapshot()` then
+finds the deepest such point in one request.
+
+Put all objects of a snapshot first, from every rank, then commit it once from
+any client of the tenant. The dummy client does not support prefix snapshots.
+
+A match returns a position, not key names. Name objects so that a caller can
+work the names out from the prefix alone.
+
+```python
+def commit_prefix_snapshot(
+    self, id: str, parent: str, keys: List[str], state_keys: List[str]
+) -> int
+```
+
+**Parameters:**
+- `id` (str): Name of the snapshot, chosen by the caller. Two snapshots whose
+  objects cannot be used for each other, for example of two models or layouts,
+  need different ids. Committing an id again, for example after lost objects
+  were stored anew, keeps its first `parent` and `keys` and takes the new
+  `state_keys`. The `parent` and `keys` sent are only checked. They may
+  split the prefix differently, but the KV objects from the root to this point
+  must be the same ones.
+- `parent` (str): Id of the snapshot before it on the same prefix, `""` for a
+  root. Commit it first.
+- `keys`: What a resume here and at every later snapshot of the chain loads:
+  the KV objects added since the parent, or all from the start for a root.
+- `state_keys`: What a resume loads for this point alone, such as recurrent
+  states or an attention window. Snapshots may share these. An object belongs
+  in `keys` or in `state_keys` for all snapshots, not in both. This is not
+  checked; an object in both may be evicted while the chain still needs it.
+  Do not put state objects in a group, which has an eviction order of its own.
+
+**Returns:**
+- `int`: The snapshot is committed as a whole or not at all, and committing the
+  same one again is always safe.
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `0` | Committed | |
+| `-704` (`OBJECT_NOT_FOUND`) | An object of the snapshot or KV of the parent's chain is not in the store, or the parent is not committed | Repair it as below if the objects are at hand, else skip it |
+| `-600` (`INVALID_PARAMS`) | No id, no objects, or a client that is not set up | Fix the call |
+| `-1010` (`UNAVAILABLE_IN_CURRENT_STATUS`) | The master took over the objects of a failed one, but not its snapshots. There are none until a master starts without objects | Go on without snapshots |
+| other negative | The request failed; the snapshot may or may not be committed | Commit again later |
+
+Once a snapshot has exactly one follower, a chat has moved on, and the store
+evicts its `state_keys` first, except those that another snapshot still needs.
+This includes the end of a shared prompt until a second request commits a
+follower of its own. A lease still protects such states, and storing them with a
+soft pin keeps them longer.
+
+A commit protects nothing from eviction: its objects can be evicted right after
+it, or while it runs, so `0` does not promise a later match. To protect what a
+request is about to load, match with `lease=True`.
+Keep `default_kv_lease_ttl` well below the time in which the store replaces its
+content. A longer lease leaves too little to evict, and fewer matches are found.
+
+A failed commit loses nothing but this resume point. The store may drop objects
+and snapshots at any time, and a restarted master knows no snapshots, so do not
+rely on a record of past commits. To commit or repair the snapshot of candidate
+`i`:
+
+1. `n = match_prefix_snapshot(ids of candidates 0 to i-1, id_size, lease=False)`.
+   If `n` is negative, do as in the table above. For `i` = 0, `n` is 0.
+2. The parent is candidate `n - 1`, or `""` if `n` is 0. `keys` is all KV after
+   the parent up to `i`.
+3. Put those of `keys` and `state_keys` that are missing (`batch_is_exist()`),
+   then commit. On another `-704`, start again or give up.
+
+A snapshot with a missing object is not matched. It may match again once the
+object is back, but the master may also have dropped it, so commit again.
+
+---
+
+#### match_prefix_snapshot()
+Find the deepest snapshot a request can resume from, in one request to the
+master.
+
+```python
+def match_prefix_snapshot(
+    self, ids: str, id_size: int, lease: bool = True
+) -> int
+```
+
+**Parameters:**
+- `ids` (str): Candidate ids of one prefix, `id_size` bytes each, concatenated
+  from shallow to deep. Ids that were never committed are fine. Encode binary
+  digests as text, for example in hex. Leave out candidates whose KV you already
+  have; the KV before the one found must still be in the store.
+- `id_size` (int): Size of one id in bytes, the same as when it was committed.
+  An id of another size is not found, which is no error.
+- `lease` (bool): Protect the required KV and the states of the snapshot found
+  from eviction for the master's `default_kv_lease_ttl`. If objects of deeper
+  candidates are missing, some of the KV before them is leased too. Pass `False`
+  only to look. A later get can still miss, for example after the lease; treat
+  that as any other miss.
+
+**Returns:**
+- `int`: `n > 0`: resume at candidate `n - 1`. Load the `keys` of its chain and
+  its `state_keys`. `0`: there is none to resume from.
+- A negative number is always an error and says nothing about the store: `-600`
+  if `id_size` is 0, `ids` is not a multiple of it or the client is not set up;
+  another code if the request failed, also with a master that does not know this
+  call, or one that took over the objects of a failed master but not its
+  snapshots. Ask for each key then.
+
+**Example:**
+```python
+# Turn 1 ends at id "a", turn 2 of the same chat at id "b".
+store.put_batch(["kv1", "state1"], [kv1, state1])
+store.put_batch(["kv2", "state2"], [kv2, state2])
+store.commit_prefix_snapshot("a", "", ["kv1"], ["state1"])
+store.commit_prefix_snapshot("b", "a", ["kv2"], ["state2"])
+n = store.match_prefix_snapshot("abc", 1)
+if n < 0:
+    ...  # failed: ask for each key instead
+elif n == 0:
+    ...  # nothing to resume from
+else:
+    ...  # n == 2: resume at "b" with kv1, kv2 and state2
+```
+
+---
+
 #### create_key_prober()
 Prepare existence checks for keys built from block hashes, such as the
 per-block keys of a prefix-cache lookup. The keys are built in C++ with the

@@ -478,6 +478,10 @@ class RealClient : public PyClient {
     std::vector<int> batchProbeKey(const std::vector<std::string> &keys,
                                    const GrantLeasePolicy &policy = {});
 
+    int commitPrefixSnapshot(const PrefixSnapshot &snapshot) override;
+    int matchPrefixSnapshot(const std::string &ids, uint32_t id_size,
+                            bool lease) override;
+
     /**
      * @brief isExist / batchIsExist with options. With
      * ExistOptions.prefetch_to_memory and enable_ssd_prefetch configured,

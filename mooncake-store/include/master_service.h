@@ -346,6 +346,33 @@ class MasterService {
         const TenantId& tenant_id);
 
     /**
+     * @brief Commit a prefix snapshot after its parent, all or nothing.
+     *        Committing an id again keeps its parent and `keys`, and takes
+     *        the new states.
+     * @return OBJECT_NOT_FOUND if one of its objects, its parent or KV of the
+     *         parent's chain is not readable. INVALID_PARAMS without an id or
+     *         without objects.
+     *         UNAVAILABLE_IN_CURRENT_STATUS from a master promoted with the
+     *         objects of a standby, as for a match.
+     */
+    tl::expected<void, ErrorCode> CommitPrefixSnapshot(
+        const PrefixSnapshot& snapshot, const TenantId& tenant_id);
+
+    /**
+     * @brief The deepest snapshot a request can resume from.
+     * @param ids Candidate ids of `id_size` bytes, packed shallow to deep.
+     * @param lease Lease the objects a resume loads: the chain's KV and the
+     *        states of the snapshot found. KV up to a gap in a deeper chain
+     *        is leased too.
+     * @return How many of the first candidates end with that snapshot; 0 if
+     *         there is none. INVALID_PARAMS if `ids` is not made of ids of
+     *         `id_size` bytes, UNAVAILABLE_IN_CURRENT_STATUS as for a commit.
+     */
+    tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(
+        std::string_view ids, size_t id_size, bool lease,
+        const TenantId& tenant_id);
+
+    /**
      * @brief Fetch all keys for a single tenant.
      * @return ErrorCode::OK if exists
      */
@@ -1407,6 +1434,9 @@ class MasterService {
     // Restore: lets the namespace policy rebuild what it derives from the
     // restored metadata.
     void NotifyPolicyRestored();
+    // Whether objects came from a standby, which has no prefix snapshots. Both
+    // calls fail then, so that callers ask for keys. Set before Start().
+    bool snapshots_lost_{false};
     // A segment came or went: lets the namespace policy re-derive what it
     // carves from the allocatable memory.
     void NotifyPolicyCapacityChanged();
@@ -2166,6 +2196,17 @@ class MasterService {
                            lease_deadline) const;
     std::optional<std::chrono::system_clock::time_point> MakeReadLeaseDeadline(
         bool grant_lease) const;
+    // Whether all of `keys` are readable; extends the leases of those that are
+    // to `lease_deadline` when set.
+    bool ReadAll(const metadata::Namespace& ns,
+                 const std::vector<std::string>& keys,
+                 std::optional<std::chrono::system_clock::time_point>
+                     lease_deadline = std::nullopt) const;
+    // Tells the eviction policy what changed in the tree, and ranks the states
+    // of the changed snapshots. Every change of the tree comes through here.
+    void ApplySnapshotChanges(
+        metadata::Namespace& ns,
+        const std::vector<metadata::PrefixSnapshotChange>& changes);
     // A client read of an object: its readable replicas, after the read's
     // effects on it (the read lease, the DFS LRU, hit metrics). What is left
     // for when no key is held goes to `follow_ups`.

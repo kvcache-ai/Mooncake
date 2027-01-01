@@ -372,6 +372,7 @@ add_store_test(group_index_test group_index_test.cpp)
 add_store_test(metadata_namespace_test metadata_namespace_test.cpp)
 add_store_test(metadata_namespace_table_test metadata_namespace_table_test.cpp)
 add_store_test(eviction_index_test eviction_index_test.cpp)
+add_store_test(prefix_snapshot_test prefix_snapshot_test.cpp)
 # These tests exercise metadata and the evictor without a transport runtime.
 add_executable(parallel_eviction_test parallel_eviction_test.cpp)
 target_link_libraries(

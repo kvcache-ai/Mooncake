@@ -585,6 +585,14 @@ class PyClient {
     virtual std::vector<int> batchProbeKey(
         const std::vector<std::string> &keys,
         const GrantLeasePolicy &policy = {}) = 0;
+
+    // See MasterService for both; negative only for an error.
+    virtual int commitPrefixSnapshot(const PrefixSnapshot &) {
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
+    virtual int matchPrefixSnapshot(const std::string &, uint32_t, bool) {
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
     virtual WeightRpcResult<WeightRevisionMetadata> begin_weight_import(
         const BeginWeightImportRequest &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);

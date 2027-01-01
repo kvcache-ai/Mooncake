@@ -66,6 +66,14 @@ class WrappedMasterService {
         const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
         const std::string& tenant_id = "default");
 
+    tl::expected<void, ErrorCode> CommitPrefixSnapshot(
+        const PrefixSnapshot& snapshot,
+        const std::string& tenant_id = "default");
+
+    tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(
+        const std::string& ids, uint32_t id_size, bool lease,
+        const std::string& tenant_id = "default");
+
     tl::expected<
         std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
         ErrorCode>

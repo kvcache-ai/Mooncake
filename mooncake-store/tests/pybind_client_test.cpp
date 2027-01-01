@@ -1829,6 +1829,29 @@ TEST_F(RealClientTest, XpuDeviceBufferPutGetRoundTrips) {
 }
 #endif
 
+TEST_F(RealClientTest, PrefixSnapshotsThroughTheMaster) {
+    StartMasterAndSetupClient();
+    ASSERT_FALSE(HasFatalFailure());
+    const std::string value(1024, 'x');
+    for (const char* key : {"kv1", "state1", "kv2", "state2"}) {
+        ASSERT_EQ(py_client_->put(key, std::span<const char>(value)), 0);
+    }
+    EXPECT_EQ(py_client_->commitPrefixSnapshot({"a", "", {"kv1"}, {"state1"}}),
+              0);
+    EXPECT_EQ(py_client_->commitPrefixSnapshot({"b", "a", {"kv2"}, {"state2"}}),
+              0);
+    EXPECT_EQ(py_client_->commitPrefixSnapshot({"c", "b", {"kv3"}, {"state3"}}),
+              toInt(ErrorCode::OBJECT_NOT_FOUND));
+    EXPECT_EQ(py_client_->matchPrefixSnapshot("abc", 1, false), 2);
+    EXPECT_EQ(py_client_->matchPrefixSnapshot("xyz", 1, false), 0);
+    EXPECT_EQ(py_client_->matchPrefixSnapshot("abc", 2, false),
+              toInt(ErrorCode::INVALID_PARAMS));
+    ASSERT_EQ(py_client_->remove("state2"), 0);
+    EXPECT_EQ(py_client_->matchPrefixSnapshot("abc", 1, false), 1);
+    EXPECT_EQ(py_client_->matchPrefixSnapshot("a", 1, true), 1);
+    EXPECT_EQ(py_client_->remove("state1"), toInt(ErrorCode::OBJECT_HAS_LEASE));
+}
+
 TEST_F(RealClientTest, AllocateAndMountSegmentAlignsAndUnmounts) {
     StartMasterAndSetupClient();
 
