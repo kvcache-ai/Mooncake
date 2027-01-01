@@ -120,6 +120,9 @@ add_store_test(local_shm_conflict_test local_shm_conflict_test.cpp)
 add_store_test(ranged_disk_lease_test ranged_disk_lease_test.cpp)
 add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
 add_store_test(egm_store_pool_test egm_store_pool_test.cpp)
+set_tests_properties(
+  egm_store_pool_test
+  PROPERTIES ENVIRONMENT "MC_USE_TENT=0;MOONCAKE_STORE_CHECKSUM=0" TIMEOUT 60)
 add_store_test(client_liveness_test client_liveness_test.cpp)
 add_store_test(client_session_registry_test client_session_registry_test.cpp)
 add_store_test(client_session_expiry_test client_session_expiry_test.cpp)
@@ -158,6 +161,14 @@ add_store_test(piece_put_master_test piece_put_master_test.cpp)
 add_store_test(piece_put_integration_test piece_put_integration_test.cpp)
 add_store_test(master_service_restore_lifecycle_test
                master_service_restore_lifecycle_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_libraries(master_service_restore_lifecycle_test
+                        PRIVATE ${CMAKE_DL_LIBS})
+endif()
+if(ENABLE_KV_EVENTS)
+  target_compile_definitions(master_service_restore_lifecycle_test
+                             PRIVATE MOONCAKE_ENABLE_KV_EVENTS=1)
+endif()
 add_store_test(master_service_probe_policy_test
                master_service_probe_policy_test.cpp)
 add_store_test(master_service_weight_management_test
@@ -295,7 +306,7 @@ add_store_test(nof_page_registry_test nof_page_registry_test.cpp)
 add_store_test(nof_probe_context_pool_test nof_probe_context_pool_test.cpp)
 if(USE_TENT)
   target_compile_definitions(transfer_task_test PRIVATE USE_TENT)
-  target_link_libraries(transfer_task_test PRIVATE tent)
+  target_link_libraries(transfer_task_test PRIVATE tent_interface)
   add_test(
     NAME transfer_task_tent_completion_test
     COMMAND transfer_task_test
@@ -420,7 +431,7 @@ endif()
 # the general Store integration and hugepage regression suites.
 if(USE_TENT AND USE_UB_MOCK)
   add_store_test(store_tent_ub_mock_test store_tent_ub_mock_test.cpp)
-  target_link_libraries(store_tent_ub_mock_test PRIVATE tent)
+  target_link_libraries(store_tent_ub_mock_test PRIVATE tent_interface)
   target_include_directories(
     store_tent_ub_mock_test
     PRIVATE
@@ -546,6 +557,8 @@ else()
 endif()
 add_store_test(mutex_test mutex_test.cpp)
 add_store_test(file_storage_test file_storage_test.cpp)
+add_store_test(offload_read_executor_config_test
+               offload_read_executor_config_test.cpp)
 add_store_test(file_storage_config_test file_storage_config_test.cpp)
 add_store_test(fileread_worker_pool_test fileread_worker_pool_test.cpp
                fileread_worker_pool_config_test.cpp)
@@ -588,6 +601,12 @@ add_test(
   NAME kv_cache_kind_cli_test
   COMMAND
     ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/kv_cache_kind_cli_test.py
+    $<TARGET_FILE:mooncake_master>)
+add_test(
+  NAME prefix_eviction_cli_test
+  COMMAND
+    ${PYTHON_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/prefix_eviction_cli_test.py
     $<TARGET_FILE:mooncake_master>)
 add_subdirectory(e2e)
 
@@ -700,6 +719,14 @@ add_ha_test(batch_oplog_pruning_worker_test
             ha/oplog/batch_oplog_pruning_worker_test.cpp)
 add_ha_test(ordered_oplog_writer_test ha/oplog/ordered_oplog_writer_test.cpp)
 add_ha_test(ha_journal_test ha/oplog/ha_journal_test.cpp)
+# SimpleExecutor owns a SimpleIOExecutor whose inline members call libaio when
+# <libaio.h> is available at compile time. Link aio whenever the library can be
+# located rather than relying on it being in the linker's default search path.
+find_library(MOONCAKE_AIO_LIBRARY NAMES aio)
+if(MOONCAKE_AIO_LIBRARY)
+  target_link_libraries(ordered_oplog_writer_test
+                        PRIVATE ${MOONCAKE_AIO_LIBRARY})
+endif()
 if(MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(ha_metric_manager_test
                              PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)

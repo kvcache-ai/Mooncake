@@ -73,9 +73,14 @@ struct ConfigDiagnostic {
 class LifecycleConfigView {
    public:
     template <typename T>
+    std::optional<T> tryGet(const std::string& key_path) const {
+        if (!canRead(key_path)) return std::nullopt;
+        return values_->tryGet<T>(key_path);
+    }
+
+    template <typename T>
     T get(const std::string& key_path, const T& default_value) const {
-        if (!canRead(key_path)) return default_value;
-        return values_->get<T>(key_path, default_value);
+        return tryGet<T>(key_path).value_or(default_value);
     }
 
     std::string get(const std::string& key_path,
@@ -145,6 +150,9 @@ struct TentConfigBundle {
 // This deliberately does not load files or environment variables, preserving
 // the precedence rules of the caller that produced effective_config.
 TentConfigBundle buildTentConfigBundle(const Config& effective_config,
+                                       uint64_t generation = 0);
+TentConfigBundle buildTentConfigBundle(const Config& effective_config,
+                                       ConfigResolver& resolver,
                                        uint64_t generation = 0);
 
 }  // namespace tent

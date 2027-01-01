@@ -703,6 +703,13 @@ TEST_F(RdmaEndPointStateTest, StaleReadyAckWithDifferentPeerQpDoesNotReset) {
     EXPECT_TRUE(endpoint_->connected());
     EXPECT_FALSE(endpoint_->readyToSend());
     EXPECT_TRUE(endpoint_->readyAckTimedOut());
+
+    // So is one for destroyed QPs that had the same numbers.
+    peer_desc.qp_num = {11, 22};
+    peer_desc.qp_generation = 1;
+    EXPECT_EQ(ERR_REJECT_HANDSHAKE,
+              endpoint_->setupConnectionsByPassive(peer_desc, local_desc));
+    EXPECT_FALSE(endpoint_->readyToSend());
 }
 
 TEST_F(RdmaEndPointStateTest,
@@ -964,6 +971,89 @@ TEST(RdmaEndpointLifecycleGateTest,
 
     WorkerPoolTestPeer::clearQueuedSlices(*peer_a.worker_pool);
     WorkerPoolTestPeer::clearQueuedSlices(*peer_b.worker_pool);
+}
+
+// A NIC hands out the numbers of destroyed QPs again, so a peer can have the
+// same QP numbers after a restart. Endpoints without QPs reproduce that, since
+// their lists of QP numbers are always equal.
+class PeerRestartTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        old_num_qp_per_ep_ = globalConfig().num_qp_per_ep;
+        globalConfig().num_qp_per_ep = 0;
+        auto barrier = std::make_shared<InProcessRdmaTransport::Barrier>();
+        barrier->released = true;
+        initFakePeer(local, "local:10000", "mlx5_0", barrier);
+        // The two processes of the peer have the same server name and NIC.
+        initFakePeer(peer, "peer:10000", "mlx5_0", barrier);
+        initFakePeer(restarted_peer, "peer:10000", "mlx5_0", barrier);
+    }
+    void TearDown() override {
+        globalConfig().num_qp_per_ep = old_num_qp_per_ep_;
+    }
+
+    static std::shared_ptr<RdmaEndPoint> endpoint(FakeRdmaPeer &from,
+                                                  FakeRdmaPeer &to) {
+        return from.context->endpoint(
+            MakeNicPath(to.server_name, to.device_name));
+    }
+    // `from` sends a handshake to `to`, even if it is connected already.
+    static int handshake(FakeRdmaPeer &from, FakeRdmaPeer &to) {
+        from.transport->peer_ = to.transport.get();
+        auto sender = endpoint(from, to);
+        RdmaEndPointTestPeer::setStatus(*sender, RdmaEndPoint::UNCONNECTED);
+        return sender->setupConnectionsByActive();
+    }
+    // Only the handshake of the new process replaces the connection.
+    void expectReplacedByRestartOnly() {
+        auto connected = endpoint(local, peer);
+        ASSERT_TRUE(connected->readyToSend());
+        ASSERT_EQ(handshake(peer, local), 0);
+        EXPECT_EQ(endpoint(local, peer).get(), connected.get());
+
+        ASSERT_EQ(handshake(restarted_peer, local), 0);
+        EXPECT_TRUE(connected->retired());
+        EXPECT_NE(endpoint(local, peer).get(), connected.get());
+        EXPECT_TRUE(endpoint(local, peer)->readyToSend());
+    }
+
+    FakeRdmaPeer local, peer, restarted_peer;
+    size_t old_num_qp_per_ep_ = 0;
+};
+
+TEST_F(PeerRestartTest, ReplacesConnectionOpenedByPeer) {
+    ASSERT_EQ(handshake(peer, local), 0);
+    expectReplacedByRestartOnly();
+}
+
+TEST_F(PeerRestartTest, ReplacesConnectionOpenedLocally) {
+    ASSERT_EQ(handshake(local, peer), 0);
+    expectReplacedByRestartOnly();
+}
+
+// The peer connects to us and restarts while our own handshake is in flight, so
+// the new process answers it.
+TEST_F(PeerRestartTest, ReplyFromNewProcessRetiresConnectionToOldOne) {
+    auto barrier = std::make_shared<InProcessRdmaTransport::Barrier>();
+    local.transport->barrier_ = barrier;
+    auto result = std::async(std::launch::async,
+                             [&] { return handshake(local, restarted_peer); });
+    {
+        std::unique_lock<std::mutex> lock(barrier->mutex);
+        ASSERT_TRUE(barrier->cv.wait_for(lock, std::chrono::seconds(5), [&] {
+            return barrier->arrivals == 1;
+        }));
+    }
+    EXPECT_EQ(handshake(peer, local), 0);
+    auto connected = endpoint(local, peer);
+    EXPECT_TRUE(connected->readyToSend());
+    {
+        std::lock_guard<std::mutex> lock(barrier->mutex);
+        barrier->released = true;
+    }
+    barrier->cv.notify_all();
+    EXPECT_EQ(result.get(), ERR_ENDPOINT);
+    EXPECT_TRUE(connected->retired());
 }
 
 TEST(RdmaEndpointLifecycleGateTest, PendingHandshakeAllowsPostingAndCqPolling) {

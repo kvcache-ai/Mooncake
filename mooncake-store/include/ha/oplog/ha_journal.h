@@ -83,30 +83,38 @@ class HaJournal {
     ~HaJournal();
 
     bool IsEnabled() const noexcept { return config_.enabled; }
+    // A writer is installed, possibly awaiting Start() on a private Master.
     bool IsActive() const noexcept {
         return config_.enabled && ordered_oplog_writer_ != nullptr;
     }
 
-    // Initializes the HA KV backend and batch OpLog writer.
+    // Prepare fences the producer and installs the writer without starting
+    // threads. Call before publishing the journal to concurrent users.
     // - When `backend == nullptr`: builds from config_ (no-op returning OK when
     //   disabled or when cluster_id / ha_backend_connstring is empty).
     // - When `backend != nullptr`: uses the injected backend; requires
     //   config_.enabled == true and single-init (returns
     //   UNAVAILABLE_IN_CURRENT_STATUS if already initialized).
     // Producer-view fencing is enabled whenever config_.view_version > 0.
+    ErrorCode Prepare(std::shared_ptr<HaKvBackend> backend = nullptr);
+    // Idempotent across durable restore repair and normal startup.
+    ErrorCode Start();
+    // Existing direct journal users prepare and start in one call.
     ErrorCode Initialize(std::shared_ptr<HaKvBackend> backend = nullptr);
 
     // Late binding for MasterServiceSupervisor. Caches the callback if called
-    // before Initialize() and applies it once the writer is created. Can be
-    // folded into Initialize()/Start() once Construct -> Start is split.
+    // before Prepare() and applies it once the writer is created.
     void SetTerminalCallback(TerminalCallback callback);
 
     ErrorCode StartPruning(uint64_t chunk_batch_count,
                            uint64_t max_batches_per_second);
 
-    // Stage-1 shutdown (non-blocking): latches pruning stop and signals the
-    // pruning worker.
-    void RequestStop();
+    // Signal both workers without joining. When `graceful_drain` is false,
+    // closes OrderedOpLogWriter admission and wakes pending durability waiters
+    // immediately. When `graceful_drain` is true, stops pruning immediately
+    // while keeping a healthy writer accepting admitted RPCs (aborting retry
+    // waits on retryable errors).
+    void RequestStop(bool graceful_drain = false);
     // Stage-2 shutdown (blocking, idempotent): joins the pruning worker (if
     // running) and stops OrderedOpLogWriter, failing pending AwaitDurable
     // waiters and draining in-flight durable callbacks.

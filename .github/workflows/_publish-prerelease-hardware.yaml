@@ -1,0 +1,296 @@
+name: _publish-prerelease-hardware
+
+# Best-effort publication tail for hardware pre-release wheels.
+# Appends whichever wheels were produced to the tag's GitHub Pre-release
+# (creating it as a non-latest prerelease if this variant finishes first),
+# optionally publishes them to TestPyPI, and posts a Slack summary when
+# SLACK_PRE_RELEASE_WEBHOOK_URL is configured. Never uploads to production PyPI.
+
+on:
+  workflow_call:
+    inputs:
+      tag-name:
+        description: 'Pre-release git tag name (e.g. v0.3.15-rc1)'
+        type: string
+        required: true
+      label:
+        description: 'Human-readable hardware label for logs and job names'
+        type: string
+        required: true
+      artifact-pattern:
+        description: 'Artifact name glob matching this variant only'
+        type: string
+        required: true
+      expected-count:
+        description: 'Expected number of wheels in a full matrix build'
+        type: number
+        required: true
+      build-result:
+        description: 'Result of the upstream hardware build job (e.g. success, failure)'
+        type: string
+        required: true
+      publish-testpypi:
+        description: 'Whether to also upload the wheels to TestPyPI'
+        type: boolean
+        default: false
+
+jobs:
+  upload-github-release:
+    name: Upload ${{ inputs.label }} wheels to GitHub Pre-release
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      has-wheels: ${{ steps.collect.outputs.has-wheels }}
+    steps:
+      - name: Download ${{ inputs.label }} wheel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: mooncake-wheel/dist-hw
+          pattern: ${{ inputs.artifact-pattern }}
+          merge-multiple: true
+
+      - name: Collect ${{ inputs.label }} wheels and check coverage
+        id: collect
+        env:
+          VARIANT_LABEL: ${{ inputs.label }}
+          EXPECTED_COUNT: ${{ inputs.expected-count }}
+        run: |
+          set -euo pipefail
+          mkdir -p mooncake-wheel/dist-hw mooncake-wheel/dist-release
+          find mooncake-wheel/dist-hw -name "*.whl" -exec cp {} mooncake-wheel/dist-release/ \;
+          count=$(find mooncake-wheel/dist-release -maxdepth 1 -name "*.whl" | wc -l)
+          echo "Collected ${count} ${VARIANT_LABEL} wheel(s):"
+          find mooncake-wheel/dist-release -maxdepth 1 -name "*.whl" -exec ls -la {} \;
+          if [ "${count}" -eq 0 ]; then
+            echo "::warning::No ${VARIANT_LABEL} wheels were produced; skipping ${VARIANT_LABEL} publication."
+            echo "has-wheels=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "has-wheels=true" >> "$GITHUB_OUTPUT"
+          if [ "${count}" -lt "${EXPECTED_COUNT}" ]; then
+            echo "::warning::Partial ${VARIANT_LABEL} wheel set (${count}/${EXPECTED_COUNT} expected); publishing what exists."
+          fi
+
+      - name: Set up Python
+        if: steps.collect.outputs.has-wheels == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validate ${{ inputs.label }} wheels with twine
+        if: steps.collect.outputs.has-wheels == 'true'
+        run: |
+          set -euo pipefail
+          python -m pip install twine
+          twine check mooncake-wheel/dist-release/*.whl
+
+      - name: Upload ${{ inputs.label }} wheels to GitHub Pre-release
+        if: steps.collect.outputs.has-wheels == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag-name }}
+          prerelease: true
+          make_latest: false
+          files: mooncake-wheel/dist-release/*.whl
+          fail_on_unmatched_files: true
+
+  upload-testpypi:
+    name: Publish ${{ inputs.label }} wheels to TestPyPI
+    needs: upload-github-release
+    if: >-
+      ${{ inputs.publish-testpypi &&
+          needs.upload-github-release.outputs.has-wheels == 'true' &&
+          github.repository == 'kvcache-ai/Mooncake' }}
+    runs-on: ubuntu-22.04
+    environment: nightly
+    permissions:
+      contents: read
+    steps:
+      - name: Download ${{ inputs.label }} wheel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: mooncake-wheel/dist-hw
+          pattern: ${{ inputs.artifact-pattern }}
+          merge-multiple: true
+
+      - name: Collect ${{ inputs.label }} wheels
+        run: |
+          set -euo pipefail
+          mkdir -p mooncake-wheel/dist-hw mooncake-wheel/dist-release
+          find mooncake-wheel/dist-hw -name "*.whl" -exec cp {} mooncake-wheel/dist-release/ \;
+          ls -la mooncake-wheel/dist-release/
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Require TestPyPI credentials
+        env:
+          TESTPYPI_API_TOKEN: ${{ secrets.TESTPYPI_API_TOKEN }}
+        run: |
+          if [ -z "$TESTPYPI_API_TOKEN" ]; then
+            echo "TESTPYPI_API_TOKEN is required"
+            exit 1
+          fi
+
+      - name: Validate and publish ${{ inputs.label }} wheels to TestPyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.TESTPYPI_API_TOKEN }}
+          TWINE_NON_INTERACTIVE: "1"
+        run: |
+          set -euo pipefail
+          python -m pip install twine
+          twine check mooncake-wheel/dist-release/*.whl
+          twine upload --repository testpypi --skip-existing --disable-progress-bar \
+            mooncake-wheel/dist-release/*.whl
+
+  # Side channel matching pre-release.yaml's notify-slack contract. Runs even
+  # when build or upload fails (never when cancelled), skips forks and unset
+  # webhooks cleanly, and uses no environment so it cannot wait on nightly
+  # protection rules.
+  notify-slack:
+    name: Notify Slack (${{ inputs.label }})
+    needs:
+      - upload-github-release
+      - upload-testpypi
+    if: ${{ always() && !cancelled() && github.repository == 'kvcache-ai/Mooncake' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions: {}
+    steps:
+      - name: Post hardware pre-release summary
+        env:
+          SLACK_PRE_RELEASE_WEBHOOK_URL: ${{ secrets.SLACK_PRE_RELEASE_WEBHOOK_URL }}
+          VARIANT_LABEL: ${{ inputs.label }}
+          BUILD_RESULT: ${{ inputs.build-result }}
+          PUBLISH_TESTPYPI: ${{ inputs.publish-testpypi }}
+          HAS_WHEELS: ${{ needs.upload-github-release.outputs.has-wheels }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          RELEASE_TAG: ${{ inputs.tag-name }}
+          COMMIT_SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REPOSITORY:-}" != "kvcache-ai/Mooncake" ]; then
+            echo "Skipping Slack notification outside kvcache-ai/Mooncake."
+            exit 0
+          fi
+          webhook="${SLACK_PRE_RELEASE_WEBHOOK_URL:-}"
+          if [ -z "${webhook//[[:space:]]/}" ]; then
+            echo "SLACK_PRE_RELEASE_WEBHOOK_URL is unset; skipping Slack notification."
+            exit 0
+          fi
+
+          payload_file="$(mktemp)"
+          response_file="$(mktemp)"
+          trap 'rm -f "$payload_file" "$response_file"' EXIT
+          python3 - <<'PY' >"$payload_file"
+          import json
+          import os
+
+          KNOWN_RESULTS = {"success", "failure", "cancelled", "skipped"}
+
+
+          def normalize_result(value):
+              return value if value in KNOWN_RESULTS else "unknown"
+
+
+          def job_result(needs, name):
+              job = needs.get(name)
+              if not isinstance(job, dict):
+                  return "unknown"
+              return normalize_result(job.get("result"))
+
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          label = os.environ["VARIANT_LABEL"]
+          build_result = normalize_result(os.environ.get("BUILD_RESULT", ""))
+          publish_testpypi = os.environ.get("PUBLISH_TESTPYPI") == "true"
+          has_wheels = os.environ.get("HAS_WHEELS") == "true"
+          gh_result = job_result(needs, "upload-github-release")
+          results = {
+              "build": build_result,
+              "upload-github-release": gh_result,
+          }
+          if publish_testpypi:
+              testpypi_result = job_result(needs, "upload-testpypi")
+              results["upload-testpypi"] = testpypi_result
+              publish_ok = gh_result == "success" and testpypi_result == "success"
+          else:
+              publish_ok = gh_result == "success"
+
+          if build_result == "success" and publish_ok and has_wheels:
+              overall, color = "passed", "good"
+          elif publish_ok and has_wheels:
+              overall, color = "partial (some legs failed)", "warning"
+          else:
+              overall, color = "failed", "danger"
+
+          tag = os.environ["RELEASE_TAG"]
+          short_sha = os.environ["COMMIT_SHA"][:7]
+          actor = os.environ["ACTOR"]
+          run_url = os.environ["RUN_URL"]
+          context = (
+              f"*Tag:* `{tag}`\n"
+              f"*Commit:* `{short_sha}`\n"
+              f"*Actor:* `{actor}`\n"
+              f"*Run:* <{run_url}|view run>"
+          )
+          bullets = "\n".join(
+              f"• `{name}`: {result}" for name, result in results.items()
+          )
+          payload = {
+              "text": f"Pre-Release ({label}) {tag}: {overall} ({short_sha}) {run_url}",
+              "attachments": [
+                  {
+                      "color": color,
+                      "blocks": [
+                          {
+                              "type": "header",
+                              "text": {
+                                  "type": "plain_text",
+                                  "text": f"Pre-Release ({label}): {overall}"[:150],
+                                  "emoji": True,
+                              },
+                          },
+                          {
+                              "type": "section",
+                              "text": {"type": "mrkdwn", "text": context},
+                          },
+                          {
+                              "type": "section",
+                              "text": {
+                                  "type": "mrkdwn",
+                                  "text": f"*{label}*\n" + bullets,
+                              },
+                          },
+                      ],
+                  }
+              ],
+          }
+          print(json.dumps(payload, ensure_ascii=False))
+          PY
+
+          # stderr is discarded: curl includes the request URL in some errors.
+          http_code="$(
+            curl --silent \
+              --output "$response_file" \
+              --write-out "%{http_code}" \
+              --request POST \
+              --header "Content-Type: application/json; charset=utf-8" \
+              --data-binary @"$payload_file" \
+              --max-time 20 \
+              --url "$webhook" \
+              2>/dev/null
+          )" || true
+          if [ "$http_code" != "200" ]; then
+            echo "Slack notification failed with HTTP ${http_code:-000}."
+            exit 1
+          fi
+          echo "Posted hardware pre-release summary to Slack."

@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <thread>
 
 #include "te_backend.h"
 #include "batch_submit.h"
@@ -794,6 +795,9 @@ mooncake::Status TEBenchRunner::waitForBatch(BatchID batch_id,
             status.s != TransferStatusEnum::PENDING) {
             return mooncake::Status::OK();
         }
+        // The engine's own synchronous calls yield between polls too: the
+        // worker this waits for may share the core.
+        std::this_thread::yield();
         if (running()) continue;
         if (!stop_seen) {
             stop_seen = true;
@@ -806,13 +810,10 @@ mooncake::Status TEBenchRunner::waitForBatch(BatchID batch_id,
     }
 }
 
-double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
-                                        uint64_t target_addr,
-                                        uint64_t block_size,
-                                        uint64_t batch_size, OpCode opcode,
-                                        uint64_t deadline_ns,
-                                        IntentType intent_type,
-                                        const uint64_t* block_offsets) {
+double TEBenchRunner::runSingleTransfer(
+    uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
+    uint64_t block_size, uint64_t batch_size, OpCode opcode,
+    uint64_t deadline_ns, IntentType intent_type, BatchLayout layout) {
     (void)deadline_ns;
     (void)intent_type;
     if (!running()) return -1.0;
@@ -821,15 +822,14 @@ double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
         std::vector<TransferRequest> requests;
         requests.reserve(end - begin);
         for (uint64_t i = begin; i < end; ++i) {
-            const uint64_t offset =
-                block_offsets ? block_offsets[i] : block_size * i;
+            const auto range = layout.at(i, block_size);
             TransferRequest entry;
             entry.opcode =
                 opcode == READ ? TransferRequest::READ : TransferRequest::WRITE;
-            entry.length = block_size;
-            entry.source = (void*)(local_addr + offset);
+            entry.length = range.length;
+            entry.source = (void*)(local_addr + range.source_offset);
             entry.target_id = target_id;
-            entry.target_offset = target_addr + offset;
+            entry.target_offset = target_addr + range.target_offset;
             requests.emplace_back(entry);
         }
         return requests;

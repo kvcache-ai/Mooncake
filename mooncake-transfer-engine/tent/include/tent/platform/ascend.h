@@ -23,7 +23,8 @@ namespace tent {
 
 class AscendPlatform : public Platform {
    public:
-    AscendPlatform(std::shared_ptr<Config> config) : conf(std::move(config)) {}
+    AscendPlatform(std::shared_ptr<Config> config)
+        : Platform(std::move(config)) {}
 
     virtual ~AscendPlatform() {}
 
@@ -41,10 +42,11 @@ class AscendPlatform : public Platform {
     virtual const std::vector<RangeLocation> getLocation(
         void *start, size_t len, bool skip_prefault = false);
 
-    virtual const std::string type() const { return "ascend"; }
+    std::vector<RangeLocation> getLocation(void *start, size_t len,
+                                           bool skip_prefault,
+                                           const std::string &location);
 
-   private:
-    std::shared_ptr<Config> conf;
+    virtual const std::string type() const { return "ascend"; }
 };
 
 }  // namespace tent

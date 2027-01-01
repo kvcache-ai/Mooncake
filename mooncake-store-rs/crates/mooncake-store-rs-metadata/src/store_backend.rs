@@ -1,19 +1,54 @@
+use mooncake_store_core::{MetadataBackend, RouteStore};
 use std::sync::Arc;
 
 use crate::{
     EtcdMetadataBackend, EtcdMetadataConfig, MetadataKeyspace, RedisMetadataBackend,
     RedisMetadataConfig,
 };
-use mooncake_store_core::{MetadataBackend, Result, StoreError};
+use mooncake_store_core::{Result, StoreError};
+
+/// Independent control and object-route handles created for the same keyspace.
+#[derive(Clone)]
+pub struct StoreBackends {
+    pub metadata: Arc<dyn MetadataBackend>,
+    pub routes: Arc<dyn RouteStore>,
+}
+
+impl StoreBackends {
+    pub fn new(metadata: Arc<dyn MetadataBackend>, routes: Arc<dyn RouteStore>) -> Self {
+        Self { metadata, routes }
+    }
+
+    pub fn for_tenant(&self, tenant: &str) -> Option<Self> {
+        Some(Self {
+            metadata: self.metadata.for_tenant(tenant)?,
+            routes: self.routes.for_route_tenant(tenant)?,
+        })
+    }
+}
+
+impl<B: MetadataBackend + RouteStore + 'static> From<Arc<B>> for StoreBackends {
+    fn from(backend: Arc<B>) -> Self {
+        Self::new(backend.clone(), backend)
+    }
+}
 
 pub fn build_store_metadata_backend(
     metadata_url: &str,
     keyspace: MetadataKeyspace,
 ) -> Result<Arc<dyn MetadataBackend>> {
+    Ok(build_store_backends(metadata_url, keyspace)?.metadata)
+}
+
+pub fn build_store_backends(
+    metadata_url: &str,
+    keyspace: MetadataKeyspace,
+) -> Result<StoreBackends> {
     if metadata_url.starts_with("redis://") {
         return Ok(Arc::new(RedisMetadataBackend::new(
             RedisMetadataConfig::new(metadata_url.to_string()).keyspace(keyspace),
-        )?));
+        )?)
+        .into());
     }
 
     if let Some(rest) = metadata_url.strip_prefix("etcd://") {
@@ -29,7 +64,8 @@ pub fn build_store_metadata_backend(
         }
         return Ok(Arc::new(EtcdMetadataBackend::from_config(
             EtcdMetadataConfig::new(endpoints).keyspace(keyspace),
-        )?));
+        )?)
+        .into());
     }
 
     if metadata_url.starts_with("http://") || metadata_url.starts_with("https://") {

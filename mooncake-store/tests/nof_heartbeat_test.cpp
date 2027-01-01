@@ -64,7 +64,9 @@ class NoFHeartbeatTest : public ::testing::Test {
                 .set_nof_heartbeat_probe_timeout_ms(probe_timeout_ms)
                 .set_nof_heartbeat_failures_threshold(failure_threshold)
                 .build();
-        return std::make_unique<MasterService>(config);
+        auto service = std::make_unique<MasterService>(config);
+        EXPECT_EQ(ErrorCode::OK, service->Start());
+        return service;
     }
 };
 

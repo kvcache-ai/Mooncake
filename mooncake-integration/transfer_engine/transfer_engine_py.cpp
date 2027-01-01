@@ -26,6 +26,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <thread>
 #include <type_traits>
 
 #include <nanobind/stl/optional.h>
@@ -418,15 +419,13 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
     auto device_name_safe = device_name ? std::string(device_name) : "";
     auto device_filter = buildDeviceFilter(device_name_safe);
     bool use_flagcx = (proto == "flagcx");
+    // Explicit TCP must bypass HCA discovery, including the RDMA device filter.
+    const bool use_tcp = proto == "tcp";
 
 #ifdef USE_EFA
-    // Only protocol=efa is set up by hand. Every other protocol goes through
-    // the same auto-discovery as non-EFA builds, which keeps EFA NICs out of
-    // the RDMA transport, so the EFA wheel behaves like the default wheel on
-    // IB/RoCE hosts.
     bool use_efa = (proto == "efa");
-    engine_ = std::make_unique<TransferEngine>(!use_efa && !use_flagcx,
-                                               device_filter);
+    engine_ = std::make_unique<TransferEngine>(
+        !use_efa && !use_flagcx && !use_tcp, device_filter);
     if (use_efa) {
         engine_->getLocalTopology()->discover(device_filter);
         LOG(INFO) << "Topology discovery complete for EFA. Found "
@@ -444,7 +443,8 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
                   << " devices.";
     }
 #else
-    engine_ = std::make_unique<TransferEngine>(!use_flagcx, device_filter);
+    engine_ = std::make_unique<TransferEngine>(!use_flagcx && !use_tcp,
+                                               device_filter);
 #endif
 
     if (getenv("MC_LEGACY_RPC_PORT_BINDING")) {
@@ -499,10 +499,8 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
             return -1;
         }
         LOG(INFO) << "FlagCX transport installed successfully";
-    } else {
-        // For non-EFA protocols (e.g. TCP), manually install TCP transport
-        // since auto_discover is disabled to prevent RDMA installation
-        // (RDMA QP creation fails on EFA devices).
+    } else if (!use_tcp) {
+        // Preserve the CXI build's TCP fallback for other protocols.
         LOG(INFO)
             << "Installing TCP transport (auto_discover disabled in CXI build)";
         auto transport = engine_->installTransport("tcp", nullptr);
@@ -525,6 +523,18 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
     }
 #endif
 
+    if (use_tcp && !engine_->isUsingTent()) {
+        // init() honors MC_FORCE_TCP and, in single-protocol builds,
+        // MC_FORCE_SHM. Do not replace an exclusive SHM transport.
+        bool needs_tcp = !engine_->getTransport("tcp");
+#ifndef ENABLE_MULTI_PROTOCOL
+        if (engine_->getTransport("shm")) needs_tcp = false;
+#endif
+        if (needs_tcp && !engine_->installTransport("tcp", nullptr)) {
+            LOG(ERROR) << "Failed to install requested TCP transport";
+            return -1;
+        }
+    }
     free_list_.resize(kSlabSizeKBTabLen);
     return 0;
 }
@@ -1090,6 +1100,7 @@ int TransferEnginePy::transferSync(const char* target_hostname,
                 }
                 return -1;
             }
+            std::this_thread::yield();
         }
     }
     return -1;
@@ -1255,6 +1266,7 @@ int TransferEnginePy::batchTransferSync(
                 }
                 return -1;
             }
+            std::this_thread::yield();
         }
     }
     LOG(ERROR) << "batchTransferSync: all " << max_retry
@@ -1412,12 +1424,13 @@ int TransferEnginePy::getBatchTransferStatus(
             } else if (status.s != TransferStatusEnum::WAITING &&
                        status.s != TransferStatusEnum::PENDING) {
                 failed_or_timeout = true;
-            }
-            auto current_ts = getCurrentTimeInNano();
-            if (current_ts - start_timestamp > entry.second) {
-                LOG(INFO) << "Sync batch data transfer timeout after "
-                          << current_ts - start_timestamp << "ns";
-                failed_or_timeout = true;
+            } else {
+                auto current_ts = getCurrentTimeInNano();
+                if (current_ts - start_timestamp > entry.second) {
+                    LOG(INFO) << "Sync batch data transfer timeout after "
+                              << current_ts - start_timestamp << "ns";
+                    failed_or_timeout = true;
+                }
             }
         }
 
@@ -1426,6 +1439,7 @@ int TransferEnginePy::getBatchTransferStatus(
         }
 
         remove_ids.clear();
+        if (!timeout_table.empty()) std::this_thread::yield();
     }
 
     if (failed_or_timeout) {
@@ -1666,6 +1680,7 @@ void CUDART_CB transfer_on_cuda_callback(void* data) {
                        << ctx->batch_id;
             goto error_exit;
         }
+        std::this_thread::yield();
     }
 
     ctx->engine->freeBatchID(ctx->batch_id);

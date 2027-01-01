@@ -1,15 +1,19 @@
-// Cold tier restore singleflight and promotion queue impls.
-// Included via `include!()` at module level in state_store.rs.
+//! Cold tier restore singleflight and promotion queue impls.
+
+use super::*;
 
 impl ColdRestoreSingleflight {
-    fn new(max_distinct_flights: usize) -> Self {
+    pub(super) fn new(max_distinct_flights: usize) -> Self {
         Self {
             state: StdMutex::new(ColdRestoreSingleflightState::default()),
             max_distinct_flights: max_distinct_flights.max(1),
         }
     }
 
-    fn begin(self: &Arc<Self>, key: ColdRestoreFlightKey) -> ColdRestoreFlightRegistration {
+    pub(super) fn begin(
+        self: &Arc<Self>,
+        key: ColdRestoreFlightKey,
+    ) -> ColdRestoreFlightRegistration {
         let (registration, metric_result) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(flight) = state.flights.get(&key) {
@@ -19,10 +23,7 @@ impl ColdRestoreSingleflight {
                     "waiter",
                 )
             } else if state.flights.len() >= self.max_distinct_flights {
-                (
-                    ColdRestoreFlightRegistration::Rejected,
-                    "rejected",
-                )
+                (ColdRestoreFlightRegistration::Rejected, "rejected")
             } else {
                 let flight = Arc::new(ColdRestoreFlight {
                     state: StdMutex::new(ColdRestoreFlightState::default()),
@@ -45,7 +46,7 @@ impl ColdRestoreSingleflight {
         registration
     }
 
-    fn wait(&self, flight: &ColdRestoreFlight) -> Result<Arc<Vec<u8>>> {
+    pub(super) fn wait(&self, flight: &ColdRestoreFlight) -> Result<Arc<Vec<u8>>> {
         let mut state = flight.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.result.is_none() {
             state = flight
@@ -53,13 +54,11 @@ impl ColdRestoreSingleflight {
                 .wait(state)
                 .unwrap_or_else(|e| e.into_inner());
         }
-        let result = state
-            .result
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| Err(StoreError::InvalidState(
+        let result = state.result.as_ref().cloned().unwrap_or_else(|| {
+            Err(StoreError::InvalidState(
                 "cold restore flight result missing after wake".to_string(),
-            )));
+            ))
+        });
         crate::observability::registry::record_cold_restore_singleflight(
             "wait",
             if result.is_ok() { "ok" } else { "error" },
@@ -85,12 +84,12 @@ impl ColdRestoreSingleflight {
         }
         crate::observability::registry::record_cold_restore_singleflight("finish", metric_result);
     }
-
 }
 
 impl ColdRestoreFlightLeader {
-    fn finish(mut self, result: Result<Arc<Vec<u8>>>) -> Result<Arc<Vec<u8>>> {
-        self.singleflight.finish(&self.key, &self.flight, result.clone());
+    pub(super) fn finish(mut self, result: Result<Arc<Vec<u8>>>) -> Result<Arc<Vec<u8>>> {
+        self.singleflight
+            .finish(&self.key, &self.flight, result.clone());
         self.completed = true;
         result
     }
@@ -111,7 +110,7 @@ impl Drop for ColdRestoreFlightLeader {
 }
 
 impl RestorePromotionQueue {
-    fn new(limit: usize, batch_limit: usize, max_in_flight: usize) -> Self {
+    pub(super) fn new(limit: usize, batch_limit: usize, max_in_flight: usize) -> Self {
         Self {
             state: Mutex::new(RestorePromotionQueueState::default()),
             idle: parking_lot::Condvar::new(),
@@ -121,7 +120,7 @@ impl RestorePromotionQueue {
         }
     }
 
-    fn from_rate_limits(rate_limits: ColdTierRateLimitConfig) -> Self {
+    pub(super) fn from_rate_limits(rate_limits: ColdTierRateLimitConfig) -> Self {
         Self::new(
             rate_limits.restore_promotion_queue_limit,
             rate_limits.restore_promotion_batch_limit,
@@ -129,7 +128,7 @@ impl RestorePromotionQueue {
         )
     }
 
-    fn push(&self, task: RestorePromotionTask) -> RestorePromotionPushOutcome {
+    pub(super) fn push(&self, task: RestorePromotionTask) -> RestorePromotionPushOutcome {
         let mut state = self.state.lock();
         if state.shutdown {
             return RestorePromotionPushOutcome::Shutdown;
@@ -148,7 +147,7 @@ impl RestorePromotionQueue {
         RestorePromotionPushOutcome::Accepted
     }
 
-    fn take_ready_batch(&self) -> Vec<RestorePromotionTask> {
+    pub(super) fn take_ready_batch(&self) -> Vec<RestorePromotionTask> {
         let mut state = self.state.lock();
         if state.worker_active {
             return Vec::new();
@@ -160,7 +159,7 @@ impl RestorePromotionQueue {
         tasks
     }
 
-    fn take_next_worker_batch(&self) -> Vec<RestorePromotionTask> {
+    pub(super) fn take_next_worker_batch(&self) -> Vec<RestorePromotionTask> {
         let mut state = self.state.lock();
         if !state.worker_active || state.shutdown {
             return Vec::new();
@@ -179,7 +178,10 @@ impl RestorePromotionQueue {
         if available_in_flight == 0 {
             return Vec::new();
         }
-        let take = self.batch_limit.min(available_in_flight).min(state.entries.len());
+        let take = self
+            .batch_limit
+            .min(available_in_flight)
+            .min(state.entries.len());
         let tasks = state.entries.drain(..take).collect::<Vec<_>>();
         for task in &tasks {
             state.keys.remove(&task.key);
@@ -188,7 +190,7 @@ impl RestorePromotionQueue {
         tasks
     }
 
-    fn complete(&self, key: &RestorePromotionKey) {
+    pub(super) fn complete(&self, key: &RestorePromotionKey) {
         let mut state = self.state.lock();
         state.in_flight.remove(key);
         if state.in_flight.is_empty() && !state.worker_active {
@@ -196,7 +198,7 @@ impl RestorePromotionQueue {
         }
     }
 
-    fn abort_worker_batch(&self, tasks: Vec<RestorePromotionTask>) {
+    pub(super) fn abort_worker_batch(&self, tasks: Vec<RestorePromotionTask>) {
         let mut state = self.state.lock();
         for task in tasks.into_iter().rev() {
             state.in_flight.remove(&task.key);
@@ -209,7 +211,7 @@ impl RestorePromotionQueue {
         self.idle.notify_all();
     }
 
-    fn finish_worker(&self) {
+    pub(super) fn finish_worker(&self) {
         let mut state = self.state.lock();
         state.worker_active = false;
         if state.in_flight.is_empty() {
@@ -217,7 +219,7 @@ impl RestorePromotionQueue {
         }
     }
 
-    fn shutdown(&self) {
+    pub(super) fn shutdown(&self) {
         // Set shutdown flag FIRST to prevent the worker from picking up new batches.
         // Without this, wait_for_worker_idle can spin forever because the worker
         // keeps draining and refilling from the queue.
@@ -233,7 +235,7 @@ impl RestorePromotionQueue {
         self.wait_for_worker_idle_bounded(Duration::from_secs(5));
     }
 
-    fn wait_for_worker_idle(&self) {
+    pub(super) fn wait_for_worker_idle(&self) {
         self.wait_for_worker_idle_bounded(Duration::from_secs(30));
     }
 
@@ -283,7 +285,7 @@ impl StoreState {
     ///
     /// For normal DRAM reads, all target_chunks are already within the
     /// existing SegmentInfo buffers, so this is a no-op.
-    fn augment_segment_info_from_target_metadata(
+    pub(super) fn augment_segment_info_from_target_metadata(
         &self,
         info: &mut SegmentInfo,
         owner: &ClientRuntimeId,

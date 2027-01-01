@@ -2,26 +2,30 @@
 
 ## Mooncake TransferEngine
 
-TransferEngine may generate various types of errors during execution. For most APIs, the return value indicates the error reason. For details, refer to `mooncake-transfer-engine/include/error.h`.
+TransferEngine may generate various types of errors during execution. For `int`-returning APIs, negative `ERR_*` codes indicate the error reason (see `mooncake-transfer-engine/include/error.h`). Newer C++ APIs such as `submitTransfer` and `freeBatchID` return `Status`, and their C API wrappers return positive `Status::Code` values (e.g., `kTooManyRequests`, `kBatchBusy`, `kBatchCleanupDeferred`).
 
 | Group      | Return Value                 | Description                                                                                               |
 |------------|-----------------------------|-----------------------------------------------------------------------------------------------------------|
 | Normal     | 0                           | Normal execution                                                                                           |
-| Error Args | ERR_INVALID_ARGUMENT        | Input parameters are incorrect (and cannot be detailed into other items in this group)                  |
-|            | ERR_TOO_MANY_REQUESTS       | The number of requests passed by the user when calling the `SubmitTransfer` interface exceeds the maximum value specified by the allocated `BatchID` |
-|            | ERR_ADDRESS_NOT_REGISTERED  | The source address and/or target address in the request initiated by the user are not registered (including the situation where it has been registered locally but not uploaded to the metadata server) |
-|            | ERR_BATCH_BUSY              | Reclaim a `BatchID` that is currently executing a request                                    |
-|            | ERR_DEVICE_NOT_FOUND        | No available RDMA device to execute the user's request                                                    |
-|            | ERR_ADDRESS_OVERLAPPED      | Registering overlapping memory areas multiple times                                                        |
-| Handshake  | ERR_DNS                     | Local server name is not a valid DNS hostname or IP address, preventing other nodes from handshaking with this node |
-|            | ERR_SOCKET                  | Errors related to TCP Socket during the handshake process                                             |
-|            | ERR_MALFORMED_JSON          | Data format error during handshake exchange                                                                |
-|            | ERR_REJECT_HANDSHAKE        | Peer rejects the handshake due to peer's errors                             |
-| Other      | ERR_METADATA                | Failed to communicate with metadata server                                                           |
-|            | ERR_ENDPOINT                | Exceptions during the creation and use of `RdmaEndPoint` objects                                          |
-|            | ERR_NUMA                    | The system does not support numa interface                                                                 |
-|            | ERR_CLOCK                   | The system does not support `clock_gettime` interface                                                         |
-|            | ERR_MEMORY                  | Out of memory                                                                            |
+| Error Args | ERR_INVALID_ARGUMENT (-1)   | Input parameters are incorrect (and cannot be detailed into other items in this group)                  |
+|            | ERR_TOO_MANY_REQUESTS (-2)  | Legacy error code for submitting more requests than the allocated `BatchID` allows (`submitTransfer` returns `Status`) |
+|            | ERR_ADDRESS_NOT_REGISTERED (-3) | The source address and/or target address in the request initiated by the user are not registered (including the situation where it has been registered locally but not uploaded to the metadata server) |
+|            | ERR_BATCH_BUSY (-4)         | Legacy error code for reclaiming a `BatchID` with in-flight requests, or unregistering/submitting an RDMA local memory region that is still in flight or draining (`freeBatchID` returns `Status`) |
+|            | ERR_BATCH_CLEANUP_DEFERRED (-5) | Batch cleanup could not complete immediately and was deferred                                        |
+|            | ERR_DEVICE_NOT_FOUND (-6)   | No available RDMA device to execute the user's request                                                    |
+|            | ERR_ADDRESS_OVERLAPPED (-7) | Registering overlapping memory areas multiple times                                                        |
+| Handshake  | ERR_DNS (-101)              | Local server name is not a valid DNS hostname or IP address, preventing other nodes from handshaking with this node |
+|            | ERR_SOCKET (-102)           | Errors related to TCP Socket during the handshake process                                             |
+|            | ERR_MALFORMED_JSON (-103)   | Data format error during handshake exchange                                                                |
+|            | ERR_REJECT_HANDSHAKE (-104) | Peer rejects the handshake due to peer's errors                             |
+| Other      | ERR_METADATA (-200)         | Failed to communicate with metadata server                                                           |
+|            | ERR_ENDPOINT (-201)         | Exceptions during the creation and use of `RdmaEndPoint` objects                                          |
+|            | ERR_CONTEXT (-202)          | RDMA device context, MR, or CQ operation error                                                            |
+|            | ERR_RPC_META_CONFLICT (-204) | Conflicting RPC metadata entry detected during `TransferEngine::init`                                    |
+|            | ERR_NUMA (-300)             | The system does not support numa interface                                                                 |
+|            | ERR_CLOCK (-301)            | The system does not support `clock_gettime` interface                                                         |
+|            | ERR_MEMORY (-302)           | Out of memory                                                                            |
+|            | ERR_NOT_IMPLEMENTED (-303)  | Requested feature or mode is not implemented (e.g., unsupported `MC_USE_RDMA_DC` build/NIC or transport operation) |
 
 ## Mooncake Store
 

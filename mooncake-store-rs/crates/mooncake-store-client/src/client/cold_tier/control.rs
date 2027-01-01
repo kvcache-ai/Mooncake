@@ -86,11 +86,11 @@ impl ColdTierControlService for LocalAllocatorAdapter {
                 deferred_promote: None,
             };
         }
-        if namespace != self.storage_owner.metadata.route_namespace() {
+        if namespace != self.storage_owner.route_namespace {
             return ColdReadResponse {
                 result: Err(StoreError::InvalidState(format!(
                     "cold tier read namespace mismatch: request={namespace} local={}",
-                    self.storage_owner.metadata.route_namespace()
+                    self.storage_owner.route_namespace
                 ))),
                 deferred_promote: None,
             };
@@ -134,13 +134,13 @@ impl ColdTierControlService for LocalAllocatorAdapter {
                 })
                 .collect();
         }
-        if namespace != self.storage_owner.metadata.route_namespace() {
+        if namespace != self.storage_owner.route_namespace {
             return targets
                 .into_iter()
                 .map(|_| ColdReadResponse {
                     result: Err(StoreError::InvalidState(format!(
                         "cold tier read namespace mismatch: request={namespace} local={}",
-                        self.storage_owner.metadata.route_namespace()
+                        self.storage_owner.route_namespace
                     ))),
                     deferred_promote: None,
                 })
@@ -181,13 +181,13 @@ impl ColdTierControlService for LocalAllocatorAdapter {
                 })
                 .collect();
         }
-        if namespace != self.storage_owner.metadata.route_namespace() {
+        if namespace != self.storage_owner.route_namespace {
             return cold_backings
                 .into_iter()
                 .map(|_| {
                     Err(StoreError::InvalidState(format!(
                         "cold tier reclaim namespace mismatch: request={namespace} local={}",
-                        self.storage_owner.metadata.route_namespace()
+                        self.storage_owner.route_namespace
                     )))
                 })
                 .collect();
@@ -224,19 +224,5 @@ impl ColdTierControlService for LocalAllocatorAdapter {
             .cold_tier_devices
             .nof_targets
             .manage_managed_route(&target_id, action, route, length, checksum)
-    }
-
-    fn pin_for_read(&self, slots: &[(SegmentName, u64)]) -> u64 {
-        let pending = self.storage_owner.pending_staging_slots.lock();
-        slots
-            .iter()
-            .filter(|(segment, offset)| {
-                pending.contains_key(&(segment.clone(), *offset))
-                    && self
-                        .storage_owner
-                        .read_pin_registry
-                        .is_pinned(segment, *offset)
-            })
-            .count() as u64
     }
 }

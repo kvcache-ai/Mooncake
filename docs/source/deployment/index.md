@@ -27,7 +27,8 @@ Mooncake EP JIT Kernels <mooncake-ep-jit>
 
 | Integration | Description |
 |-------------|-------------|
-| [SGLang](integrations/sglang/index) | Deploy PD disaggregation and HiCache L3 storage with Mooncake. |
+| [SGLang](integrations/sglang/index) | Deploy PD disaggregation, set up HiCache L3 storage, or shard embedding tables with [EngramStore](integrations/sglang/engram). |
 | [vLLM](integrations/vllm/index) | Deploy disaggregated prefill/decode and shared KV cache storage. |
+| [TokenSpeed](integrations/tokenspeed) | Set up a shared L3 KV cache with Mooncake Store or split prefill and decode with Transfer Engine. |
 | [LMCache](integrations/lmcache/index) | Use Mooncake as a distributed storage backend for LMCache. |
 | [LMDeploy](integrations/lmdeploy) | Configure Mooncake as the PD disaggregation backend for LMDeploy. |

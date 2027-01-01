@@ -27,6 +27,11 @@ class RuntimeAccelerator {
     // falls back to memcpy when neither side is on a known accelerator.
     bool CopyAuto(void* dst, const void* src, size_t size) const;
 
+    // Copies the ranges in order; false at the first range that fails.
+    // Consecutive device ranges with the same accelerator, device and
+    // direction go out as one CopyBatch().
+    bool CopyAuto(std::span<const CopyRange> ranges) const;
+
    private:
     std::vector<const AcceleratorDevice*> devices_;
 };

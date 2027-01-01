@@ -77,105 +77,101 @@
 namespace mooncake {
 namespace tent {
 
-Status TransferEngineImpl::loadTransports() {
+Status TransferEngineImpl::loadTransports(const TransportConfig& config) {
 #ifndef USE_CUDA
     if (mnnvl_config_.require_fabric)
         return Status::InvalidArgument("Strict MNNVL requires a CUDA build");
 #endif
-    if (conf_->get("transports/tcp/enable", true))
+    if (config.isEnabled(TCP))
         transport_list_[TCP] = std::make_shared<TcpTransport>();
 
-    if (hp_tcp_transport_config_.enabled)
+    if (config.isEnabled(HP_TCP))
         transport_list_[HP_TCP] = std::make_shared<HighPerformanceTcpTransport>(
             hp_tcp_transport_config_.params);
 
     // SHM is opt-in: default false because the current path is not NUMA-aware
     // (see tent/config/transfer-engine.json for an example that enables it).
-    if (conf_->get("transports/shm/enable", false))
+    if (config.isEnabled(SHM))
         transport_list_[SHM] = std::make_shared<ShmTransport>();
 
 #ifdef USE_RDMA
-    if (conf_->get("transports/rdma/enable", true) &&
-        topology_->getNicCount(Topology::NIC_RDMA)) {
+    if (config.isEnabled(RDMA) && topology_->getNicCount(Topology::NIC_RDMA)) {
         transport_list_[RDMA] = std::make_shared<RdmaTransport>();
     }
 #endif
 
 #ifdef USE_UB
-    if (conf_->get("transports/ub/enable", false) &&
-        topology_->getNicCount(Topology::NIC_UB)) {
+    if (config.isEnabled(UB) && topology_->getNicCount(Topology::NIC_UB)) {
         transport_list_[UB] = std::make_shared<UbTransport>();
     }
 #endif
 
 #ifdef USE_URING
-    if (conf_->get("transports/io_uring/enable", true))
+    if (config.isEnabled(IOURING))
         transport_list_[IOURING] = std::make_shared<IOUringTransport>();
 #endif
 
 #ifdef USE_CUDA
-    bool enable_mnnvl =
-        mnnvl_config_.require_fabric || getenv("MC_ENABLE_MNNVL") != nullptr;
-    if (enable_mnnvl) {
-        if (conf_->get("transports/mnnvl/enable", true))
+    if (config.enable_mnnvl) {
+        if (config.isEnabled(MNNVL))
             transport_list_[MNNVL] = std::make_shared<MnnvlTransport>();
     } else {
-        if (conf_->get("transports/nvlink/enable", true))
+        if (config.isEnabled(NVLINK))
             transport_list_[NVLINK] = std::make_shared<NVLinkTransport>();
     }
 #endif
 
 #ifdef USE_GDS
-    if (conf_->get("transports/gds/enable", false))
+    if (config.isEnabled(GDS))
         transport_list_[GDS] = std::make_shared<GdsTransport>();
 #endif
 
 #if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT)
-    if (conf_->get("transports/ascend_direct/enable", true)) {
+    if (config.isEnabled(AscendDirect)) {
         transport_list_[AscendDirect] =
             std::make_shared<AscendDirectTransport>();
     }
 #endif
 
 #ifdef USE_SUNRISE
-    if (conf_->get("transports/sunrise_link/enable", true)) {
+    if (config.isEnabled(SUNRISE_LINK)) {
         transport_list_[SUNRISE_LINK] =
             std::make_shared<SunriseLinkTransport>();
     }
 #endif
 
 #ifdef USE_TPU
-    if (conf_->get("transports/tpu/enable", true))
+    if (config.isEnabled(TPU))
         transport_list_[TPU] = std::make_shared<TpuTransport>();
 #endif
 
 #ifdef USE_MLU
-    if (conf_->get("transports/mlu/enable", true))
+    if (config.isEnabled(MLU))
         transport_list_[MLU] = std::make_shared<MluTransport>();
 #endif
 
 #ifdef USE_XPU
-    if (conf_->get("transports/xpu/enable", true))
+    if (config.isEnabled(XPU))
         transport_list_[XPU] = std::make_shared<XpuTransport>();
 #endif
 
 #ifdef USE_MPCOMM
-    if (conf_->get("transports/mpcomm/enable", true))
+    if (config.isEnabled(MPCOMM))
         transport_list_[MPCOMM] = std::make_shared<MpcommTransport>();
 #endif
 
 #ifdef USE_HYLINK
-    if (conf_->get("transports/hylink/enable", false))
+    if (config.isEnabled(HYLINK))
         transport_list_[HYLINK] = std::make_shared<HylinkTransport>();
 #endif
 
 #ifdef USE_FABRIC
-    if (conf_->get("transports/fabric/enable", true))
+    if (config.isEnabled(FABRIC))
         transport_list_[FABRIC] = std::make_shared<FabricTransport>();
 #endif
 
 #ifdef USE_MEMFABRIC
-    if (conf_->get("transports/memfabric/enable", false))
+    if (config.isEnabled(MEMFABRIC))
         transport_list_[MEMFABRIC] = std::make_shared<MemFabricTransport>();
 #endif
 
