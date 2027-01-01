@@ -435,7 +435,7 @@ class PyClient {
 
     virtual int batch_prefetch_metadata(
         const std::vector<std::string> & /*keys*/) {
-        return 0;
+        return toInt(ErrorCode::NOT_SUPPORTED);
     }
 
     virtual std::vector<int64_t> batch_get_into(

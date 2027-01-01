@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -11,11 +12,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <list>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -31,7 +34,20 @@ namespace mooncake {
 // addresses never leave MooncakeDistributedStore. Uses FIFO eviction on cap.
 class LocationCache {
    public:
-    explicit LocationCache(size_t capacity = 0) : capacity_(capacity) {}
+    static constexpr size_t kMaxCapacity = 1u << 20;  // 1M entries upper bound
+    static constexpr size_t kEpochBuckets = 256;
+
+    struct EpochSnapshot {
+        uint64_t clear_epoch{0};
+        uint64_t bucket_epoch{0};
+    };
+
+    explicit LocationCache(size_t capacity = 0)
+        : capacity_(std::min(capacity, kMaxCapacity)) {
+        for (auto& b : bucket_epochs_) {
+            b.store(0, std::memory_order_relaxed);
+        }
+    }
 
     bool Enabled() const {
         return capacity_.load(std::memory_order_acquire) > 0;
@@ -41,12 +57,18 @@ class LocationCache {
         return capacity_.load(std::memory_order_acquire);
     }
 
-    uint64_t Epoch() const { return epoch_.load(std::memory_order_acquire); }
+    EpochSnapshot SnapshotEpoch(std::string_view tenant_id,
+                                std::string_view key) const {
+        const size_t bucket = BucketIndex(tenant_id, key);
+        return {clear_epoch_.load(std::memory_order_acquire),
+                bucket_epochs_[bucket].load(std::memory_order_acquire)};
+    }
 
     void SetCapacity(size_t capacity) {
+        const size_t clamped = std::min(capacity, kMaxCapacity);
         std::unique_lock<std::shared_mutex> lock(mu_);
-        capacity_.store(capacity, std::memory_order_release);
-        while (entries_.size() > capacity) {
+        capacity_.store(clamped, std::memory_order_release);
+        while (entries_.size() > clamped) {
             EvictBackLocked();
         }
     }
@@ -58,7 +80,7 @@ class LocationCache {
 
     void Clear() {
         std::unique_lock<std::shared_mutex> lock(mu_);
-        epoch_.fetch_add(1, std::memory_order_acq_rel);
+        clear_epoch_.fetch_add(1, std::memory_order_acq_rel);
         map_.clear();
         entries_.clear();
     }
@@ -91,7 +113,7 @@ class LocationCache {
              const QueryResult& qr,
              std::chrono::steady_clock::time_point now =
                  std::chrono::steady_clock::now(),
-             std::optional<uint64_t> expected_epoch = std::nullopt) {
+             std::optional<EpochSnapshot> expected_epoch = std::nullopt) {
         if (!Enabled() || qr.replicas.empty() || now >= qr.lease_timeout) {
             return;
         }
@@ -115,13 +137,17 @@ class LocationCache {
                             qr.object_checksum, qr.resolved_tenant_id,
                             qr.hot_cache_token, /*from_location_cache=*/true);
 
+        const size_t bucket = BucketIndex(tenant_id, key);
         std::unique_lock<std::shared_mutex> lock(mu_);
         const size_t cap = capacity_.load(std::memory_order_acquire);
         if (cap == 0) {
             return;
         }
         if (expected_epoch.has_value() &&
-            epoch_.load(std::memory_order_relaxed) != *expected_epoch) {
+            (clear_epoch_.load(std::memory_order_relaxed) !=
+                 expected_epoch->clear_epoch ||
+             bucket_epochs_[bucket].load(std::memory_order_relaxed) !=
+                 expected_epoch->bucket_epoch)) {
             return;
         }
         std::string ck = MakeCacheKey(tenant_id, key);
@@ -143,8 +169,9 @@ class LocationCache {
         if (!Enabled()) {
             return;
         }
+        const size_t bucket = BucketIndex(tenant_id, key);
         std::unique_lock<std::shared_mutex> lock(mu_);
-        epoch_.fetch_add(1, std::memory_order_acq_rel);
+        bucket_epochs_[bucket].fetch_add(1, std::memory_order_acq_rel);
         if (map_.empty()) {
             return;
         }
@@ -158,28 +185,28 @@ class LocationCache {
     }
 
     void InvalidateBatch(std::string_view tenant_id,
-                         const std::vector<std::string>& keys) {
+                         std::span<const std::string> keys) {
         if (!Enabled() || keys.empty()) {
             return;
         }
         std::unique_lock<std::shared_mutex> lock(mu_);
-        epoch_.fetch_add(1, std::memory_order_acq_rel);
-        if (map_.empty()) {
-            return;
-        }
         for (const auto& key : keys) {
-            const std::string ck = MakeCacheKey(tenant_id, key);
-            auto it = map_.find(std::string_view(ck));
-            if (it != map_.end()) {
-                auto node_it = it->second;
-                map_.erase(it);
-                entries_.erase(node_it);
+            const size_t bucket = BucketIndex(tenant_id, key);
+            bucket_epochs_[bucket].fetch_add(1, std::memory_order_acq_rel);
+            if (!map_.empty()) {
+                const std::string ck = MakeCacheKey(tenant_id, key);
+                auto it = map_.find(std::string_view(ck));
+                if (it != map_.end()) {
+                    auto node_it = it->second;
+                    map_.erase(it);
+                    entries_.erase(node_it);
+                }
             }
         }
     }
 
     // Strict decimal parser: rejects whitespace, signs, trailing chars,
-    // and overflow; returns std::nullopt on invalid input.
+    // and overflow; clamps valid values to kMaxCapacity.
     static std::optional<size_t> ParseCapacityEnv(const char* raw) {
         if (raw == nullptr || raw[0] == '\0') {
             return std::nullopt;
@@ -196,10 +223,18 @@ class LocationCache {
             val > std::numeric_limits<size_t>::max()) {
             return std::nullopt;
         }
-        return static_cast<size_t>(val);
+        return std::min(static_cast<size_t>(val), kMaxCapacity);
     }
 
    private:
+    static size_t BucketIndex(std::string_view tenant_id,
+                              std::string_view key) {
+        size_t h = std::hash<std::string_view>{}(tenant_id);
+        h ^= std::hash<std::string_view>{}(key) + 0x9e3779b97f4a7c15ULL +
+             (h << 6) + (h >> 2);
+        return h & (kEpochBuckets - 1);
+    }
+
     // Length-prefixed key encoding prevents cross-tenant collisions even with
     // embedded NUL bytes.
     static std::string MakeCacheKey(std::string_view tenant_id,
@@ -227,7 +262,8 @@ class LocationCache {
 
     mutable std::shared_mutex mu_;
     std::atomic<size_t> capacity_{0};
-    std::atomic<uint64_t> epoch_{0};
+    std::atomic<uint64_t> clear_epoch_{0};
+    std::array<std::atomic<uint64_t>, kEpochBuckets> bucket_epochs_{};
     using ListType = std::list<std::pair<std::string, QueryResult>>;
     ListType entries_;
     std::unordered_map<std::string_view, ListType::iterator> map_;

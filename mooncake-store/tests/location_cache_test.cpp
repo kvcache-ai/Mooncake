@@ -32,7 +32,7 @@ QueryResult MakeTestQueryResult(
     return QueryResult({std::move(desc)}, timeout);
 }
 
-TEST(LocationCacheTest, ParseCapacityEnvStrictValidation) {
+TEST(LocationCacheTest, ParseCapacityEnvStrictValidationAndCap) {
     EXPECT_FALSE(LocationCache::ParseCapacityEnv(nullptr).has_value());
     EXPECT_FALSE(LocationCache::ParseCapacityEnv("").has_value());
     EXPECT_FALSE(LocationCache::ParseCapacityEnv(" 10").has_value());
@@ -46,11 +46,14 @@ TEST(LocationCacheTest, ParseCapacityEnvStrictValidation) {
     EXPECT_EQ(*LocationCache::ParseCapacityEnv("0"), 0u);
     ASSERT_TRUE(LocationCache::ParseCapacityEnv("65536").has_value());
     EXPECT_EQ(*LocationCache::ParseCapacityEnv("65536"), 65536u);
+    ASSERT_TRUE(LocationCache::ParseCapacityEnv("1073741824").has_value());
+    EXPECT_EQ(*LocationCache::ParseCapacityEnv("1073741824"),
+              LocationCache::kMaxCapacity);
 }
 
 TEST(LocationCacheTest,
-     HitMissExpiryNullByteTenantIsolationCompleteGuardAndEpochToctou) {
-    LocationCache cache(/*capacity=*/4);
+     HitMissExpiryNullByteTenantIsolationFifoShrinkAndBucketedEpochToctou) {
+    LocationCache cache(/*capacity=*/2);
     const auto t0 = std::chrono::steady_clock::now();
 
     // Non-COMPLETE replica and rem < 10ms must not be cached.
@@ -82,20 +85,45 @@ TEST(LocationCacheTest,
     EXPECT_EQ(r_a->replicas[0].id, 10u);
     EXPECT_EQ(r_ab->replicas[0].id, 20u);
 
-    // Lease expiry (5000ms - 500ms margin = 4500ms).
-    EXPECT_FALSE(
-        cache.Get(t_a, k_bc, t0 + std::chrono::milliseconds(4600)).has_value());
-
-    // Epoch TOCTOU guard: post-RPC InvalidateBatch clears any entry inserted
-    // during the mutation and bumps epoch_ to block late stale Put.
-    const uint64_t snap = cache.Epoch();
-    cache.InvalidateBatch(t_a, {k_bc});
-    EXPECT_NE(cache.Epoch(), snap);
-    cache.Put(t_a, k_bc,
-              MakeTestQueryResult(99, t0 + std::chrono::milliseconds(5000)), t0,
-              snap);
+    // FIFO eviction on capacity=2 evicts oldest entry (t_a, k_bc).
+    cache.Put("t1", "k_fifo",
+              MakeTestQueryResult(30, t0 + std::chrono::milliseconds(5000)),
+              t0);
+    EXPECT_EQ(cache.Size(), 2u);
     EXPECT_FALSE(
         cache.Get(t_a, k_bc, t0 + std::chrono::milliseconds(100)).has_value());
+    EXPECT_TRUE(cache.Get("t1", "k_fifo", t0 + std::chrono::milliseconds(100))
+                    .has_value());
+
+    // SetCapacity shrink evicts down to new cap.
+    cache.SetCapacity(1);
+    EXPECT_EQ(cache.Size(), 1u);
+    cache.SetCapacity(8);
+
+    // Lease expiry (5000ms - 500ms margin = 4500ms).
+    EXPECT_FALSE(cache.Get("t1", "k_fifo", t0 + std::chrono::milliseconds(4600))
+                     .has_value());
+
+    // Bucketed epoch TOCTOU guard: invalidating same key blocks stale Put,
+    // while an unrelated key invalidation does NOT starve Put.
+    const auto snap_same = cache.SnapshotEpoch("t1", "k_target");
+    cache.Invalidate("t1", "k_target");
+    cache.Put("t1", "k_target",
+              MakeTestQueryResult(99, t0 + std::chrono::milliseconds(5000)), t0,
+              snap_same);
+    EXPECT_FALSE(
+        cache.Get("t1", "k_target", t0 + std::chrono::milliseconds(100))
+            .has_value());
+
+    const auto snap_other = cache.SnapshotEpoch("t1", "k_unstarved");
+    cache.Invalidate("t1", "k_unrelated_other_key_xyz");
+    cache.Put("t1", "k_unstarved",
+              MakeTestQueryResult(42, t0 + std::chrono::milliseconds(5000)), t0,
+              snap_other);
+    auto r_unstarved =
+        cache.Get("t1", "k_unstarved", t0 + std::chrono::milliseconds(100));
+    ASSERT_TRUE(r_unstarved.has_value());
+    EXPECT_EQ(r_unstarved->replicas[0].id, 42u);
 }
 
 TEST(LocationCacheTest, ConcurrentReadsAndWritesAreRaceFree) {
@@ -153,9 +181,13 @@ TEST(LocationCacheTest,
     auto put_rc = client->batch_put_from(keys, src_ptrs, sizes);
     for (int rc : put_rc) ASSERT_EQ(rc, 0);
 
-    // Prefetch warms LocationCache; batch_get_into serves from cache.
+    // Prefetch warms LocationCache; BatchQueryWithLocationCache hits cache.
     EXPECT_EQ(client->batch_prefetch_metadata(keys), 0);
     EXPECT_EQ(client->client_->LocationCacheSize(), 4u);
+    auto cached_qr = client->client_->BatchQueryWithLocationCache({"p_k0"});
+    ASSERT_EQ(cached_qr.size(), 1u);
+    ASSERT_TRUE(cached_qr[0].has_value());
+    EXPECT_TRUE(cached_qr[0]->from_location_cache);
 
     auto get_rc = client->batch_get_into(keys, dst_ptrs, sizes);
     for (size_t i = 0; i < 4; ++i) {
@@ -163,14 +195,15 @@ TEST(LocationCacheTest,
         EXPECT_EQ(std::memcmp(dst[i].data(), src[i].data(), sz), 0);
     }
 
-    // Default BatchQuery bypasses LocationCache (for lease renewal).
-    auto bypass_qr = client->client_->BatchQuery({"p_k0"});
+    // BatchQuery(keys, "default") must resolve to tenant_id overload (not bool)
+    // and bypass LocationCache for lease renewal.
+    auto bypass_qr = client->client_->BatchQuery({"p_k0"}, "default");
     ASSERT_EQ(bypass_qr.size(), 1u);
     ASSERT_TRUE(bypass_qr[0].has_value());
     EXPECT_FALSE(bypass_qr[0]->from_location_cache);
 
     // Inject a stale cache entry pointing to an unreachable remote endpoint;
-    // batch_get_into must transparently invalidate and retry once via Master.
+    // batch_get_into must invalidate, retry via Master, and re-populate cache.
     {
         MemoryDescriptor bad_mem{};
         bad_mem.buffer_descriptor.buffer_address_ = 0x10000ULL;
@@ -191,7 +224,7 @@ TEST(LocationCacheTest,
     ASSERT_EQ(retry_rc.size(), 1u);
     EXPECT_EQ(retry_rc[0], static_cast<int64_t>(sz));
     EXPECT_EQ(std::memcmp(retry_dst.data(), src[0].data(), sz), 0);
-    EXPECT_EQ(client->client_->LocationCacheSize(), 3u);
+    EXPECT_EQ(client->client_->LocationCacheSize(), 4u);
 
     // BatchRemove invalidates LocationCache entries.
     auto brm_rc = client->batchRemove({"p_k0", "p_k1"}, /*force=*/true);

@@ -7642,8 +7642,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
         return {};
     }
 
-    const auto query_results =
-        client_->BatchQuery(keys, /*use_location_cache=*/true);
+    const auto query_results = client_->BatchQueryWithLocationCache(keys);
     auto results = batch_get_into_internal(keys, buffers, sizes, query_results,
                                            LocalDiskOffloadReader{});
 
@@ -7653,7 +7652,9 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     std::vector<void *> retry_bufs;
     std::vector<size_t> retry_sizes;
     for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i] && query_results[i].has_value() &&
+        if (!results[i] &&
+            results[i].error() != ErrorCode::NO_AVAILABLE_HANDLE &&
+            query_results[i].has_value() &&
             query_results[i]->from_location_cache) {
             retry_idx.push_back(i);
             retry_keys.push_back(keys[i]);
@@ -7663,8 +7664,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     }
     if (!retry_keys.empty()) {
         client_->InvalidateLocationCache(retry_keys);
-        const auto fresh_qr =
-            client_->BatchQuery(retry_keys, /*use_location_cache=*/false);
+        const auto fresh_qr = client_->BatchQueryWithLocationCache(retry_keys);
         auto retry_res =
             batch_get_into_internal(retry_keys, retry_bufs, retry_sizes,
                                     fresh_qr, LocalDiskOffloadReader{});

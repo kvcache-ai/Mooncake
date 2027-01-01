@@ -284,11 +284,15 @@ class Client {
      * timeouts
      */
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQuery(
-        const std::vector<std::string>& object_keys,
-        bool use_location_cache = false);
+        const std::vector<std::string>& object_keys);
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQuery(
         const std::vector<std::string>& object_keys,
-        const std::string& tenant_id, bool use_location_cache = false);
+        const std::string& tenant_id);
+    std::vector<tl::expected<QueryResult, ErrorCode>>
+    BatchQueryWithLocationCache(const std::vector<std::string>& object_keys);
+    std::vector<tl::expected<QueryResult, ErrorCode>>
+    BatchQueryWithLocationCache(const std::vector<std::string>& object_keys,
+                                const std::string& tenant_id);
 
     /**
      * @brief Read-only variant of BatchQuery(); see QueryReadOnly() for the
