@@ -33,6 +33,7 @@ size_t handle_register_call_count = 0;
 size_t handle_deregister_call_count = 0;
 size_t failed_handle_register_count = 0;
 size_t batch_submit_call_count = 0;
+size_t failed_batch_submit_count = 0;
 size_t buf_register_call_count = 0;
 size_t buf_deregister_call_count = 0;
 
@@ -70,6 +71,11 @@ extern "C" CUfileError_t __wrap_cuFileBatchIOSubmit(CUfileBatchHandle_t,
                                                     unsigned) {
     ++batch_submit_call_count;
     CUfileError_t result{};
+    if (failed_batch_submit_count > 0) {
+        --failed_batch_submit_count;
+        result.err = CU_FILE_INVALID_VALUE;
+        return result;
+    }
     result.err = CU_FILE_SUCCESS;
     return result;
 }
@@ -383,6 +389,97 @@ TEST(GdsTransportStatusTest, SubmittedBatchKeepsFileContextDuringUninstall) {
 
     EXPECT_EQ(handle_deregister_call_count, 1);
     EXPECT_EQ(unlink(path), 0);
+}
+
+TEST(GdsTransportStatusTest, SubmitFailureRollsBackBatchState) {
+    char path[] = "/tmp/tent-gds-submit-rollback-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(close(fd), 0);
+
+    GdsTransport transport;
+    std::string local_segment_name = "gds-submit-rollback";
+    ASSERT_TRUE(transport
+                    .install(local_segment_name, nullptr, nullptr,
+                             std::make_shared<Config>())
+                    .ok());
+    auto context = GdsTransportTestPeer::getOrCreate(transport, 104, path);
+    ASSERT_NE(context, nullptr);
+    context.reset();
+
+    GdsSubBatch batch;
+    BatchHandle batch_handle{};
+    batch.batch_handle = &batch_handle;
+    Request request{};
+    request.opcode = Request::WRITE;
+    request.target_id = 104;
+    request.length = 1;
+
+    failed_batch_submit_count = 1;
+    auto failed = transport.submitTransferTasks(&batch, {request});
+    EXPECT_FALSE(failed.ok());
+    EXPECT_TRUE(batch.io_params.empty());
+    EXPECT_TRUE(batch.cached_events.empty());
+    EXPECT_TRUE(batch.io_param_ranges.empty());
+    EXPECT_TRUE(batch.file_contexts.empty());
+
+    ASSERT_TRUE(transport.submitTransferTasks(&batch, {request}).ok());
+    EXPECT_EQ(batch.io_params.size(), 1u);
+    EXPECT_EQ(batch.cached_events.size(), 1u);
+    EXPECT_EQ(batch.io_param_ranges.size(), 1u);
+    EXPECT_EQ(batch.file_contexts.size(), 1u);
+
+    failed_batch_submit_count = 1;
+    auto failed_second = transport.submitTransferTasks(&batch, {request});
+    EXPECT_FALSE(failed_second.ok());
+    EXPECT_EQ(batch.io_params.size(), 1u);
+    EXPECT_EQ(batch.cached_events.size(), 1u);
+    EXPECT_EQ(batch.io_param_ranges.size(), 1u);
+    EXPECT_EQ(batch.file_contexts.size(), 1u);
+
+    ASSERT_TRUE(transport.uninstall().ok());
+    ASSERT_EQ(unlink(path), 0);
+}
+
+TEST(GdsTransportStatusTest, InvalidLaterContextDoesNotMutateBatch) {
+    char path[] = "/tmp/tent-gds-invalid-context-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(close(fd), 0);
+
+    GdsTransport transport;
+    auto metadata = std::make_shared<ControlService>("p2p", "", nullptr);
+    std::string local_segment_name = "gds-invalid-context";
+    ASSERT_TRUE(transport
+                    .install(local_segment_name, metadata, nullptr,
+                             std::make_shared<Config>())
+                    .ok());
+    auto context = GdsTransportTestPeer::getOrCreate(transport, 105, path);
+    ASSERT_NE(context, nullptr);
+    context.reset();
+
+    GdsSubBatch batch;
+    BatchHandle batch_handle{};
+    batch.batch_handle = &batch_handle;
+    Request valid{};
+    valid.opcode = Request::WRITE;
+    valid.target_id = 105;
+    valid.length = 1;
+    Request missing{};
+    missing.opcode = Request::WRITE;
+    missing.target_id = 999999;
+    missing.length = 1;
+
+    ASSERT_TRUE(transport.submitTransferTasks(&batch, {valid}).ok());
+    auto failed = transport.submitTransferTasks(&batch, {valid, missing});
+    EXPECT_FALSE(failed.ok());
+    EXPECT_EQ(batch.io_params.size(), 1u);
+    EXPECT_EQ(batch.cached_events.size(), 1u);
+    EXPECT_EQ(batch.io_param_ranges.size(), 1u);
+    EXPECT_EQ(batch.file_contexts.size(), 1u);
+
+    ASSERT_TRUE(transport.uninstall().ok());
+    ASSERT_EQ(unlink(path), 0);
 }
 
 TEST(GdsTransportStatusTest, FailurePrecedenceIsCompletionOrderIndependent) {
