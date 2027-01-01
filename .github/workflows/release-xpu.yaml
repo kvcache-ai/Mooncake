@@ -2,9 +2,13 @@ name: Release XPU
 
 on:
   push:
+    # Stable tags (vX.Y.Z or vX.Y.Z.postN) and hyphenated pre-release tags
+    # (vX.Y.Z-rcN/alphaN/betaN/preN), which build in place and only go to the
+    # GitHub Pre-release. Hyphen-free tags such as v0.3.14rc1 must not run here:
+    # the publish jobs treat any tag without '-' as stable.
     tags:
-      - 'v*'
-      - '!v*-*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+.post[0-9]+'
       - 'v*-rc*'
       - 'v*-alpha*'
       - 'v*-beta*'

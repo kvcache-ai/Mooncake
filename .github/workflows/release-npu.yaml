@@ -2,16 +2,17 @@ name: Release Ascend NPU
 
 on:
   push:
+    # vX.Y.Z, npu-vX.Y.Z and npu-vX.Y.Z.postN for NPU-only hotfixes, plus
+    # hyphenated pre-release tags (vX.Y.Z-rcN/alphaN/betaN/preN) built in place.
+    # Hyphen-free tags such as v0.3.14rc1 must not run here.
     tags:
-      - 'v*'
-      - '!v*-*'
-      - '!v*.post*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
       - 'v*-rc*'
       - 'v*-alpha*'
       - 'v*-beta*'
       - 'v*-pre*'
-      - 'npu-v*'
-      - '!npu-v*-*'
+      - 'npu-v[0-9]+.[0-9]+.[0-9]+'
+      - 'npu-v[0-9]+.[0-9]+.[0-9]+.post[0-9]+'
   workflow_dispatch:
     inputs:
       tag:

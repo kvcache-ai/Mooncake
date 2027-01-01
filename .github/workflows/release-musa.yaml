@@ -2,9 +2,13 @@ name: Release MUSA
 
 on:
   push:
+    # Stable tags (vX.Y.Z or vX.Y.Z.postN) and hyphenated pre-release tags
+    # (vX.Y.Z-rcN/alphaN/betaN/preN), which build in place and only go to the
+    # GitHub Pre-release. Hyphen-free tags such as v0.3.14rc1 must not run here:
+    # the publish jobs treat any tag without '-' as stable.
     tags:
-      - 'v*'
-      - '!v*-*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+.post[0-9]+'
       - 'v*-rc*'
       - 'v*-alpha*'
       - 'v*-beta*'
@@ -55,8 +59,8 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ "${RELEASE_TAG}" != v* || ( "${RELEASE_TAG}" == *-* && ! "${RELEASE_TAG}" =~ ^v.+-(rc|alpha|beta|pre) ) ]]; then
-            echo "::error::Tag must be a stable release tag (vX.Y.Z) or pre-release tag (vX.Y.Z-rcN/alphaN/betaN/preN)"
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$ && ! "${RELEASE_TAG}" =~ ^v.+-(rc|alpha|beta|pre) ]]; then
+            echo "::error::Tag must be a stable release tag (vX.Y.Z or vX.Y.Z.postN) or pre-release tag (vX.Y.Z-rcN/alphaN/betaN/preN)"
             exit 1
           fi
           git check-ref-format "refs/tags/${RELEASE_TAG}"
@@ -67,6 +71,22 @@ jobs:
             exit 1
           fi
           echo "Build source: ${RELEASE_TAG} at ${BUILD_SHA}"
+
+      - name: Check tag matches wheel version
+        # Pre-release tags get their version stamped from the tag further down.
+        if: ${{ !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag_version="${RELEASE_TAG#v}"
+          wheel_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' mooncake-wheel/pyproject.toml | head -n 1)"
+          if [[ "${tag_version}" != "${wheel_version}" ]]; then
+            echo "::error::Tag ${RELEASE_TAG} does not match mooncake-wheel/pyproject.toml version '${wheel_version}'; bump pyproject.toml and re-tag"
+            exit 1
+          fi
+          echo "Tag ${RELEASE_TAG} matches wheel version ${wheel_version}"
 
       - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5

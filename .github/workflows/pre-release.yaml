@@ -6,14 +6,17 @@ name: Pre-Release
 # (Ascend NPU, ROCm, XPU, MUSA, Memfabric) build and publish independently in
 # their own release-*.yaml workflows so each variant stays in sync with its
 # stable build and can be re-run or dispatched individually. No production PyPI
-# upload.
+# upload. Stable vX.Y.Z / vX.Y.Z.postN tags go to release*.yaml instead. Tags
+# that match neither set (e.g. v0.3.14a1, v0.3.14post1) trigger no workflow at
+# all. Hyphen-free pre-release tags such as v0.3.14rc1 build the core wheels
+# here but not the hardware variants, which only take hyphenated ones.
 on:
   push:
     tags:
-      - 'v*-rc*'
-      - 'v*-alpha*'
-      - 'v*-beta*'
-      - 'v*-pre*'
+      - 'v*rc*'
+      - 'v*alpha*'
+      - 'v*beta*'
+      - 'v*pre*'
 
 jobs:
   version-stamp:
