@@ -2608,33 +2608,42 @@ class ElasticBuffer:
             if async_with_compute_stream:
                 _wait_native_event_on_current_stream(event)
             scaleup_psum_cpu = psum_num_recv_tokens_per_scaleup_rank.cpu()
-            expert_psum_cpu = full_psum_num_recv_tokens_per_expert.cpu()
             actual_num_recv_tokens = int(
                 scaleup_psum_cpu[self.num_scaleup_ranks - 1].item()
             )
             actual_num_output_tokens = actual_num_recv_tokens
 
-            def _align_count(value: int) -> int:
-                return _ceil_div(value, expert_alignment) * expert_alignment
-
             if do_expand:
-                previous_psum = 0
+                # The last entry is the aligned allocation size. Each expert
+                # starts at the aligned end of the preceding expert.
+                expert_psum_cpu = full_psum_num_recv_tokens_per_expert.cpu()
+                actual_num_output_tokens = 0
                 for i in range(num_local_experts):
-                    current_psum = int(expert_psum_cpu[i].item())
-                    count = current_psum - _align_count(previous_psum)
-                    num_recv_tokens_per_expert_list.append(count)
-                    previous_psum = current_psum
-                actual_num_output_tokens = (
-                    0
-                    if num_local_experts == 0
-                    else int(expert_psum_cpu[num_local_experts - 1].item())
-                )
-            else:
-                for i in range(num_local_experts):
-                    count = int(
-                        expert_psum_cpu[i + 1].item() - expert_psum_cpu[i].item()
+                    start = actual_num_output_tokens
+                    if expert_alignment != 1:
+                        start = _ceil_div(start, expert_alignment) * expert_alignment
+                    actual_num_output_tokens = expert_psum_cpu[i].item()
+                    num_recv_tokens_per_expert_list.append(
+                        actual_num_output_tokens - start
                     )
-                    num_recv_tokens_per_expert_list.append(count)
+            elif num_local_experts < 8:
+                # Compact end offsets exclude the leading zero. For a short
+                # list, subtract backwards in place to avoid a CPU diff.
+                num_recv_tokens_per_expert_list = (
+                    handle_psum_num_recv_tokens_per_expert.cpu().tolist()
+                )
+                i = num_local_experts - 1
+                while i > 0:
+                    num_recv_tokens_per_expert_list[i] -= (
+                        num_recv_tokens_per_expert_list[i - 1]
+                    )
+                    i -= 1
+            else:
+                # Compact dispatch writes an exclusive prefix array with a
+                # leading zero. Expanded offsets above include alignment gaps.
+                num_recv_tokens_per_expert_list = (
+                    full_psum_num_recv_tokens_per_expert.cpu().diff().tolist()
+                )
 
             recv_x = recv_x[:actual_num_output_tokens]
             if recv_x_scales is not None:
