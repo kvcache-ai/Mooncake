@@ -15,17 +15,15 @@
 #include "tent/transport/fabric/fabric_transport.h"
 
 #include <glog/logging.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
-#include <fstream>
-#include <sstream>
 #include <thread>
 
 #include "tent/common/status.h"
 #include "tent/common/utils/os.h"
+#include "tent/common/utils/page_size.h"
 #include "tent/runtime/slab.h"
 #include "tent/runtime/topology.h"
 
@@ -63,30 +61,6 @@ std::vector<int> numaLocalNics(const std::vector<int>& nics, int numa_node,
 bool hasTransport(const BufferDesc& desc, TransportType type) {
     return std::find(desc.transports.begin(), desc.transports.end(), type) !=
            desc.transports.end();
-}
-
-// Kernel page size backing addr, from /proc/self/smaps. The EFA PTE budget
-// is counted in these pages.
-uint64_t detectPageSize(uint64_t addr) {
-    const uint64_t fallback = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
-    std::ifstream smaps("/proc/self/smaps");
-    std::string line;
-    bool in_range = false;
-    while (std::getline(smaps, line)) {
-        uint64_t start = 0, end = 0;
-        char dash = 0;
-        std::istringstream header(line);
-        if (header >> std::hex >> start >> dash >> end && dash == '-') {
-            in_range = addr >= start && addr < end;
-            continue;
-        }
-        if (in_range && line.rfind("KernelPageSize:", 0) == 0) {
-            uint64_t kb = 0;
-            std::istringstream(line.substr(15)) >> kb;
-            return kb ? kb * 1024 : fallback;
-        }
-    }
-    return fallback;
 }
 
 }  // namespace

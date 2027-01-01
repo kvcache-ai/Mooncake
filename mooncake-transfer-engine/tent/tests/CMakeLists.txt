@@ -147,6 +147,12 @@ target_include_directories(tent_ip_utils_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME tent_ip_utils_test COMMAND tent_ip_utils_test)
 
+add_executable(tent_page_size_test page_size_test.cpp)
+target_link_libraries(tent_page_size_test PRIVATE tent_common gtest gtest_main)
+target_include_directories(tent_page_size_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME tent_page_size_test COMMAND tent_page_size_test)
+
 # RedisMetaStore thread-safety test: drives the real get()/set()/remove() code
 # paths against a fake command runner (no live Redis), asserting that
 # client_mutex_ serializes concurrent access and that get() preserves binary
