@@ -21,6 +21,10 @@
 #include "gather_read.h"
 #include "types.h"
 #include "pinned_buffer_pool.h"
+#ifdef USE_TENT
+#include "tent/transfer_engine.h"
+#include "tent/runtime/transfer_engine_impl.h"
+#endif
 #if defined(USE_CUDA) || defined(MOONCAKE_TEST_CUDA_H2D)
 #include <cuda_runtime_api.h>
 #endif
@@ -345,6 +349,142 @@ TEST_F(TransferTaskTest, TransferSubmitterScatterUsesTentDataPath) {
     ASSERT_TRUE(operation.wait().ok());
     EXPECT_EQ(destination, source);
     EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, TransferSubmitterScatterWaitForKeepsTransferAlive) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:17937"), 0);
+    if (!engine.isUsingTent()) GTEST_SKIP() << "TENT is unavailable";
+
+    constexpr size_t kFragmentCount = 64;
+    constexpr size_t kFragmentSize = 1 << 20;
+    constexpr size_t kSize = kFragmentCount * kFragmentSize;
+    std::vector<char> source(kSize, 'T'), destination(kSize, 0);
+    std::vector<size_t> offsets(kFragmentCount),
+        lengths(kFragmentCount, kFragmentSize);
+    for (size_t i = 0; i < kFragmentCount; ++i) offsets[i] = i * kFragmentSize;
+    ASSERT_EQ(engine.registerLocalMemory(source.data(), kSize, "cpu:0"), 0);
+    ASSERT_EQ(engine.registerLocalMemory(destination.data(), kSize, "cpu:0"),
+              0);
+
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort());
+    auto operation = submitter.submitNativeScatter(
+        {{.opcode = TransferRequest::READ,
+          .remote_segment = engine.getLocalIpAndPort(),
+          .remote_base_offset = reinterpret_cast<uintptr_t>(source.data()),
+          .remote_size = kSize,
+          .local_buffer = destination.data(),
+          .local_capacity = kSize,
+          .local_offsets = offsets,
+          .remote_offsets = offsets,
+          .lengths = lengths}},
+        TransferIntent::kForegroundGet);
+    const auto first = operation.waitFor(std::chrono::nanoseconds(0));
+    ASSERT_TRUE(first.IsClock()) << first.ToString();
+    ASSERT_TRUE(operation.wait().ok());
+    EXPECT_EQ(destination, source);
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+// Keep one scatter task pending until Store explicitly cancels it, independent
+// of link speed or the scheduling of a real transport worker.
+class PendingScatterTransport : public tent::Transport {
+   public:
+    PendingScatterTransport() { caps.dram_to_dram = true; }
+
+    tent::Status addMemoryBuffer(tent::BufferDesc& desc,
+                                 const tent::MemoryOptions&) override {
+        desc.transports.push_back(tent::TCP);
+        return tent::Status::OK();
+    }
+    tent::Status removeMemoryBuffer(tent::BufferDesc&) override {
+        return tent::Status::OK();
+    }
+    tent::Status allocateSubBatch(SubBatchRef& batch, size_t) override {
+        batch = &batch_;
+        return tent::Status::OK();
+    }
+    tent::Status freeSubBatch(SubBatchRef& batch) override {
+        batch = nullptr;
+        return tent::Status::OK();
+    }
+    tent::Status submitTransferTasks(
+        SubBatchRef, const std::vector<tent::Request>& requests) override {
+        batch_.count += requests.size();
+        return tent::Status::OK();
+    }
+    tent::Status getTransferStatus(SubBatchRef, int,
+                                   tent::TransferStatus& status) override {
+        status = {canceled ? tent::CANCELED : tent::PENDING, 0};
+        return tent::Status::OK();
+    }
+    bool supportsCancellation() const override { return true; }
+    tent::Status cancelTransferTask(SubBatchRef, int) override {
+        canceled = true;
+        return tent::Status::OK();
+    }
+
+    std::atomic<bool> canceled{false};
+
+   private:
+    struct Batch : SubBatch {
+        size_t size() const override { return count; }
+        size_t count = 0;
+    } batch_;
+};
+
+class TransferEngineImplTestPeer {
+   public:
+    static void installTcp(tent::TransferEngine& engine,
+                           const std::shared_ptr<tent::Transport>& transport) {
+        engine.impl_->swapTransportForTest(tent::TCP, transport);
+    }
+};
+
+TEST_F(TransferTaskTest,
+       TransferSubmitterScatterWaitForEnforcesTransferDeadline) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "1");
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", "1");
+    ScopedEnvVar timeout("MC_TENT_TRANSFER_TIMEOUT_S", "1");
+    ScopedEnvVar config("MC_TENT_CONF", R"({"enable_runtime_queue":false})");
+    char source[64] = {}, destination[64] = {};
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    ASSERT_TRUE(engine.isUsingTent());
+    auto transport = std::make_shared<PendingScatterTransport>();
+    TransferEngineImplTestPeer::installTcp(*engine.getTentEngine(), transport);
+    ASSERT_EQ(engine.registerLocalMemory(source, sizeof(source), "cpu:0"), 0);
+    ASSERT_EQ(
+        engine.registerLocalMemory(destination, sizeof(destination), "cpu:0"),
+        0);
+
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort());
+    const std::vector<size_t> offsets{0}, lengths{sizeof(source)};
+    auto operation = submitter.submitNativeScatter(
+        {{.opcode = TransferRequest::READ,
+          .remote_segment = engine.getLocalIpAndPort(),
+          .remote_base_offset = reinterpret_cast<uintptr_t>(source),
+          .remote_size = sizeof(source),
+          .local_buffer = destination,
+          .local_capacity = sizeof(destination),
+          .local_offsets = offsets,
+          .remote_offsets = offsets,
+          .lengths = lengths}},
+        TransferIntent::kForegroundGet);
+    auto status = operation.waitFor(std::chrono::nanoseconds::zero());
+    ASSERT_TRUE(status.IsClock()) << status.ToString();
+    EXPECT_FALSE(transport->canceled);
+    const auto limit =
+        std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (status.IsClock() && std::chrono::steady_clock::now() < limit) {
+        status = operation.waitFor(std::chrono::milliseconds(20));
+    }
+    ASSERT_FALSE(status.IsClock());
+    EXPECT_FALSE(status.ok());
+    EXPECT_TRUE(transport->canceled);
+    EXPECT_EQ(operation.wait().ToString(), status.ToString());
 }
 
 TEST_F(TransferTaskTest, TransferSubmitterScatterContainsCallbackFailure) {

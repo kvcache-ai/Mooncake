@@ -40,6 +40,7 @@
 #endif
 
 #include "config.h"
+#include "master_metric_manager.h"
 #include "real_client.h"
 #include "nof/dma_buffer_allocator.h"
 #include "nof/nvmeof_initiator.h"
@@ -2235,6 +2236,632 @@ TEST_F(RealClientTest, RangedSnapshotDoesNotRefreshExpiredOrMissingEntries) {
     snapshot.emplace(key, tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
     EXPECT_EQ(read(), (std::vector<std::vector<std::vector<int64_t>>>{
                           {{toInt(ErrorCode::OBJECT_NOT_FOUND)}}}));
+}
+
+TEST_F(RealClientTest,
+       GetIntoRangesBatchesUniqueColdKeysAndSkipsRedundantRefresh) {
+    StartMasterAndSetupClient();
+    constexpr size_t kNumKeys = 32;
+    constexpr size_t kObjSize = 64;
+    std::vector<std::string> keys;
+    keys.reserve(kNumKeys);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        keys.push_back("ranged_batch_key_" + std::to_string(i));
+        std::string payload(kObjSize, static_cast<char>('a' + (i % 26)));
+        ASSERT_EQ(py_client_->put(keys.back(), std::span<const char>(payload)),
+                  0);
+    }
+
+    std::string dst0(kNumKeys * 16, '.');
+    std::string dst1(kNumKeys * 16, '.');
+    ASSERT_EQ(py_client_->register_buffer(dst0.data(), dst0.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst1.data(), dst1.size()), 0);
+
+    // Build two valid buffers reading overlapping unique keys, plus a
+    // malformed group and a null buffer whose keys must not trigger RPCs.
+    std::vector<void*> buffers = {dst0.data(), dst1.data(), nullptr};
+    std::vector<std::vector<std::string>> all_keys(3);
+    std::vector<std::vector<std::vector<size_t>>> all_dst(3), all_src(3),
+        all_sz(3);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        all_keys[0].push_back(keys[i]);
+        all_dst[0].push_back({i * 16});
+        all_src[0].push_back({8});
+        all_sz[0].push_back({16});
+
+        all_keys[1].push_back(keys[i]);
+        all_dst[1].push_back({i * 16});
+        all_src[1].push_back({24});
+        all_sz[1].push_back({16});
+    }
+    all_keys[0].push_back("malformed_unqueried_key");
+    all_dst[0].push_back({0, 8});
+    all_src[0].push_back({0});
+    all_sz[0].push_back({4});
+    all_keys[2].push_back("null_buf_unqueried_key");
+    all_dst[2].push_back({0});
+    all_src[2].push_back({0});
+    all_sz[2].push_back({4});
+
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t q_before = metrics.get_get_replica_list_requests();
+    const int64_t bq_before = metrics.get_batch_get_replica_list_requests();
+    const int64_t bq_items_before = metrics.get_batch_get_replica_list_items();
+
+    auto res = py_client_->get_into_ranges(buffers, all_keys, all_dst, all_src,
+                                           all_sz, nullptr);
+
+    EXPECT_EQ(metrics.get_get_replica_list_requests() - q_before, 0);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_requests() - bq_before, 1);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_items() - bq_items_before,
+              static_cast<int64_t>(kNumKeys));
+
+    ASSERT_EQ(res.size(), 3u);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        EXPECT_EQ(res[0][i], (std::vector<int64_t>{16}));
+        EXPECT_EQ(res[1][i], (std::vector<int64_t>{16}));
+        const std::string expected(16, static_cast<char>('a' + (i % 26)));
+        EXPECT_EQ(dst0.substr(i * 16, 16), expected);
+        EXPECT_EQ(dst1.substr(i * 16, 16), expected);
+    }
+    EXPECT_LT(res[0][kNumKeys][0], 0);
+    EXPECT_LT(res[2][0][0], 0);
+
+    // Snapshot mode with mixed cache states must issue strictly 0 master RPCs.
+    auto fresh = py_client_->batch_query({keys[0]});
+    ASSERT_EQ(fresh.size(), 1u);
+    ASSERT_TRUE(fresh[0].has_value());
+    PyClient::QueryResultCache snap;
+    snap.emplace(keys[0], *fresh[0]);
+    snap.emplace(keys[1], tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
+    snap.emplace(
+        keys[2],
+        QueryResult(
+            std::vector<Replica::Descriptor>(fresh[0]->replicas),
+            std::chrono::steady_clock::now() - std::chrono::seconds(1)));
+
+    const int64_t snap_q_before = metrics.get_get_replica_list_requests();
+    const int64_t snap_bq_before =
+        metrics.get_batch_get_replica_list_requests();
+    auto snap_res = py_client_->get_into_ranges_from_snapshot(
+        {dst0.data()}, {{keys[0], keys[1], keys[2], keys[3]}},
+        {{{0}, {16}, {32}, {48}}}, {{{0}, {0}, {0}, {0}}},
+        {{{16}, {16}, {16}, {16}}}, snap);
+    EXPECT_EQ(metrics.get_get_replica_list_requests() - snap_q_before, 0);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_requests() - snap_bq_before,
+              0);
+    EXPECT_EQ(snap_res[0][0], (std::vector<int64_t>{16}));
+    EXPECT_EQ(snap_res[0][1],
+              (std::vector<int64_t>{toInt(ErrorCode::OBJECT_NOT_FOUND)}));
+    EXPECT_EQ(snap_res[0][2],
+              (std::vector<int64_t>{toInt(ErrorCode::LEASE_EXPIRED)}));
+    EXPECT_EQ(snap_res[0][3],
+              (std::vector<int64_t>{toInt(ErrorCode::INVALID_PARAMS)}));
+
+    // Caller-cached entries with allow_query_refresh=true must still renew
+    // before transfer submission because their original fetch time is unknown.
+    PyClient::QueryResultCache caller_cache;
+    caller_cache.emplace(keys[0], *fresh[0]);
+    const int64_t cache_q_before = metrics.get_get_replica_list_requests();
+    const int64_t cache_bq_before =
+        metrics.get_batch_get_replica_list_requests();
+    const int64_t cache_bq_items_before =
+        metrics.get_batch_get_replica_list_items();
+    auto cache_res = py_client_->get_into_ranges(
+        {dst0.data()}, {{keys[0]}}, {{{0}}}, {{{0}}}, {{{16}}}, &caller_cache);
+    EXPECT_EQ(cache_res[0][0], (std::vector<int64_t>{16}));
+    EXPECT_EQ(metrics.get_get_replica_list_requests() - cache_q_before, 0);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_requests() - cache_bq_before,
+              1);
+    EXPECT_EQ(
+        metrics.get_batch_get_replica_list_items() - cache_bq_items_before, 1);
+
+    ASSERT_EQ(py_client_->unregister_buffer(dst0.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst1.data()), 0);
+}
+
+TEST_F(RealClientTest,
+       GetIntoRangesColdLocalDiskKeysBatchQueryWithoutPerKeyQueries) {
+    ScopedEnvVar local_memcpy("MC_STORE_MEMCPY", "1");
+    ScopedEnvVar heartbeat("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "bucket_storage_backend");
+    ScopedEnvVar bucket_keys("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "1");
+
+    char path[] = "/tmp/mooncake_ranged_cold_disk_XXXXXX";
+    const char* created = mkdtemp(path);
+    ASSERT_NE(created, nullptr);
+    ssd_path_ = created;
+
+    constexpr int kLeaseMs = 1500;
+    const std::string owner = "localhost:17961";
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_enable_offload(true)
+                                  .set_default_kv_lease_ttl(kLeaseMs)
+                                  .build()));
+    master_address_ = master_.master_address();
+    ASSERT_EQ(py_client_->setup_real(
+                  owner, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", master_address_, nullptr, "", true, ssd_path_),
+              0);
+
+    constexpr size_t kNumKeys = 4;
+    constexpr size_t kObjSize = 64 * 1024;
+    std::vector<std::string> keys;
+    std::vector<std::string> values;
+    keys.reserve(kNumKeys);
+    values.reserve(kNumKeys);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        keys.push_back("ranged_cold_disk_key_" + std::to_string(i));
+        values.emplace_back(kObjSize, static_cast<char>('A' + i));
+    }
+    ASSERT_TRUE(PutDiskOnly(*py_client_, owner, keys, values, kLeaseMs));
+
+    std::string dst0(kNumKeys * 64, '.');
+    std::string dst1(kNumKeys * 64, '.');
+    ASSERT_EQ(py_client_->register_buffer(dst0.data(), dst0.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst1.data(), dst1.size()), 0);
+
+    std::vector<void*> buffers = {dst0.data(), dst1.data()};
+    std::vector<std::vector<std::string>> all_keys(2, keys);
+    std::vector<std::vector<std::vector<size_t>>> all_dst(2), all_src(2),
+        all_sz(2);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        all_dst[0].push_back({i * 64});
+        all_src[0].push_back({128});
+        all_sz[0].push_back({64});
+
+        all_dst[1].push_back({i * 64});
+        all_src[1].push_back({256});
+        all_sz[1].push_back({64});
+    }
+
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t q_before = metrics.get_get_replica_list_requests();
+    const int64_t bq_before = metrics.get_batch_get_replica_list_requests();
+    const int64_t bq_items_before = metrics.get_batch_get_replica_list_items();
+
+    auto res = py_client_->get_into_ranges(buffers, all_keys, all_dst, all_src,
+                                           all_sz, nullptr);
+
+    EXPECT_EQ(metrics.get_get_replica_list_requests() - q_before, 0);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_requests() - bq_before, 1);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_items() - bq_items_before,
+              static_cast<int64_t>(kNumKeys));
+    ASSERT_EQ(res.size(), 2u);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        EXPECT_EQ(res[0][i], (std::vector<int64_t>{64}));
+        EXPECT_EQ(res[1][i], (std::vector<int64_t>{64}));
+        const std::string expected(64, static_cast<char>('A' + i));
+        EXPECT_EQ(dst0.substr(i * 64, 64), expected);
+        EXPECT_EQ(dst1.substr(i * 64, 64), expected);
+    }
+
+    ASSERT_EQ(py_client_->unregister_buffer(dst0.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst1.data()), 0);
+}
+
+TEST_F(RealClientTest,
+       GetIntoRangesCallerCacheRebuildsOnForceReplaceAndFailsOnDelete) {
+    StartMasterAndSetupClient();
+    const std::string key_replaced = "ranged_caller_cache_replaced";
+    const std::string key_deleted = "ranged_caller_cache_deleted";
+    const std::string old_payload(64, 'A');
+    const std::string new_payload(64, 'Z');
+    const std::string deleted_payload(64, 'D');
+    ASSERT_EQ(py_client_->put(key_replaced, std::span<const char>(old_payload)),
+              0);
+    ASSERT_EQ(
+        py_client_->put(key_deleted, std::span<const char>(deleted_payload)),
+        0);
+
+    auto queried = py_client_->batch_query({key_replaced, key_deleted});
+    ASSERT_EQ(queried.size(), 2u);
+    ASSERT_TRUE(queried[0].has_value());
+    ASSERT_TRUE(queried[1].has_value());
+    PyClient::QueryResultCache caller_cache;
+    caller_cache.emplace(key_replaced, *queried[0]);
+    caller_cache.emplace(key_deleted, *queried[1]);
+
+    // Force-remove ignores active leases: replace one key with a new replica
+    // and delete the other before get_into_ranges runs with the stale cache.
+    ASSERT_EQ(py_client_->remove(key_replaced, /*force=*/true), 0);
+    ASSERT_EQ(py_client_->put(key_replaced, std::span<const char>(new_payload)),
+              0);
+    ASSERT_EQ(py_client_->remove(key_deleted, /*force=*/true), 0);
+
+    std::string dst(64, '.');
+    ASSERT_EQ(py_client_->register_buffer(dst.data(), dst.size()), 0);
+    auto res = py_client_->get_into_ranges(
+        {dst.data()}, {{key_replaced, key_deleted}}, {{{0}, {32}}},
+        {{{0}, {0}}}, {{{16}, {16}}}, &caller_cache);
+    ASSERT_EQ(res.size(), 1u);
+    ASSERT_EQ(res[0].size(), 2u);
+    EXPECT_EQ(res[0][0], (std::vector<int64_t>{16}));
+    EXPECT_EQ(dst.substr(0, 16), std::string(16, 'Z'));
+    EXPECT_EQ(res[0][1],
+              (std::vector<int64_t>{toInt(ErrorCode::OBJECT_NOT_FOUND)}));
+    ASSERT_EQ(py_client_->unregister_buffer(dst.data()), 0);
+}
+
+TEST_F(RealClientTest,
+       GetIntoRangesRenewsMemoryAfterSlowBlockingReadsAndTrimsFinishedKeys) {
+    ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "distributed_storage_backend");
+    ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                              "16777216");
+    ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
+    ScopedEnvVar dfs_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
+    ScopedEnvVar dfs_alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
+    ScopedEnvVar dfs_eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
+    ScopedEnvVar dfs_deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
+    ScopedEnvVar dfs_single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    char path[] = "/tmp/mooncake_ranged_slow_disk_XXXXXX";
+    const char* created = mkdtemp(path);
+    ASSERT_NE(created, nullptr);
+    ssd_path_ = created;
+    ScopedEnvVar dfs_root("MOONCAKE_DFS_ROOT_DIR", ssd_path_.c_str());
+
+    constexpr int kLeaseMs = 100;
+    const std::string owner = "localhost:17962";
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_default_kv_lease_ttl(kLeaseMs)
+                                  .build()));
+    master_address_ = master_.master_address();
+    ASSERT_EQ(py_client_->setup_real(
+                  owner, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", master_address_, nullptr, "", true, ssd_path_),
+              0);
+
+    constexpr size_t kDiskObjSize = 256 * 1024;
+    constexpr size_t kSlowChunkSize = 128 * 1024;
+    ReplicateConfig dfs_config;
+    dfs_config.replica_num = 1;
+    dfs_config.dfs_replica_num = 1;
+
+    const std::string key_finished = "ranged_trim_finished_disk";
+    const std::string key_slow = "ranged_trim_slow_disk";
+    const std::string key_calib = "ranged_trim_calib_disk";
+    const std::string key_mem_before = "ranged_before_slow_disk_mem";
+    const std::string key_mem_after = "ranged_after_slow_disk_mem";
+
+    std::string finished_payload(kDiskObjSize, 'F');
+    std::string slow_payload(kDiskObjSize, 'S');
+    std::string calib_payload(kDiskObjSize, 'C');
+    std::string mem_before_payload(64, 'B');
+    std::string mem_after_payload(64, 'M');
+    ASSERT_EQ(py_client_->put(key_slow, slow_payload, dfs_config), 0);
+    ASSERT_EQ(py_client_->put(key_calib, calib_payload, dfs_config), 0);
+    ASSERT_EQ(
+        py_client_->batch_replica_clear({key_slow, key_calib}, owner).size(),
+        2u);
+    ASSERT_EQ(py_client_->put(key_mem_before,
+                              std::span<const char>(mem_before_payload)),
+              0);
+    ASSERT_EQ(py_client_->put(key_mem_after,
+                              std::span<const char>(mem_after_payload)),
+              0);
+
+    std::string dst_small(192, '.');
+    std::string dst_slow(kSlowChunkSize, '.');
+    ASSERT_EQ(py_client_->register_buffer(dst_small.data(), dst_small.size()),
+              0);
+    ASSERT_EQ(py_client_->register_buffer(dst_slow.data(), dst_slow.size()), 0);
+
+    // Warm the DFS read path, then measure the marginal cost per partial DFS
+    // read by subtracting a 1-range baseline (which includes fixed RPC cost)
+    // from a 33-range batch so slow_ranges reliably exceeds the short TTL.
+    constexpr size_t kCalibExtraRanges = 32;
+    std::vector<size_t> calib1_dst(1, 0), calib1_src(1, 0),
+        calib1_sz(1, kSlowChunkSize);
+    std::vector<size_t> calib33_dst(1 + kCalibExtraRanges, 0),
+        calib33_src(1 + kCalibExtraRanges, 0),
+        calib33_sz(1 + kCalibExtraRanges, kSlowChunkSize);
+    (void)py_client_->get_into_ranges({dst_slow.data()}, {{key_calib}},
+                                      {{calib33_dst}}, {{calib33_src}},
+                                      {{calib33_sz}}, nullptr);
+    const auto base_start = std::chrono::steady_clock::now();
+    auto base_res = py_client_->get_into_ranges(
+        {dst_slow.data()}, {{key_calib}}, {{calib1_dst}}, {{calib1_src}},
+        {{calib1_sz}}, nullptr);
+    const auto base_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - base_start)
+                             .count();
+    ASSERT_EQ(base_res.size(), 1u);
+    ASSERT_EQ(base_res[0][0].size(), 1u);
+
+    const auto calib_start = std::chrono::steady_clock::now();
+    auto calib_res = py_client_->get_into_ranges(
+        {dst_slow.data()}, {{key_calib}}, {{calib33_dst}}, {{calib33_src}},
+        {{calib33_sz}}, nullptr);
+    const auto calib_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - calib_start)
+                              .count();
+    ASSERT_EQ(calib_res.size(), 1u);
+    ASSERT_EQ(calib_res[0][0].size(), 1 + kCalibExtraRanges);
+    const int64_t marginal_us = std::max<int64_t>(1, calib_us - base_us);
+    size_t slow_ranges = std::clamp<size_t>(
+        static_cast<size_t>((kCalibExtraRanges * (kLeaseMs * 4000LL)) /
+                            marginal_us),
+        64, 65536);
+
+    int64_t elapsed_ms = 0;
+    std::string tested_finished_key;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        tested_finished_key = key_finished + "_" + std::to_string(attempt);
+        ASSERT_EQ(
+            py_client_->put(tested_finished_key, finished_payload, dfs_config),
+            0);
+        ASSERT_EQ(py_client_->batch_replica_clear({tested_finished_key}, owner)
+                      .size(),
+                  1u);
+        std::vector<size_t> slow_dst(slow_ranges, 0);
+        std::vector<size_t> slow_src(slow_ranges, 0);
+        std::vector<size_t> slow_sz(slow_ranges, kSlowChunkSize);
+
+        const auto start = std::chrono::steady_clock::now();
+        auto res = py_client_->get_into_ranges(
+            {dst_small.data(), dst_slow.data(), dst_small.data()},
+            {{tested_finished_key, key_mem_before},
+             {key_slow},
+             {key_mem_after}},
+            {{{0}, {128}}, {slow_dst}, {{64}}}, {{{0}, {0}}, {slow_src}, {{0}}},
+            {{{64}, {64}}, {slow_sz}, {{64}}}, nullptr);
+        elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - start)
+                         .count();
+
+        ASSERT_EQ(res.size(), 3u);
+        EXPECT_EQ(res[0][0], (std::vector<int64_t>{64}));
+        EXPECT_EQ(dst_small.substr(0, 64), std::string(64, 'F'));
+        EXPECT_EQ(res[0][1], (std::vector<int64_t>{64}));
+        EXPECT_EQ(dst_small.substr(128, 64), std::string(64, 'B'));
+        ASSERT_EQ(res[1][0].size(), slow_ranges);
+        for (int64_t bytes : res[1][0]) {
+            EXPECT_EQ(bytes, static_cast<int64_t>(kSlowChunkSize));
+        }
+        EXPECT_EQ(res[2][0], (std::vector<int64_t>{64}));
+        EXPECT_EQ(dst_small.substr(64, 64), std::string(64, 'M'));
+
+        if (elapsed_ms >= kLeaseMs + 20) break;
+        slow_ranges = std::min<size_t>(slow_ranges * 2, 131072);
+    }
+
+    // Hard-assert the blocking read lasted past the lease TTL so we genuinely
+    // exercised both scatter renewals (before and after slow blocking I/O) and
+    // trimming of the finished key.
+    ASSERT_GE(elapsed_ms, kLeaseMs + 20);
+    EXPECT_EQ(py_client_->remove(tested_finished_key), 0);
+
+    ASSERT_EQ(py_client_->unregister_buffer(dst_small.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_slow.data()), 0);
+}
+
+TEST_F(RealClientTest, GetIntoRangesRetiredScatterSourceKeepsOriginalDeadline) {
+    ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "distributed_storage_backend");
+    ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                              "16777216");
+    ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
+    ScopedEnvVar dfs_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
+    ScopedEnvVar dfs_alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
+    ScopedEnvVar dfs_eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
+    ScopedEnvVar dfs_deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
+    ScopedEnvVar dfs_single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    char path[] = "/tmp/mooncake_ranged_retired_src_XXXXXX";
+    const char* created = mkdtemp(path);
+    ASSERT_NE(created, nullptr);
+    ssd_path_ = created;
+    ScopedEnvVar dfs_root("MOONCAKE_DFS_ROOT_DIR", ssd_path_.c_str());
+
+    constexpr int kLeaseMs = 600;
+    const std::string owner = "localhost:17963";
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_default_kv_lease_ttl(kLeaseMs)
+                                  .build()));
+    master_address_ = master_.master_address();
+    ASSERT_EQ(py_client_->setup_real(
+                  owner, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", master_address_, nullptr, "", true, ssd_path_),
+              0);
+
+    constexpr size_t kDiskObjSize = 512 * 1024;
+    constexpr size_t kSlowChunkSize = 256 * 1024;
+    ReplicateConfig dfs_config;
+    dfs_config.replica_num = 1;
+    dfs_config.dfs_replica_num = 1;
+
+    const std::string key_slow = "ranged_retired_slow_disk";
+    const std::string key_calib = "ranged_retired_calib_disk";
+    std::string slow_payload(kDiskObjSize, 'S');
+    std::string calib_payload(kDiskObjSize, 'C');
+    ASSERT_EQ(py_client_->put(key_slow, slow_payload, dfs_config), 0);
+    ASSERT_EQ(py_client_->put(key_calib, calib_payload, dfs_config), 0);
+    ASSERT_EQ(
+        py_client_->batch_replica_clear({key_slow, key_calib}, owner).size(),
+        2u);
+
+    std::string dst_mem(128, '.');
+    std::string dst_slow(kSlowChunkSize, '.');
+    ASSERT_EQ(py_client_->register_buffer(dst_mem.data(), dst_mem.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst_slow.data(), dst_slow.size()), 0);
+
+    // Calibrate marginal DFS range cost to target ~70% of kLeaseMs (past
+    // refresh_at at 50% yet safely before the original expires_at at 100%).
+    constexpr size_t kCalibExtraRanges = 32;
+    std::vector<size_t> calib1_dst(1, 0), calib1_src(1, 0),
+        calib1_sz(1, kSlowChunkSize);
+    std::vector<size_t> calib33_dst(1 + kCalibExtraRanges, 0),
+        calib33_src(1 + kCalibExtraRanges, 0),
+        calib33_sz(1 + kCalibExtraRanges, kSlowChunkSize);
+    (void)py_client_->get_into_ranges({dst_slow.data()}, {{key_calib}},
+                                      {{calib33_dst}}, {{calib33_src}},
+                                      {{calib33_sz}}, nullptr);
+    const auto base_start = std::chrono::steady_clock::now();
+    auto base_res = py_client_->get_into_ranges(
+        {dst_slow.data()}, {{key_calib}}, {{calib1_dst}}, {{calib1_src}},
+        {{calib1_sz}}, nullptr);
+    const auto base_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - base_start)
+                             .count();
+    ASSERT_EQ(base_res.size(), 1u);
+    const auto calib_start = std::chrono::steady_clock::now();
+    auto calib_res = py_client_->get_into_ranges(
+        {dst_slow.data()}, {{key_calib}}, {{calib33_dst}}, {{calib33_src}},
+        {{calib33_sz}}, nullptr);
+    const auto calib_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - calib_start)
+                              .count();
+    ASSERT_EQ(calib_res.size(), 1u);
+    const int64_t marginal_us = std::max<int64_t>(1, calib_us - base_us);
+    constexpr int64_t kTargetWithinDeadlineMs = (kLeaseMs * 70) / 100;
+    constexpr size_t kMaxSlowRanges = 524288;
+    size_t slow_ranges = std::clamp<size_t>(
+        static_cast<size_t>(
+            (kCalibExtraRanges * kTargetWithinDeadlineMs * 1000LL) /
+            marginal_us),
+        64, kMaxSlowRanges);
+
+    auto& metrics = MasterMetricManager::instance();
+    const std::string original(64, 'A');
+    const std::string replacement(64, 'B');
+
+    struct RunResult {
+        std::vector<std::vector<std::vector<int64_t>>> res;
+        int64_t elapsed_ms = 0;
+        int64_t bq_before = 0;
+        int64_t bq_after_upsert = 0;
+        int64_t bq_after_call = 0;
+        int upsert_rc = -1;
+        bool observed_upfront_bq = false;
+    };
+    auto run_with_mid_call_upsert = [&](const std::string& key_mem,
+                                        size_t ranges) -> RunResult {
+        RunResult out;
+        EXPECT_EQ(py_client_->put(key_mem, std::span<const char>(original)), 0);
+        std::fill(dst_mem.begin(), dst_mem.end(), '.');
+        std::vector<size_t> slow_dst(ranges, 0);
+        std::vector<size_t> slow_src(ranges, 0);
+        std::vector<size_t> slow_sz(ranges, kSlowChunkSize);
+
+        out.bq_before = metrics.get_batch_get_replica_list_requests();
+        std::atomic<bool> call_done{false};
+        std::thread upsert_thread([&]() {
+            const auto wait_deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!call_done.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < wait_deadline) {
+                if (metrics.get_batch_get_replica_list_requests() >
+                    out.bq_before) {
+                    out.observed_upfront_bq = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!out.observed_upfront_bq) return;
+            // Allow the in-proc upfront BatchQuery response to complete and
+            // plan the first memory group before replacing the replica.
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            out.upsert_rc =
+                py_client_->upsert(key_mem, std::span<const char>(replacement));
+            out.bq_after_upsert = metrics.get_batch_get_replica_list_requests();
+        });
+
+        const auto start = std::chrono::steady_clock::now();
+        // Buffer 0 plans key_mem with the original replica before slow DFS I/O;
+        // Buffer 2 plans key_mem again after renewal sees the upserted replica.
+        out.res = py_client_->get_into_ranges(
+            {dst_mem.data(), dst_slow.data(), dst_mem.data()},
+            {{key_mem}, {key_slow}, {key_mem}}, {{{0}}, {slow_dst}, {{64}}},
+            {{{0}}, {slow_src}, {{0}}}, {{{64}}, {slow_sz}, {{64}}}, nullptr);
+        out.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+        call_done.store(true, std::memory_order_release);
+        upsert_thread.join();
+        out.bq_after_call = metrics.get_batch_get_replica_list_requests();
+        return out;
+    };
+
+    // Phase 1: renewal sees the replaced replica past refresh_at, while the
+    // original deadline is still live. The first scatter read must succeed on
+    // the retired source ('A') and the post-renewal group must read the new
+    // replica ('B'), proving renewal observed the upsert without failing the
+    // retired source early.
+    bool verified_before_deadline = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const std::string key_mem =
+            "ranged_retired_live_" + std::to_string(attempt);
+        auto run = run_with_mid_call_upsert(key_mem, slow_ranges);
+        ASSERT_TRUE(run.observed_upfront_bq);
+        ASSERT_EQ(run.upsert_rc, 0);
+        ASSERT_EQ(run.res.size(), 3u);
+
+        const bool upsert_before_renewal =
+            run.bq_after_upsert == run.bq_before + 1;
+        const bool renewed_during_call = run.bq_after_call >= run.bq_before + 2;
+        if (upsert_before_renewal && renewed_during_call &&
+            run.elapsed_ms >= kLeaseMs / 2 + 50 &&
+            run.elapsed_ms < kLeaseMs - 80) {
+            EXPECT_EQ(run.res[0][0], (std::vector<int64_t>{64}));
+            EXPECT_EQ(dst_mem.substr(0, 64), original);
+            EXPECT_EQ(run.res[2][0], (std::vector<int64_t>{64}));
+            EXPECT_EQ(dst_mem.substr(64, 64), replacement);
+            verified_before_deadline = true;
+            break;
+        }
+        // Proportional scaling toward the window midpoint avoids 2x/0.5x
+        // oscillation around [0.5*TTL, TTL).
+        const int64_t observed_ms = std::max<int64_t>(1, run.elapsed_ms);
+        size_t next_ranges = static_cast<size_t>(
+            (static_cast<int64_t>(slow_ranges) * kTargetWithinDeadlineMs) /
+            observed_ms);
+        if (next_ranges == slow_ranges) {
+            next_ranges = run.elapsed_ms < kTargetWithinDeadlineMs
+                              ? slow_ranges + 16
+                              : std::max<size_t>(16, slow_ranges / 2);
+        }
+        slow_ranges = std::clamp<size_t>(next_ranges, 16, kMaxSlowRanges);
+    }
+    ASSERT_TRUE(verified_before_deadline);
+
+    // Phase 2: once slow DFS I/O pushes completion past the original deadline,
+    // the retired source must NOT have been renewed and must fail with
+    // LEASE_EXPIRED, while the post-renewal group reading the new replica
+    // continues to succeed.
+    size_t expired_ranges =
+        std::clamp<size_t>((slow_ranges * 22) / 10, 64, kMaxSlowRanges);
+    bool verified_past_deadline = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const std::string key_mem =
+            "ranged_retired_expired_" + std::to_string(attempt);
+        auto run = run_with_mid_call_upsert(key_mem, expired_ranges);
+        ASSERT_TRUE(run.observed_upfront_bq);
+        ASSERT_EQ(run.upsert_rc, 0);
+        ASSERT_EQ(run.res.size(), 3u);
+
+        if (run.bq_after_upsert == run.bq_before + 1 &&
+            run.bq_after_call >= run.bq_before + 2 &&
+            run.elapsed_ms >= kLeaseMs + 100) {
+            EXPECT_EQ(run.res[0][0],
+                      (std::vector<int64_t>{toInt(ErrorCode::LEASE_EXPIRED)}));
+            EXPECT_EQ(run.res[2][0], (std::vector<int64_t>{64}));
+            EXPECT_EQ(dst_mem.substr(64, 64), replacement);
+            verified_past_deadline = true;
+            break;
+        }
+        expired_ranges = std::min<size_t>(expired_ranges * 2, kMaxSlowRanges);
+    }
+    ASSERT_TRUE(verified_past_deadline);
+
+    ASSERT_EQ(py_client_->unregister_buffer(dst_mem.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_slow.data()), 0);
 }
 
 // Test Get Operation will fail if the lease has expired.
