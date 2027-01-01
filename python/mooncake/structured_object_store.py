@@ -278,22 +278,15 @@ class _PoolBackedNdarray(np.ndarray):
             if shape
             else dtype.itemsize
         )
-        array = (
-            np.ctypeslib.as_array(
-                (ctypes.c_uint8 * nbytes).from_address(owner.lease.ptr)
-            )
-            .view(dtype)
-            .reshape(shape)
-            .view(cls)
-        )
+        # Make the lease holder the root array so plain NumPy views and
+        # torch.from_numpy rows keep the buffer alive after decoding.
+        buffer = (ctypes.c_uint8 * nbytes).from_address(owner.lease.ptr)
+        array = super().__new__(cls, (nbytes,), dtype=np.uint8, buffer=buffer)
         array._mooncake_pool_owner = owner
-        return array
+        return array.view(dtype).reshape(shape)
 
     def __array_finalize__(self, obj: Any) -> None:
-        # WARNING: slicing/viewing propagates the same _PoolLeaseOwner to the
-        # derived array. If the original array is GC'd first its __del__
-        # releases the pool lease, leaving the slice pointing at freed memory.
-        # Callers must ensure the original array outlives any derived views.
+        # Keep the same owner accessible to release_result on derived views.
         if obj is not None:
             self._mooncake_pool_owner = getattr(obj, "_mooncake_pool_owner", None)
 
@@ -1689,6 +1682,7 @@ class MooncakeBundleTransfer:
             raise ValueError(
                 "DataProto structured non-tensor slicing currently requires step=1"
             )
+        end = max(start, end)
         codec = encoded["codec"]
         payload_members = encoded["payload_members"]
         manifest = self._bundle_store.resolve_manifest(stage_ref)
