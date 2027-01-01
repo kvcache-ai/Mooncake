@@ -347,6 +347,11 @@ void RdmaTransport::recordClassicCongestionControlMode(
 #endif
 
 RdmaTransport::~RdmaTransport() {
+    // Drain any in-flight passive handshake callback before clearing
+    // context_list_, even if RdmaTransport is destroyed outside freeEngine().
+    if (metadata_) {
+        metadata_->stopHandshakeDaemon();
+    }
     stopNotifyWorker();
     if (notify_wakeup_fd_ >= 0) close(notify_wakeup_fd_);
 #ifdef CONFIG_USE_BATCH_DESC_SET
