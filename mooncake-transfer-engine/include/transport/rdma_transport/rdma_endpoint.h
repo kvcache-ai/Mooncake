@@ -275,6 +275,8 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
 
     mutable RWSpinlock lock_;
     std::vector<ibv_qp *> qp_list_;
+    // Starts at the creation time, so that a restarted process does not repeat
+    // the values of the previous one.
     uint64_t qp_generation_;
     // Protected by its own mutex so send-slot waits never hold lock_.
     struct NotifyState {
@@ -303,6 +305,7 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     std::atomic<RailCounters *> rail_counters_{nullptr};
 #endif
     std::vector<uint32_t> peer_qp_num_list_;
+    uint64_t peer_qp_generation_ = 0;
     std::optional<PeerAutoGidSelection> connected_auto_gid_;
     bool has_connected_;
     std::atomic<uint64_t> ready_wait_start_ts_;

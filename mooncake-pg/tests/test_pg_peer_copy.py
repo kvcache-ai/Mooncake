@@ -100,6 +100,8 @@ def _routing_errors(ctx: MooncakePGWorkerContext) -> list:
     for dtype, numel, modulus in (
         (torch.float32, ALL_REDUCE_NUMEL, 61),
         (torch.bfloat16, ALL_REDUCE_NUMEL, 61),
+        # 65,537 int4 vectors exercise the aligned loop and its remainder.
+        (torch.int8, 1024 * 1024 + 16, 31),
         (torch.int8, INT8_NUMEL, 31),
     ):
         tensor = _pattern(numel, rank, dtype, device, modulus)
@@ -233,6 +235,38 @@ def _invalid_policy_worker(ctx: MooncakePGWorkerContext, policy: str) -> None:
         ctx.record_result({"error": str(error)})
     else:
         ctx.record_result({"error": None})
+
+
+def _all_gather_slices_worker(ctx: MooncakePGWorkerContext) -> None:
+    """Alternate staged in-place and disjoint outputs across half reuse."""
+    _use_legacy_worker("on")
+    device = ctx.init_group()
+    # Two 8 MiB chunks and a short tail. Rank 1's final output stride is
+    # the full input size, while the tail in staging has a stride of 29.
+    errors = []
+    odd = 16 * 1024 * 1024 + 29
+    # With the same odd pitch, align neither local slice, only rank 0,
+    # then only rank 1 (3 + 29 is a multiple of 16).
+    cases = ((24 * 1024 * 1024, 16), (odd, 1), (odd, 16), (odd, 3))
+    for case, (n, guard) in enumerate(cases):
+        storage = torch.empty(2 * n + 2 * guard, dtype=torch.int8, device=device)
+        output = storage[guard:-guard]
+        if output.data_ptr() % 16 != guard % 16:
+            errors.append(f"unexpected output alignment for {n=} {guard=}")
+        for in_place in (True, False):
+            # Distinguish fresh data from the previous call's staged slice.
+            salt = 4 * case + (0 if in_place else 2)
+            parts = [_pattern(n, salt + rank, torch.int8, device) for rank in range(2)]
+            storage.fill_(-1)
+            source = parts[ctx.rank]
+            if in_place:
+                source = output.narrow(0, ctx.rank * n, n).copy_(source)
+            dist.all_gather_into_tensor(output, source)
+            name = f"all_gather {n=} {guard=} {in_place=}"
+            _check(errors, name, output, torch.cat(parts))
+            if (storage[:guard] != -1).any() or (storage[-guard:] != -1).any():
+                errors.append(f"{name} wrote outside the output")
+    ctx.record_result({"errors": errors})
 
 
 def _back_to_back_worker(ctx: MooncakePGWorkerContext) -> None:
@@ -828,6 +862,12 @@ class TestMooncakePGPeerCopyCUDA(MooncakePGCUDABackendTestCase):
 
     def test_back_to_back_multichunk_collectives(self) -> None:
         self.assert_no_errors(self.spawn_backend_and_collect(_back_to_back_worker))
+
+    def test_two_rank_all_gather_local_slice_and_tail(self) -> None:
+        if _copy_peer_counts(2, nvlink_only=False) != [1, 1]:
+            self.skipTest("requires bidirectional CUDA peer access")
+        rows = self.spawn_backend_and_collect(_all_gather_slices_worker, world_size=2)
+        self.assert_no_errors(rows)
 
     def test_collective_while_default_stream_waits(self) -> None:
         if not _all_pairs_have_nvlink(self.world_size):

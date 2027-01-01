@@ -306,8 +306,11 @@ JSON object or a file path:
 ```
 
 Strict mode causes native MNNVL loading without needing `MC_ENABLE_MNNVL`.
-For non-strict native use, set `MC_ENABLE_MNNVL=1`; the `enable` key alone is
-not a substitute for the current loader's activation condition.
+For non-strict native use, set `MC_ENABLE_MNNVL=1` or set
+`transports/mnnvl/enable` to `true` (the classic `protocol=mnnvl` wrapper sets
+the latter). `MC_ENABLE_MNNVL` stays presence-based: the document cannot
+disable that trigger, but an explicit `transports/mnnvl/enable: false` still
+keeps the MNNVL transport from loading.
 
 ### Metrics
 
@@ -335,6 +338,11 @@ For a classic MNNVL deployment, the established selection pattern is:
 export SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK
 export MC_FORCE_MNNVL=1
 ```
+
+Recent SGLang renames this variable to `SGLANG_CUSTOM_MEM_POOL` and keeps
+`SGLANG_MOONCAKE_CUSTOM_MEM_POOL` as a deprecated alias. The former name shown
+here works on every SGLang version; switch to the new name (or set both to the
+same value in mixed-version fleets) once all nodes run a release that has it.
 
 Use a compatible `USE_MNNVL` build on both sides, with TENT selection variables
 unset. Keep `MC_INTRANODE_NVLINK` and forced TCP unset. Check the installed

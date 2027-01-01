@@ -1,3 +1,29 @@
+use super::helpers::{
+    compatibility_matches, now_ms, should_mark_runtime_suspect_after_allocator_error,
+};
+use super::membership_sync::refresh_live_client_cache;
+use super::publication::Publication;
+use super::state_core::{
+    cached_live_client_snapshot, PreferredSegmentSource, ReplicaPlacementCandidate,
+    ReplicaPlacementTarget, ReplicaWriteTarget, StorageRuntimeReservationRequest, WriteMode,
+};
+use super::types::{ObjectRef, ReplicationPolicy};
+use super::MooncakeCompatibilityFacade;
+use super::{
+    cold_tier, pending_publish_deadline_ms, remote, StoreClient, DEFAULT_PUT_WRITE_RETRY_LIMIT,
+    DEFAULT_REQUEST_TIMEOUT_CAP, DEFAULT_SUSPECT_RUNTIME_TTL,
+};
+use crate::observability::{registry, OperationTracker};
+use crate::placement::PlacementPlanner;
+use mooncake_store_core::{
+    ClientLease, ClientLifecycleState, ClientRuntimeId, HandoffPlan, ObjectKey, ObjectRoute,
+    ReplicaRoute, Result, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+};
+use mooncake_store_route::placement::ResolvedReplicationPolicy;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{debug, info, info_span, warn};
+
 struct PreferredSegmentReservationContext<'a> {
     tenant: &'a str,
     key: &'a str,
@@ -17,7 +43,7 @@ impl StoreClient {
             .saturating_add(Duration::from_secs(5))
     }
 
-    fn pin_draining_lease_for_evacuation(&self) -> Result<()> {
+    pub(super) fn pin_draining_lease_for_evacuation(&self) -> Result<()> {
         mooncake_store_lifecycle::renew_draining_lease(
             &self.lifecycle_state,
             || self.lease(),
@@ -28,9 +54,7 @@ impl StoreClient {
                         .min(u128::from(u64::MAX)) as u64,
                 )
             },
-            |lease| {
-                cold_tier::nof::upsert_client_lease_preserving_nof_labels(self.metadata.as_ref(), lease)
-            },
+            |lease| self.nodes.publish_lease(lease),
         )
     }
 
@@ -46,7 +70,7 @@ impl StoreClient {
         )
     }
 
-    fn reserve_local_pending(
+    pub(super) fn reserve_local_pending(
         &self,
         owner: &ClientRuntimeId,
         segment_name: Option<&SegmentName>,
@@ -80,32 +104,28 @@ impl StoreClient {
         }
     }
 
-    fn set_lifecycle_state(&self, next_state: ClientLifecycleState) {
+    pub(super) fn set_lifecycle_state(&self, next_state: ClientLifecycleState) {
         self.lifecycle_state.set(next_state);
     }
 
     fn run_cold_tier_startup_after_local_memory_registration(&self, lease: &ClientLease) {
         let deferred = std::mem::take(&mut *self.deferred_cold_tier_reconciles.lock());
         if !deferred.is_empty() {
-            run_deferred_cold_tier_reconciles(
-                deferred,
-                self.metadata.as_ref(),
-                self.route_directory.as_ref(),
-                lease,
-            );
+            self.storage_owner.run_deferred_reconciles(deferred, lease);
         }
-        if let Err(error) = self.cold_tier.run_startup(self.storage_owner.clone(), lease) {
+        if let Err(error) = self
+            .cold_tier
+            .run_startup(self.storage_owner.clone(), lease)
+        {
             tracing::warn!(error = %error, "cold tier startup deferred to background tick");
         }
     }
 
-    fn complete_startup_activation_after_local_memory_registration(&self) -> Result<()> {
+    pub(super) fn complete_startup_activation_after_local_memory_registration(&self) -> Result<()> {
         self.startup_activation.complete(
             &self.lifecycle_state,
             || self.lease(),
-            |lease| {
-                cold_tier::nof::upsert_client_lease_preserving_nof_labels(self.metadata.as_ref(), lease)
-            },
+            |lease| self.nodes.publish_lease(lease),
             |lease| self.run_cold_tier_startup_after_local_memory_registration(lease),
         )
     }
@@ -125,12 +145,8 @@ impl StoreClient {
         &self,
         current_state: ClientLifecycleState,
     ) -> Result<Option<HandoffPlan>> {
-        mooncake_store_lifecycle::targeted_handoff(
-            self.metadata.as_ref(),
-            &self.lease.runtime,
-            current_state,
-            Self::current_time_ms,
-        )
+        self.nodes
+            .targeted_handoff(&self.lease.runtime, current_state, Self::current_time_ms)
     }
 
     pub fn activate_if_targeted_handoff(&mut self) -> Result<Option<HandoffPlan>> {
@@ -146,12 +162,12 @@ impl StoreClient {
             return Ok(Some(self.lifecycle_state()));
         }
         let _ = refresh_live_client_cache(
-            self.metadata.as_ref(),
+            &self.nodes,
             &self.live_client_cache,
             "live_client_snapshot_runtime_state",
         );
         Ok(self
-            .metadata
+            .nodes
             .get_client_lease(runtime)?
             .filter(|lease| compatibility_matches(&self.lease, lease))
             .map(|lease| lease.state))
@@ -161,9 +177,9 @@ impl StoreClient {
         &mut self,
         successor: &ClientRuntimeId,
     ) -> Result<usize> {
-        if self.lifecycle_state() != ClientLifecycleState::Draining {
-            self.enter_draining()?;
-        }
+        mooncake_store_lifecycle::prepare_evacuation(self.lifecycle_state(), || {
+            self.enter_draining()
+        })?;
         self.evacuate_owned_replicas_to_runtime_when_draining(successor)
     }
 
@@ -171,14 +187,9 @@ impl StoreClient {
         &self,
         successor: &ClientRuntimeId,
     ) -> Result<usize> {
-        if !self.has_active_compatible_runtime(successor, false)?
-            && !self.has_active_compatible_runtime(successor, true)?
-        {
-            return Err(StoreError::InvalidState(format!(
-                "hot-upgrade successor {} is not active",
-                successor
-            )));
-        }
+        mooncake_store_lifecycle::require_active_successor(successor, |refresh| {
+            self.has_active_compatible_runtime(successor, refresh)
+        })?;
         self.pin_draining_lease_for_evacuation()?;
 
         let _span = info_span!(
@@ -211,9 +222,9 @@ impl StoreClient {
         .entered();
         let tracker = OperationTracker::new("evacuate_owned_replicas_via");
         let result = (|| {
-            if self.lifecycle_state() != ClientLifecycleState::Draining {
-                self.enter_draining()?;
-            }
+            mooncake_store_lifecycle::prepare_evacuation(self.lifecycle_state(), || {
+                self.enter_draining()
+            })?;
             let Some(state) = writer.runtime_state(&self.lease.runtime)? else {
                 return Err(StoreError::NotFound(format!(
                     "runtime {} is not available",
@@ -254,17 +265,13 @@ impl StoreClient {
         let result = (|| {
             let refreshed_transports =
                 self.repair_local_transport_metadata_after_heartbeat_recovery()?;
-            bootstrap_route_policy(
-                self.metadata.as_ref(),
-                &self.lease(),
+            self.route_ops().restore_route_policy(
                 &self.default_tenant,
                 self.route_control,
                 self.route_topk,
             )?;
             let announcements = self.allocator.lock().announcements();
-            for announcement in &announcements {
-                self.metadata.publish_segment(announcement)?;
-            }
+            self.nodes.publish_segments(&announcements)?;
             self.cold_tier
                 .repair_after_metadata_recovery(self.storage_owner.as_ref())?;
             Ok((announcements.len(), refreshed_transports))
@@ -317,8 +324,8 @@ impl StoreClient {
         &self.default_tenant
     }
 
-    pub(crate) fn ensure_control_plane_tenant(&self, tenant: &str) -> Result<()> {
-        if let Some(bound_tenant) = self.metadata.bound_tenant() {
+    pub(super) fn ensure_control_plane_tenant(&self, tenant: &str) -> Result<()> {
+        if let Some(bound_tenant) = self.bound_tenant.as_deref() {
             if bound_tenant != tenant {
                 return Err(StoreError::InvalidState(format!(
                     "StoreClient is bound to tenant {bound_tenant}, but the request targets tenant {tenant}; build a StoreClient for the target tenant"
@@ -349,8 +356,9 @@ impl StoreClient {
             .expires_at_ms
             .max(Self::current_time_ms().saturating_add(30_000));
 
-        let mut builder = StoreClientBuilder::new(self.metadata.clone(), helper_stable_id)
-            .tenant_scoped_metadata()
+        let mut builder = self
+            .helpers
+            .builder(helper_stable_id)
             .state(ClientLifecycleState::Active)
             .activate_on_local_memory_registration()
             .tenant(self.default_tenant.clone())
@@ -367,7 +375,7 @@ impl StoreClient {
         }
 
         let mut labels = self.lease.endpoints.labels.clone();
-        labels.remove(control_address_label());
+        labels.remove(remote::control_address_label());
         labels.insert("storage".to_string(), "false".to_string());
         labels.insert("route".to_string(), "false".to_string());
         for (key, value) in labels {
@@ -387,30 +395,24 @@ impl StoreClient {
         Ok(Some(helper))
     }
 
-    fn default_replica_count(&self) -> usize {
-        if let Some(replica_count) = self
-            .placement_policy
-            .as_ref()
-            .and_then(|policy| policy.default_replica_count)
-        {
-            return replica_count.max(1);
-        }
-        match &self.write_mode {
+    pub(super) fn default_replica_count(&self) -> usize {
+        let fallback = match &self.write_mode {
             WriteMode::LocalOnly => 1,
             WriteMode::Routed { replica_count, .. } => *replica_count,
-        }
+        };
+        ReplicationPolicy::default_replica_count(self.placement_policy.as_ref(), fallback)
     }
 
-    fn request_placement_planner(&self) -> PlacementPlanner {
+    pub(super) fn request_placement_planner(&self) -> PlacementPlanner {
         match &self.write_mode {
             WriteMode::LocalOnly => {
-                PlacementPlanner::new(self.metadata.clone()).require_label("storage", "true")
+                PlacementPlanner::from_registry(self.nodes.clone()).require_label("storage", "true")
             }
             WriteMode::Routed { planner, .. } => planner.clone(),
         }
     }
 
-    fn write_retry_limit(
+    pub(super) fn write_retry_limit(
         &self,
         policy: &ResolvedReplicationPolicy,
         ranked_candidate_count: usize,
@@ -433,10 +435,10 @@ impl StoreClient {
             .max(soft_candidate_count)
     }
 
-    fn live_clients_snapshot(&self, force_refresh: bool) -> Result<Vec<ClientLease>> {
+    pub(super) fn live_clients_snapshot(&self, force_refresh: bool) -> Result<Vec<ClientLease>> {
         if force_refresh {
             return refresh_live_client_cache(
-                self.metadata.as_ref(),
+                &self.nodes,
                 &self.live_client_cache,
                 "live_client_snapshot_force_refresh",
             );
@@ -452,43 +454,20 @@ impl StoreClient {
             .collect())
     }
 
-    fn available_compatible_live_clients(&self, force_refresh: bool) -> Result<Vec<ClientLease>> {
+    pub(super) fn available_compatible_live_clients(
+        &self,
+        force_refresh: bool,
+    ) -> Result<Vec<ClientLease>> {
         let leases = self.compatible_live_clients(force_refresh)?;
         Ok(self.suspect_runtime_cache.available_leases(leases))
     }
 
     pub(crate) fn placement_candidates_snapshot(
         &self,
-        scope_label_key: &str,
-        required_labels: &BTreeMap<String, String>,
-        force_refresh: bool,
+        planner: &mooncake_store_route::placement::PlacementPlanner,
     ) -> Result<Vec<ClientLease>> {
-        let scope = self.lease.endpoints.labels.get(scope_label_key).cloned();
-        let mut candidates = self
-            .available_compatible_live_clients(force_refresh)?
-            .into_iter()
-            .filter(|lease| lease.state == ClientLifecycleState::Active)
-            .filter(|lease| {
-                scope.as_ref().is_none_or(|scope| {
-                    lease
-                        .endpoints
-                        .labels
-                        .get(scope_label_key)
-                        .is_some_and(|value| value == scope)
-                })
-            })
-            .filter(|lease| {
-                required_labels.iter().all(|(key, value)| {
-                    lease
-                        .endpoints
-                        .labels
-                        .get(key)
-                        .is_some_and(|candidate| candidate == value)
-                })
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by(|left, right| left.runtime.cmp(&right.runtime));
-        Ok(candidates)
+        let leases = self.available_compatible_live_clients(false)?;
+        Ok(planner.filter_snapshot(&self.lease, leases))
     }
 
     fn current_time_ms() -> u64 {
@@ -498,7 +477,7 @@ impl StoreClient {
             .as_millis() as u64
     }
 
-    fn mark_runtime_suspect(&self, runtime: &ClientRuntimeId, context: &'static str) {
+    pub(super) fn mark_runtime_suspect(&self, runtime: &ClientRuntimeId, context: &'static str) {
         if *runtime == self.lease.runtime {
             return;
         }
@@ -519,15 +498,18 @@ impl StoreClient {
         );
     }
 
-    fn runtime_is_suspect(&self, runtime: &ClientRuntimeId) -> bool {
+    pub(super) fn runtime_is_suspect(&self, runtime: &ClientRuntimeId) -> bool {
         self.suspect_runtime_cache.contains(runtime)
     }
 
-    fn suspect_runtime_snapshot(&self) -> BTreeSet<ClientRuntimeId> {
+    pub(super) fn suspect_runtime_snapshot(&self) -> BTreeSet<ClientRuntimeId> {
         self.suspect_runtime_cache.snapshot()
     }
 
-    fn readable_runtime_set(&self, force_refresh: bool) -> Result<BTreeSet<ClientRuntimeId>> {
+    pub(super) fn readable_runtime_set(
+        &self,
+        force_refresh: bool,
+    ) -> Result<BTreeSet<ClientRuntimeId>> {
         Ok(self
             .available_compatible_live_clients(force_refresh)?
             .into_iter()
@@ -552,7 +534,7 @@ impl StoreClient {
             .ok_or_else(|| StoreError::NotFound(format!("runtime {} is not available", runtime)))
     }
 
-    fn lookup_runtime_lease(&self, runtime: &ClientRuntimeId) -> Result<ClientLease> {
+    pub(super) fn lookup_runtime_lease(&self, runtime: &ClientRuntimeId) -> Result<ClientLease> {
         match self.lookup_runtime_lease_once(runtime, false) {
             Ok(lease) => Ok(lease),
             Err(StoreError::NotFound(_)) => self.lookup_runtime_lease_once(runtime, true),
@@ -571,7 +553,10 @@ impl StoreClient {
             .ok_or_else(|| StoreError::NotFound(format!("runtime {} is not available", runtime)))
     }
 
-    fn lookup_runtime_lease_for_release(&self, runtime: &ClientRuntimeId) -> Result<ClientLease> {
+    pub(super) fn lookup_runtime_lease_for_release(
+        &self,
+        runtime: &ClientRuntimeId,
+    ) -> Result<ClientLease> {
         match self.lookup_runtime_lease_for_release_once(runtime, false) {
             Ok(lease) => Ok(lease),
             Err(StoreError::NotFound(_)) => {
@@ -581,7 +566,7 @@ impl StoreClient {
         }
     }
 
-    fn transport_open_segment_name<'a>(
+    pub(super) fn transport_open_segment_name<'a>(
         segment_name: &'a SegmentName,
         transport_endpoint: Option<&'a str>,
     ) -> &'a str {
@@ -591,11 +576,14 @@ impl StoreClient {
             .unwrap_or(&segment_name.0)
     }
 
-    fn replica_transport_open_segment_name(&self, replica: &ReplicaRoute) -> Result<String> {
+    pub(super) fn replica_transport_open_segment_name(
+        &self,
+        replica: &ReplicaRoute,
+    ) -> Result<String> {
         self.remote_transport_open_segment_name(&replica.owner, &replica.segment_name)
     }
 
-    fn remote_transport_open_segment_name(
+    pub(super) fn remote_transport_open_segment_name(
         &self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -627,7 +615,7 @@ impl StoreClient {
             )
             .to_string());
         }
-        let segment = self.metadata.get_segment(owner, segment_name)?;
+        let segment = self.nodes.get_segment(owner, segment_name)?;
         if let Some(segment) = segment.as_ref() {
             self.state.lock().cache_segment_target_metadata(
                 owner,
@@ -646,7 +634,7 @@ impl StoreClient {
         .to_string())
     }
 
-    fn local_transport_open_segment_name(&self, segment_name: &SegmentName) -> String {
+    pub(super) fn local_transport_open_segment_name(&self, segment_name: &SegmentName) -> String {
         self.local_transport_endpoint(segment_name)
             .unwrap_or_else(|| segment_name.0.clone())
     }
@@ -674,7 +662,7 @@ impl StoreClient {
         Ok(leases)
     }
 
-    fn lookup_runtime_leases(
+    pub(super) fn lookup_runtime_leases(
         &self,
         runtimes: impl IntoIterator<Item = ClientRuntimeId>,
     ) -> Result<BTreeMap<ClientRuntimeId, ClientLease>> {
@@ -741,7 +729,7 @@ impl StoreClient {
             }))
     }
 
-    fn reserve_segment_allocation(
+    pub(super) fn reserve_segment_allocation(
         &self,
         owner: &ClientRuntimeId,
         segment_name: Option<&SegmentName>,
@@ -757,7 +745,7 @@ impl StoreClient {
         )
     }
 
-    fn reserve_segment_allocation_with_protected_keys(
+    pub(super) fn reserve_segment_allocation_with_protected_keys(
         &self,
         owner: &ClientRuntimeId,
         segment_name: Option<&SegmentName>,
@@ -766,7 +754,8 @@ impl StoreClient {
         protected_keys: &[ObjectKey],
     ) -> Result<mooncake_store_core::SegmentReservation> {
         if *owner == self.lease.runtime {
-            self.lifecycle_state.ensure_accepting_writes("local storage allocator")?;
+            self.lifecycle_state
+                .ensure_accepting_writes("local storage allocator")?;
             let _ = self
                 .storage_owner
                 .process_due_delete_pending_for_reserve()?;
@@ -832,33 +821,9 @@ impl StoreClient {
         }
 
         let owner_lease = self.lookup_runtime_lease(owner)?;
-        let lifecycle_enabled = owner_lease
-            .compatibility
-            .supports(ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY);
-        let rpc_result = match (segment_name, lifecycle_enabled) {
-            (Some(segment_name), true) => self
-                .control_client
-                .reserve_specific_with_pending_publication(
-                    &owner_lease,
-                    owner,
-                    segment_name,
-                    length_bytes,
-                ),
-            (None, true) => self.control_client.reserve_any_with_pending_publication(
-                &owner_lease,
-                owner,
-                length_bytes,
-            ),
-            (Some(segment_name), false) => self.control_client.reserve_specific(
-                &owner_lease,
-                owner,
-                segment_name,
-                length_bytes,
-            ),
-            (None, false) => self
-                .control_client
-                .reserve_any(&owner_lease, owner, length_bytes),
-        };
+        let rpc_result = self
+            .remote
+            .reserve(&owner_lease, owner, segment_name, length_bytes);
         match rpc_result {
             Ok(reservation) => Ok(reservation),
             Err(error) => {
@@ -870,109 +835,26 @@ impl StoreClient {
         }
     }
 
-    fn resolve_replication_policy(
+    pub(super) fn resolve_replication_policy(
         &self,
         policy: Option<&ReplicationPolicy>,
     ) -> Result<ResolvedReplicationPolicy> {
-        let mut policy = policy.cloned().unwrap_or_default();
-        let request_preferred_segments = policy.preferred_segments.clone();
-        let mut hint_preferred_segments = Vec::new();
-        if let Some(placement) = self.placement_policy.as_ref() {
-            if policy.preferred_storage_owners.is_empty() {
-                if let Some(owners) = placement.preferred_storage_owners.as_ref() {
-                    policy.preferred_storage_owners = owners.clone();
-                }
-            }
-            if request_preferred_segments.is_empty() {
-                if let Some(segments) = placement.preferred_segments.as_ref() {
-                    hint_preferred_segments =
-                        segments.iter().cloned().map(SegmentName::new).collect();
-                }
-            }
-            if let Some(prefer_local) = placement.prefer_local {
-                policy.prefer_local = prefer_local;
-            }
-            if let Some(prefer_same_node) = placement.prefer_alloc_in_same_node {
-                policy.prefer_alloc_in_same_node = prefer_same_node;
-            }
-        }
-        let replica_count = policy
-            .replica_count
-            .unwrap_or_else(|| self.default_replica_count());
-        if replica_count == 0 {
-            return Err(StoreError::InvalidState(
-                "replica_count must be greater than zero".to_string(),
-            ));
-        }
-
-        let required_preferred_segments =
-            Self::resolve_preferred_segments(&request_preferred_segments, true)?;
-        let hint_preferred_segments =
-            Self::resolve_preferred_segments(&hint_preferred_segments, false)?;
-
-        Ok(ResolvedReplicationPolicy {
-            storage_policy: policy.storage_policy.clone(),
-            replica_count,
-            required_preferred_segments: if policy.with_soft_pin {
-                Vec::new()
-            } else {
-                required_preferred_segments.clone()
-            },
-            hint_preferred_segments: if policy.with_soft_pin {
-                let mut segments = required_preferred_segments;
-                segments.extend(hint_preferred_segments);
-                segments
-            } else {
-                hint_preferred_segments
-            },
-            preferred_storage_runtimes: self
-                .resolve_preferred_storage_owners(&policy.preferred_storage_owners)?,
-            prefer_local: policy.prefer_local || policy.prefer_alloc_in_same_node,
-        })
+        policy.cloned().unwrap_or_default().resolve(
+            self.placement_policy.as_ref(),
+            self.default_replica_count(),
+            |owners| self.resolve_preferred_storage_owners(owners),
+        )
     }
 
-    fn existing_snapshot_matches(
+    pub(super) fn existing_snapshot_matches(
         &self,
         route: &ObjectRoute,
         policy: &mooncake_store_core::ObjectStoragePolicy,
         length: usize,
     ) -> bool {
-        let existing_length = route
-            .replicas
-            .iter()
-            .min_by_key(|replica| replica.priority)
-            .map(|replica| replica.length)
-            .or_else(|| route.cold_backing.as_ref().map(|backing| backing.length))
-            .or_else(|| route.nof_backing.as_ref().map(|backing| backing.length));
-        policy.with_hard_pin
-            && route.storage_policy.as_deref() == Some(policy)
-            && route.state == RouteState::Active
-            && existing_length == Some(length as u64)
-            && mooncake_store_route::route_has_readable_replicas(
-                &self.metadata.route_namespace(),
-                route,
-            )
-    }
-
-    fn resolve_preferred_segments(
-        segments: &[SegmentName],
-        reject_duplicates: bool,
-    ) -> Result<Vec<SegmentName>> {
-        let mut resolved = Vec::with_capacity(segments.len());
-        let mut seen = BTreeSet::new();
-        for segment in segments {
-            if !seen.insert(segment.clone()) {
-                if reject_duplicates {
-                    return Err(StoreError::Conflict(format!(
-                        "duplicate preferred segment {}",
-                        segment.0
-                    )));
-                }
-                continue;
-            }
-            resolved.push(segment.clone());
-        }
-        Ok(resolved)
+        Publication::snapshot_matches(route, policy, length, |route| {
+            mooncake_store_route::route_has_readable_replicas(&self.route_namespace, route)
+        })
     }
 
     fn resolve_preferred_storage_owners(
@@ -996,7 +878,7 @@ impl StoreClient {
             })
     }
 
-    fn can_prefer_local_storage_for_write_mode(&self) -> bool {
+    pub(super) fn can_prefer_local_storage_for_write_mode(&self) -> bool {
         if self.lifecycle_state() != ClientLifecycleState::Active {
             return false;
         }
@@ -1014,7 +896,7 @@ impl StoreClient {
         }
     }
 
-    fn should_skip_candidate(&self, error: &StoreError, soft: bool) -> bool {
+    pub(super) fn should_skip_candidate(&self, error: &StoreError, soft: bool) -> bool {
         soft && matches!(
             error,
             StoreError::Allocator(_)
@@ -1025,7 +907,7 @@ impl StoreClient {
         )
     }
 
-    fn reserve_candidate(
+    pub(super) fn reserve_candidate(
         &self,
         candidate: &ReplicaPlacementTarget,
         length_bytes: usize,
@@ -1080,7 +962,7 @@ impl StoreClient {
             .expect("one reservation per request")
     }
 
-    fn reserve_replica_targets(
+    pub(super) fn reserve_replica_targets(
         &self,
         object: &ObjectRef<'_>,
         length_bytes: usize,
@@ -1092,7 +974,7 @@ impl StoreClient {
         self.reserve_replica_targets_with_protected_keys(object, length_bytes, policy, &[])
     }
 
-    fn reserve_replica_targets_with_protected_keys(
+    pub(super) fn reserve_replica_targets_with_protected_keys(
         &self,
         object: &ObjectRef<'_>,
         length_bytes: usize,
@@ -1306,8 +1188,7 @@ impl StoreClient {
         // C++ Store always has a master-chosen segment; a masterless client
         // can race peer announcements, so keep the local segment as a last
         // resort regardless of the prefer-local policy.
-        if !excluded.contains(&self.lease.runtime)
-            && self.can_prefer_local_storage_for_write_mode()
+        if !excluded.contains(&self.lease.runtime) && self.can_prefer_local_storage_for_write_mode()
         {
             let candidate = ReplicaPlacementCandidate {
                 target: ReplicaPlacementTarget::StorageRuntime(self.lease.runtime.clone()),
@@ -1437,7 +1318,7 @@ impl StoreClient {
         Ok(last_backpressure)
     }
 
-    fn log_skipped_preferred_segment(
+    pub(super) fn log_skipped_preferred_segment(
         &self,
         tenant: &str,
         key: &str,
@@ -1470,7 +1351,7 @@ impl StoreClient {
         );
     }
 
-    fn preferred_segment_skip_reason(error: &StoreError) -> &'static str {
+    pub(super) fn preferred_segment_skip_reason(error: &StoreError) -> &'static str {
         match error {
             StoreError::NotFound(_) => "not_found",
             StoreError::InvalidState(_) => "owner_unavailable",
@@ -1480,13 +1361,16 @@ impl StoreClient {
         }
     }
 
-    fn lookup_preferred_segment(&self, segment_name: &SegmentName) -> Result<SegmentAnnouncement> {
+    pub(super) fn lookup_preferred_segment(
+        &self,
+        segment_name: &SegmentName,
+    ) -> Result<SegmentAnnouncement> {
         let live_clients = self.available_compatible_live_clients(false)?;
         for lease in live_clients
             .iter()
             .filter(|lease| lease.state == ClientLifecycleState::Active)
         {
-            if let Some(segment) = self.metadata.get_segment(&lease.runtime, segment_name)? {
+            if let Some(segment) = self.nodes.get_segment(&lease.runtime, segment_name)? {
                 if segment.state == SegmentLifecycleState::Active {
                     return Ok(segment);
                 }
@@ -1497,7 +1381,7 @@ impl StoreClient {
             .iter()
             .filter(|lease| lease.state == ClientLifecycleState::Active)
         {
-            if let Some(segment) = self.metadata.get_segment(&lease.runtime, segment_name)? {
+            if let Some(segment) = self.nodes.get_segment(&lease.runtime, segment_name)? {
                 if segment.state == SegmentLifecycleState::Active {
                     return Ok(segment);
                 }

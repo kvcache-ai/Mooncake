@@ -369,6 +369,10 @@ class MasterClient {
         ReplicaType replica_type = ReplicaType::ALL,
         const std::vector<uint64_t>& shared_allocation_ids = {});
 
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchFinishLocalDiskPut(const std::vector<LocalDiskObjectRef>& objects,
+                            bool commit = true);
+
     /**
      * @brief Starts an upsert operation (insert or update)
      * @param key Object key
@@ -588,6 +592,14 @@ class MasterClient {
         const ListWeightRevisionsRequest& request);
     WeightRpcResult<WeightRevisionMetadata> UpdateWeightPolicy(
         const UpdateWeightPolicyRequest& request);
+    WeightRpcResult<WeightRevisionMetadata> BeginWeightUpsert(
+        const BeginWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> CommitWeightUpsert(
+        const CommitWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> AbortWeightUpsert(
+        const AbortWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> GetWeightLineage(
+        const GetWeightLineageRequest& request);
     WeightRpcResult<WeightRevisionLease> AcquireWeightRevisionLease(
         const AcquireWeightRevisionLeaseRequest& request);
     WeightRpcResult<WeightRevisionLease> RenewWeightRevisionLease(

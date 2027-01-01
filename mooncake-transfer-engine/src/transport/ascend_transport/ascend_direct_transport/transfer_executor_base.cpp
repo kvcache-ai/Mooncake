@@ -63,6 +63,13 @@ constexpr int kMaxAdxlInitAttempts = 4;
 constexpr uint64_t kQuiescedBit = uint64_t{1} << 63;
 constexpr uint64_t kActiveSyncMask = kQuiescedBit - 1;
 
+// local_copy_poll_state_ bit layout:
+// bit 0: maybe_pending, bits 1..31: active Copy() count, bits 32..63: epoch.
+constexpr uint64_t kLocalCopyPendingBit = uint64_t{1};
+constexpr uint64_t kLocalCopyActiveInc = uint64_t{1} << 1;
+constexpr uint64_t kLocalCopyActiveMask = (uint64_t{1} << 32) - uint64_t{2};
+constexpr uint64_t kLocalCopyEpochInc = uint64_t{1} << 32;
+
 void markSlicesFailed(const std::vector<Transport::Slice*>& slice_list) {
     for (auto* slice : slice_list) {
         slice->markFailed();
@@ -319,10 +326,14 @@ int TransferExecutorBase::initEngines() {
         return -1;
     }
     local_copy_engines_.reserve(local_engine_contexts_.size());
-    for (const auto& context : local_engine_contexts_) {
+    for (size_t idx = 0; idx < local_engine_contexts_.size(); ++idx) {
         auto engine = std::make_unique<LocalCopyEngine>();
-        int ret = engine->Initialize(context, params_.transfer_timeout,
-                                     local_engine_contexts_.size());
+        const int32_t dev_id = idx < params_.local_engine_device_ids.size()
+                                   ? params_.local_engine_device_ids[idx]
+                                   : -1;
+        int ret = engine->Initialize(local_engine_contexts_[idx],
+                                     params_.transfer_timeout,
+                                     local_engine_contexts_.size(), dev_id);
         if (ret != 0) {
             LOG(ERROR) << "Failed to initialize LocalCopyEngine, ret: " << ret;
             return ret;
@@ -547,6 +558,7 @@ void TransferExecutorBase::finalizeEngines() {
         }
     }
     local_copy_engines_.clear();
+    local_copy_poll_state_.store(0, std::memory_order_release);
     // Released after the copy engine, so no copy can still be reading through
     // one of the imported mappings when it is unmapped/unpinned.
     shared_host_mapper_.reset();
@@ -563,6 +575,7 @@ void TransferExecutorBase::finalizeEngines() {
         std::lock_guard<std::mutex> lock(mem_handle_mutex_);
         addr_to_mem_handles_.clear();
         addr_to_mem_lengths_.clear();
+        local_ranges_snapshot_.reset();
     }
 }
 
@@ -906,6 +919,19 @@ void TransferExecutorBase::releaseAllHostPins() {
     addr_to_host_pins_.clear();
 }
 
+void TransferExecutorBase::rebuildLocalRangesSnapshotLocked() {
+    if (addr_to_mem_lengths_.empty()) {
+        local_ranges_snapshot_.reset();
+        return;
+    }
+    auto snap = std::make_shared<std::vector<std::pair<uint64_t, uint64_t>>>();
+    snap->reserve(addr_to_mem_lengths_.size());
+    for (const auto& [addr, length] : addr_to_mem_lengths_) {
+        snap->emplace_back(reinterpret_cast<uintptr_t>(addr), length);
+    }
+    local_ranges_snapshot_ = std::move(snap);
+}
+
 int TransferExecutorBase::registerMem(
     void* addr, size_t length, hixl::MemType mem_type, bool use_buffer_pool,
     bool remote_accessible, const std::vector<size_t>& target_engine_indices) {
@@ -1004,6 +1030,7 @@ int TransferExecutorBase::registerMem(
         std::lock_guard<std::mutex> lock(mem_handle_mutex_);
         addr_to_mem_handles_[addr] = std::move(registered_mem_handles);
         addr_to_mem_lengths_[addr] = static_cast<uint64_t>(length);
+        rebuildLocalRangesSnapshotLocked();
         if (mem_type == hixl::MEM_HOST) {
             pinHostMemoryForAddrLocked(
                 addr, length, local_engine_contexts_[engine_indices.front()]);
@@ -1074,6 +1101,7 @@ int TransferExecutorBase::deregisterMem(void* addr) {
     }
     addr_to_mem_handles_.erase(it);
     addr_to_mem_lengths_.erase(addr);
+    rebuildLocalRangesSnapshotLocked();
     releaseHostPinLocked(addr);
     return 0;
 }
@@ -1133,7 +1161,9 @@ std::string TransferExecutorBase::resolveTargetAdxlEngineName(
 }
 
 std::vector<hixl::TransferOpDesc> TransferExecutorBase::buildMergedOpDescs(
-    const std::vector<Transport::Slice*>& slice_list) const {
+    const std::vector<Transport::Slice*>& slice_list,
+    const std::shared_ptr<TransferMetadata::SegmentDesc>& target_segment_desc)
+    const {
     std::vector<hixl::TransferOpDesc> op_descs;
     op_descs.reserve(slice_list.size());
     if (slice_list.empty()) {
@@ -1142,25 +1172,24 @@ std::vector<hixl::TransferOpDesc> TransferExecutorBase::buildMergedOpDescs(
 
     // Snapshot registered local/remote buffer intervals so coalescing never
     // spans across two distinct HIXL RegisterMem / MR boundaries.
-    std::vector<std::pair<uint64_t, uint64_t>> local_ranges;
+    std::shared_ptr<const std::vector<std::pair<uint64_t, uint64_t>>>
+        local_ranges_snap;
     {
         std::lock_guard<std::mutex> lock(mem_handle_mutex_);
-        local_ranges.reserve(addr_to_mem_lengths_.size());
-        for (const auto& [addr, length] : addr_to_mem_lengths_) {
-            local_ranges.emplace_back(reinterpret_cast<uintptr_t>(addr),
-                                      length);
-        }
+        local_ranges_snap = local_ranges_snapshot_;
     }
-    std::shared_ptr<TransferMetadata::SegmentDesc> remote_desc;
-    if (metadata_) {
+    std::shared_ptr<TransferMetadata::SegmentDesc> remote_desc =
+        target_segment_desc;
+    if (!remote_desc && metadata_) {
         remote_desc = metadata_->getSegmentDescByID(slice_list[0]->target_id);
     }
 
     auto find_local_range = [&](uint64_t addr, uint64_t len,
                                 size_t& hint) -> size_t {
-        if (local_ranges.empty()) {
+        if (!local_ranges_snap || local_ranges_snap->empty()) {
             return 0;
         }
+        const auto& local_ranges = *local_ranges_snap;
         if (hint < local_ranges.size() &&
             bufferCoversRange(local_ranges[hint].first,
                               local_ranges[hint].second, addr, len)) {
@@ -1201,7 +1230,7 @@ std::vector<hixl::TransferOpDesc> TransferExecutorBase::buildMergedOpDescs(
     size_t remote_hint = 0;
     size_t prev_local_range = std::numeric_limits<size_t>::max();
     size_t prev_remote_range = std::numeric_limits<size_t>::max();
-    const bool check_local = !local_ranges.empty();
+    const bool check_local = local_ranges_snap && !local_ranges_snap->empty();
     const bool check_remote = remote_desc && !remote_desc->buffers.empty();
 
     for (const auto* slice : slice_list) {
@@ -1300,30 +1329,64 @@ bool TransferExecutorBase::resolveLocalCopyDestinations(
 }
 
 void TransferExecutorBase::setLocalCopyTaskRunner(
-    std::function<void(std::function<void()>)> runner) {
+    std::function<void(std::function<void()>)> runner,
+    size_t worker_concurrency) {
     for (auto& engine : local_copy_engines_) {
         if (engine) {
-            engine->SetTaskRunner(runner);
+            engine->SetTaskRunner(runner, worker_concurrency);
         }
     }
 }
 
-void TransferExecutorBase::pollLocalCopies() {
+void TransferExecutorBase::beginLocalCopyPollTrack() {
+    uint64_t state = local_copy_poll_state_.load(std::memory_order_relaxed);
+    while (!local_copy_poll_state_.compare_exchange_weak(
+        state,
+        (state + kLocalCopyActiveInc + kLocalCopyEpochInc) |
+            kLocalCopyPendingBit,
+        std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
+void TransferExecutorBase::endLocalCopyPollTrack() {
+    local_copy_poll_state_.fetch_sub(kLocalCopyActiveInc,
+                                     std::memory_order_release);
+}
+
+bool TransferExecutorBase::pollLocalCopies() {
+    uint64_t snap = local_copy_poll_state_.load(std::memory_order_acquire);
+    if ((snap & kLocalCopyPendingBit) == 0) {
+        return false;
+    }
+    bool polled_any = false;
+    bool any_still_pending = false;
     for (auto& engine : local_copy_engines_) {
-        if (engine) {
+        if (engine && engine->HasPending()) {
+            polled_any = true;
             engine->Poll();
+            if (engine->HasPending()) {
+                any_still_pending = true;
+            }
         }
     }
+    if (!any_still_pending && (snap & kLocalCopyActiveMask) == 0) {
+        local_copy_poll_state_.compare_exchange_strong(
+            snap, snap & ~kLocalCopyPendingBit, std::memory_order_acq_rel,
+            std::memory_order_relaxed);
+    }
+    return polled_any;
 }
 
 std::vector<std::vector<Transport::Slice*>>
 TransferExecutorBase::splitByTargetEngine(
-    const std::vector<Transport::Slice*>& slice_list) {
+    std::vector<Transport::Slice*> slice_list) {
     if (slice_list.empty()) {
         return {};
     }
     if (slice_list.size() == 1) {
-        return {slice_list};
+        std::vector<std::vector<Transport::Slice*>> out;
+        out.push_back(std::move(slice_list));
+        return out;
     }
     auto target_segment_desc =
         metadata_->getSegmentDescByID(slice_list[0]->target_id);
@@ -1336,11 +1399,10 @@ TransferExecutorBase::splitByTargetEngine(
 
     const auto& endpoints = target_segment_desc->rank_info.endpoints;
     if (endpoints.size() <= 1) {
-        return {slice_list};
+        std::vector<std::vector<Transport::Slice*>> out;
+        out.push_back(std::move(slice_list));
+        return out;
     }
-
-    std::vector<std::vector<Transport::Slice*>> groups_by_ep(endpoints.size());
-    std::vector<Transport::Slice*> unresolved;
 
     const auto& buffers = target_segment_desc->buffers;
     const size_t primary_local_engine =
@@ -1373,8 +1435,32 @@ TransferExecutorBase::splitByTargetEngine(
         }
     }
 
+    // Fast path: when every slice resolves to the same target endpoint (the
+    // common case for per-buffer standalone sub-batches), move `slice_list`
+    // through directly without allocating or copying per-endpoint buckets.
+    bool split_needed = false;
+    std::optional<size_t> first_ep;
+    std::vector<std::vector<Transport::Slice*>> groups_by_ep;
+    std::vector<Transport::Slice*> unresolved;
+
+    auto materialize_buckets = [&](size_t prefix_count) {
+        groups_by_ep.resize(endpoints.size());
+        if (first_ep && *first_ep < groups_by_ep.size()) {
+            auto& bucket = groups_by_ep[*first_ep];
+            bucket.reserve(slice_list.size());
+            bucket.insert(bucket.end(), slice_list.begin(),
+                          slice_list.begin() + prefix_count);
+        } else {
+            unresolved.reserve(prefix_count);
+            unresolved.insert(unresolved.end(), slice_list.begin(),
+                              slice_list.begin() + prefix_count);
+        }
+        split_needed = true;
+    };
+
     size_t last_range = 0;
-    for (auto* slice : slice_list) {
+    for (size_t idx = 0; idx < slice_list.size(); ++idx) {
+        auto* slice = slice_list[idx];
         const size_t local_engine_idx =
             params_.agent_mode ? slice->ascend_direct.engine_id : 0;
         std::optional<size_t> selected;
@@ -1405,11 +1491,27 @@ TransferExecutorBase::splitByTargetEngine(
                 target_segment_desc, slice->ascend_direct.dest_addr,
                 slice->length, local_engine_idx);
         }
+        if (!split_needed) {
+            if (idx == 0) {
+                first_ep = selected;
+                continue;
+            }
+            if (selected == first_ep) {
+                continue;
+            }
+            materialize_buckets(idx);
+        }
         if (selected && *selected < groups_by_ep.size()) {
             groups_by_ep[*selected].push_back(slice);
         } else {
             unresolved.push_back(slice);
         }
+    }
+
+    if (!split_needed) {
+        std::vector<std::vector<Transport::Slice*>> out;
+        out.push_back(std::move(slice_list));
+        return out;
     }
 
     std::vector<std::vector<Transport::Slice*>> result;
@@ -1425,24 +1527,344 @@ TransferExecutorBase::splitByTargetEngine(
     return result;
 }
 
-void TransferExecutorBase::processGroupedSliceList(
-    const std::vector<Transport::Slice*>& slice_list) {
+void TransferExecutorBase::extractLocalCopyBatches(
+    std::vector<Transport::Slice*>&& slice_list,
+    std::vector<LocalCopyBatch>& local_batches,
+    std::vector<Transport::Slice*>& remote_slices) {
+    local_batches.clear();
+    remote_slices.clear();
     if (slice_list.empty()) {
         return;
     }
-    size_t local_engine_idx =
-        params_.agent_mode ? slice_list[0]->ascend_direct.engine_id : 0;
-    VLOG(1) << "processGroupedSliceList for dev:" << local_engine_idx;
+    if (params_.use_fabric_mem || local_copy_engines_.empty() || !metadata_) {
+        remote_slices = std::move(slice_list);
+        return;
+    }
     auto local_segment_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     if (!local_segment_desc ||
-        local_engine_idx >= local_segment_desc->rank_info.endpoints.size()) {
-        LOG(ERROR) << "Invalid local segment or engine idx: "
-                   << local_engine_idx;
+        local_segment_desc->rank_info.endpoints.empty()) {
+        remote_slices = std::move(slice_list);
+        return;
+    }
+    const auto& local_endpoints = local_segment_desc->rank_info.endpoints;
+
+    auto desc_has_local_ep = [&](const TransferMetadata::SegmentDesc& desc) {
+        for (const auto& ep : desc.rank_info.endpoints) {
+            for (const auto& local_ep : local_endpoints) {
+                if (ep == local_ep) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    auto desc_has_shm_buf = [&](const TransferMetadata::SegmentDesc& desc) {
+        if (!shared_host_mapper_) {
+            return false;
+        }
+        for (const auto& buf : desc.buffers) {
+            if (!buf.shm_name.empty()) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Fast path for homogeneous remote batches (e.g. standalone dual-engine or
+    // remote Normal peers): if the target segment shares neither an endpoint
+    // nor a memfd buffer with this process and every slice targets it, move
+    // `slice_list` through without allocating maps or scanning buffers.
+    if (slice_list[0] != nullptr) {
+        const Transport::SegmentID first_tid = slice_list[0]->target_id;
+        auto first_desc = metadata_->getSegmentDescByID(first_tid);
+        if (first_desc && !desc_has_local_ep(*first_desc) &&
+            !desc_has_shm_buf(*first_desc)) {
+            bool all_same_target = true;
+            for (size_t i = 1; i < slice_list.size(); ++i) {
+                if (slice_list[i] == nullptr ||
+                    slice_list[i]->target_id != first_tid) {
+                    all_same_target = false;
+                    break;
+                }
+            }
+            if (all_same_target) {
+                remote_slices = std::move(slice_list);
+                return;
+            }
+        }
+    }
+
+    struct CachedShmBuf {
+        uint64_t buf_addr = 0;
+        uint64_t buf_length = 0;
+        void* local_base = nullptr;
+    };
+    struct TargetCacheEntry {
+        std::shared_ptr<TransferMetadata::SegmentDesc> desc;
+        bool has_shm_buffers = false;
+        bool has_local_endpoint = false;
+        bool single_endpoint = false;
+        std::string single_ep_name;
+        std::vector<CachedShmBuf> shm_bufs;
+        size_t last_shm_idx = 0;
+    };
+
+    std::unordered_map<Transport::SegmentID, TargetCacheEntry> target_cache;
+    Transport::SegmentID last_target_id = 0;
+    TargetCacheEntry* last_target_entry = nullptr;
+
+    using BatchKey =
+        std::tuple<size_t, Transport::TransferRequest::OpCode, bool>;
+    std::map<BatchKey, size_t> batch_index;
+    BatchKey last_batch_key{};
+    size_t last_batch_idx = std::numeric_limits<size_t>::max();
+
+    auto append_local =
+        [&](size_t engine_idx, Transport::TransferRequest::OpCode opcode,
+            bool is_mapped_shm, Transport::Slice* slice, void* dest_addr) {
+            const BatchKey key{engine_idx, opcode, is_mapped_shm};
+            size_t idx = last_batch_idx;
+            if (idx == std::numeric_limits<size_t>::max() ||
+                key != last_batch_key) {
+                auto it = batch_index.find(key);
+                if (it == batch_index.end()) {
+                    idx = local_batches.size();
+                    batch_index.emplace(key, idx);
+                    local_batches.emplace_back();
+                    auto& created = local_batches.back();
+                    created.local_engine_idx = engine_idx;
+                    created.opcode = opcode;
+                    if (idx == 0) {
+                        created.slices.reserve(slice_list.size());
+                        created.dest_addrs.reserve(slice_list.size());
+                    }
+                } else {
+                    idx = it->second;
+                }
+                last_batch_key = key;
+                last_batch_idx = idx;
+            }
+            auto& batch = local_batches[idx];
+            batch.slices.push_back(slice);
+            batch.dest_addrs.push_back(dest_addr);
+        };
+
+    for (auto* slice : slice_list) {
+        if (slice == nullptr || (slice->opcode != TransferRequest::READ &&
+                                 slice->opcode != TransferRequest::WRITE)) {
+            remote_slices.push_back(slice);
+            continue;
+        }
+        const int32_t raw_engine =
+            params_.agent_mode ? slice->ascend_direct.engine_id : 0;
+        if (raw_engine < 0 ||
+            static_cast<size_t>(raw_engine) >= local_copy_engines_.size() ||
+            static_cast<size_t>(raw_engine) >= local_endpoints.size() ||
+            !local_copy_engines_[static_cast<size_t>(raw_engine)]) {
+            remote_slices.push_back(slice);
+            continue;
+        }
+        const size_t local_engine_idx = static_cast<size_t>(raw_engine);
+        const std::string& local_engine_name =
+            local_endpoints[local_engine_idx];
+
+        TargetCacheEntry* entry = nullptr;
+        if (last_target_entry != nullptr &&
+            slice->target_id == last_target_id) {
+            entry = last_target_entry;
+        } else {
+            auto it = target_cache.find(slice->target_id);
+            if (it == target_cache.end()) {
+                TargetCacheEntry created;
+                created.desc = metadata_->getSegmentDescByID(slice->target_id);
+                if (created.desc) {
+                    const auto& eps = created.desc->rank_info.endpoints;
+                    if (eps.size() == 1) {
+                        created.single_endpoint = true;
+                        created.single_ep_name = eps[0];
+                    }
+                    created.has_local_endpoint =
+                        desc_has_local_ep(*created.desc);
+                    created.has_shm_buffers = desc_has_shm_buf(*created.desc);
+                }
+                it = target_cache.emplace(slice->target_id, std::move(created))
+                         .first;
+            }
+            entry = &it->second;
+            last_target_id = slice->target_id;
+            last_target_entry = entry;
+        }
+
+        if (!entry->desc) {
+            remote_slices.push_back(slice);
+            continue;
+        }
+
+        // Case 1: Same-process local route (addresses already belong to us).
+        bool same_process_local = false;
+        if (entry->has_local_endpoint) {
+            if (entry->single_endpoint) {
+                same_process_local =
+                    (entry->single_ep_name == local_engine_name);
+            } else if (!entry->has_shm_buffers) {
+                const std::string ep = resolveTargetAdxlEngineName(
+                    entry->desc, slice->ascend_direct.dest_addr, slice->length,
+                    local_engine_idx);
+                same_process_local = (!ep.empty() && ep == local_engine_name);
+            }
+        }
+        if (same_process_local) {
+            append_local(
+                local_engine_idx, slice->opcode,
+                /*is_mapped_shm=*/false, slice,
+                reinterpret_cast<void*>(slice->ascend_direct.dest_addr));
+            continue;
+        }
+
+        // Case 2: Peer process on this host sharing a memfd host segment.
+        if (shared_host_mapper_ && entry->has_shm_buffers &&
+            slice->length > 0) {
+            const uint64_t dest_addr = slice->ascend_direct.dest_addr;
+            const size_t length = slice->length;
+            void* mapped_ptr = nullptr;
+            if (!entry->shm_bufs.empty()) {
+                auto check_buf = [&](size_t idx) -> void* {
+                    const auto& b = entry->shm_bufs[idx];
+                    if (dest_addr >= b.buf_addr &&
+                        dest_addr - b.buf_addr <= b.buf_length &&
+                        length <= b.buf_length - (dest_addr - b.buf_addr)) {
+                        return static_cast<char*>(b.local_base) +
+                               (dest_addr - b.buf_addr);
+                    }
+                    return nullptr;
+                };
+                if (entry->last_shm_idx < entry->shm_bufs.size()) {
+                    mapped_ptr = check_buf(entry->last_shm_idx);
+                }
+                if (mapped_ptr == nullptr) {
+                    for (size_t i = 0; i < entry->shm_bufs.size(); ++i) {
+                        mapped_ptr = check_buf(i);
+                        if (mapped_ptr != nullptr) {
+                            entry->last_shm_idx = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (mapped_ptr == nullptr) {
+                aclrtContext copy_ctx =
+                    local_engine_idx < local_engine_contexts_.size()
+                        ? local_engine_contexts_[local_engine_idx]
+                        : nullptr;
+                uint64_t mapped_buf_addr = 0;
+                uint64_t mapped_buf_length = 0;
+                void* mapped_region_base = nullptr;
+                if (shared_host_mapper_->Translate(
+                        entry->desc, dest_addr, length, &mapped_ptr, copy_ctx,
+                        &mapped_buf_addr, &mapped_buf_length,
+                        &mapped_region_base) &&
+                    mapped_ptr != nullptr) {
+                    if (mapped_region_base != nullptr &&
+                        mapped_buf_length > 0) {
+                        entry->last_shm_idx = entry->shm_bufs.size();
+                        entry->shm_bufs.push_back(
+                            CachedShmBuf{mapped_buf_addr, mapped_buf_length,
+                                         mapped_region_base});
+                    }
+                } else {
+                    mapped_ptr = nullptr;
+                }
+            }
+            if (mapped_ptr != nullptr) {
+                append_local(local_engine_idx, slice->opcode,
+                             /*is_mapped_shm=*/true, slice, mapped_ptr);
+                continue;
+            }
+            // Fallback check for multi-endpoint same-process slice inside a
+            // segment that also had shm buffers.
+            if (entry->has_local_endpoint && !entry->single_endpoint) {
+                const std::string ep = resolveTargetAdxlEngineName(
+                    entry->desc, dest_addr, length, local_engine_idx);
+                if (!ep.empty() && ep == local_engine_name) {
+                    append_local(local_engine_idx, slice->opcode,
+                                 /*is_mapped_shm=*/false, slice,
+                                 reinterpret_cast<void*>(dest_addr));
+                    continue;
+                }
+            }
+        }
+
+        remote_slices.push_back(slice);
+    }
+}
+
+void TransferExecutorBase::executeLocalCopyBatch(const LocalCopyBatch& batch) {
+    if (batch.slices.empty()) {
+        return;
+    }
+    auto* local_copy_engine =
+        batch.local_engine_idx < local_copy_engines_.size()
+            ? local_copy_engines_[batch.local_engine_idx].get()
+            : nullptr;
+    if (local_copy_engine == nullptr) {
+        markSlicesFailed(batch.slices);
+        return;
+    }
+    if (!beginSyncTransfer()) {
+        markSlicesFailed(batch.slices);
+        return;
+    }
+    if (VLOG_IS_ON(1)) {
+        size_t copy_bytes = 0;
+        for (auto* slice : batch.slices) {
+            copy_bytes += slice->length;
+        }
+        VLOG(1) << "classic merged local_copy=1 opcode="
+                << static_cast<int>(batch.opcode)
+                << " slices=" << batch.slices.size() << " bytes=" << copy_bytes
+                << " engine=" << batch.local_engine_idx;
+    }
+    auto start = std::chrono::steady_clock::now();
+    beginLocalCopyPollTrack();
+    MAKE_GUARD(local_copy_poll_guard, [this]() { endLocalCopyPollTrack(); });
+    local_copy_engine->Copy(batch.opcode, batch.slices, batch.dest_addrs);
+    VLOG(1) << "Merged local copy time: "
+            << std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - start)
+                   .count()
+            << "us";
+    endSyncTransfer();
+}
+
+void TransferExecutorBase::processGroupedSliceList(
+    std::vector<Transport::Slice*> slice_list, bool skip_local_copy_check) {
+    if (slice_list.empty()) {
+        return;
+    }
+    const int32_t raw_engine_idx =
+        params_.agent_mode ? slice_list[0]->ascend_direct.engine_id : 0;
+    if (raw_engine_idx < 0) {
+        LOG(ERROR) << "Invalid local engine idx: " << raw_engine_idx;
         markSlicesFailed(slice_list);
         return;
     }
-    const std::string& local_engine_name =
-        local_segment_desc->rank_info.endpoints[local_engine_idx];
+    const size_t local_engine_idx = static_cast<size_t>(raw_engine_idx);
+    VLOG(1) << "processGroupedSliceList for dev:" << local_engine_idx;
+    std::string local_engine_name;
+    if (!skip_local_copy_check) {
+        auto local_segment_desc =
+            metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
+        if (!local_segment_desc ||
+            local_engine_idx >=
+                local_segment_desc->rank_info.endpoints.size()) {
+            LOG(ERROR) << "Invalid local segment or engine idx: "
+                       << local_engine_idx;
+            markSlicesFailed(slice_list);
+            return;
+        }
+        local_engine_name =
+            local_segment_desc->rank_info.endpoints[local_engine_idx];
+    }
     hixl::TransferOp operation;
     if (slice_list[0]->opcode == TransferRequest::WRITE) {
         operation = hixl::WRITE;
@@ -1483,46 +1905,53 @@ void TransferExecutorBase::processGroupedSliceList(
         // shared its host segment, in which case the mapper gives us local
         // addresses for the same physical pages. Either way we memcpy instead
         // of going out through adxl.
-        aclrtContext copy_ctx = local_engine_idx < local_engine_contexts_.size()
-                                    ? local_engine_contexts_[local_engine_idx]
-                                    : nullptr;
-        std::vector<void*> local_dest_addrs;
-        bool need_local_copy =
-            !params_.use_fabric_mem &&
-            (target_adxl_engine_name == local_engine_name ||
-             resolveLocalCopyDestinations(target_segment_desc, slice_list,
-                                          local_dest_addrs, copy_ctx));
-        auto* local_copy_engine =
-            local_engine_idx < local_copy_engines_.size()
-                ? local_copy_engines_[local_engine_idx].get()
-                : nullptr;
-        if (need_local_copy && local_copy_engine != nullptr) {
-            if (!beginSyncTransfer()) {
-                markSlicesFailed(slice_list);
-                return;
-            }
-            if (VLOG_IS_ON(1)) {
-                size_t copy_bytes = 0;
-                for (auto* slice : slice_list) {
-                    copy_bytes += slice->length;
+        if (!skip_local_copy_check) {
+            aclrtContext copy_ctx =
+                local_engine_idx < local_engine_contexts_.size()
+                    ? local_engine_contexts_[local_engine_idx]
+                    : nullptr;
+            std::vector<void*> local_dest_addrs;
+            bool need_local_copy =
+                !params_.use_fabric_mem &&
+                (target_adxl_engine_name == local_engine_name ||
+                 resolveLocalCopyDestinations(target_segment_desc, slice_list,
+                                              local_dest_addrs, copy_ctx));
+            auto* local_copy_engine =
+                local_engine_idx < local_copy_engines_.size()
+                    ? local_copy_engines_[local_engine_idx].get()
+                    : nullptr;
+            if (need_local_copy && local_copy_engine != nullptr) {
+                if (!beginSyncTransfer()) {
+                    markSlicesFailed(slice_list);
+                    return;
                 }
-                VLOG(1) << "classic route local_copy=1 opcode="
-                        << static_cast<int>(slice_list[0]->opcode)
-                        << " slices=" << slice_list.size()
-                        << " bytes=" << copy_bytes
-                        << " target_engine=" << target_adxl_engine_name
-                        << " local_engine=" << local_engine_name;
-            }
-            auto start = std::chrono::steady_clock::now();
-            local_copy_engine->Copy(slice_list[0]->opcode, slice_list,
-                                    local_dest_addrs);
-            VLOG(1) << "Local copy time: "
+                if (VLOG_IS_ON(1)) {
+                    size_t copy_bytes = 0;
+                    for (auto* slice : slice_list) {
+                        copy_bytes += slice->length;
+                    }
+                    VLOG(1) << "classic route local_copy=1 opcode="
+                            << static_cast<int>(slice_list[0]->opcode)
+                            << " slices=" << slice_list.size()
+                            << " bytes=" << copy_bytes
+                            << " target_engine=" << target_adxl_engine_name
+                            << " local_engine=" << local_engine_name;
+                }
+                auto start = std::chrono::steady_clock::now();
+                beginLocalCopyPollTrack();
+                MAKE_GUARD(local_copy_poll_guard,
+                           [this]() { endLocalCopyPollTrack(); });
+                local_copy_engine->Copy(slice_list[0]->opcode, slice_list,
+                                        local_dest_addrs);
+                VLOG(1)
+                    << "Local copy time: "
                     << std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - start)
                            .count()
                     << "us";
-            endSyncTransfer();
-            return;
+                endSyncTransfer();
+                return;
+            }
         }
 
         if (!beginSyncTransfer()) {
@@ -1530,7 +1959,7 @@ void TransferExecutorBase::processGroupedSliceList(
             return;
         }
         result = execute(local_engine_idx, target_adxl_engine_name, operation,
-                         slice_list);
+                         slice_list, target_segment_desc);
         endSyncTransfer();
         if (result.ret == 0 || !result.retryable ||
             retry + 1 >= kTransferRetryTimes) {

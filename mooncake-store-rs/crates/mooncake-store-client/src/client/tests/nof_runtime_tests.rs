@@ -1,3 +1,4 @@
+use super::*;
 use crate::{
     NofBackend, NofBacking, NofHealth, NofManagedAllocationRequest, NofManagedAllocator,
     NofManagedLimits, NofManagedLocator, NofManagedRead, NofManagedReadRequest, NofManagedWrite,
@@ -7,8 +8,8 @@ use crate::{
     NofPhysicalWriteRequest, NofStorageHealth, NofTargetConfig,
 };
 
-use super::cold_tier::nof::managed_backend::NofManagedStorageBackend;
-use super::cold_tier::nof::NofManagedRecovery;
+use crate::client::cold_tier::nof::managed_backend::NofManagedStorageBackend;
+use crate::client::cold_tier::nof::NofManagedRecovery;
 use crate::client::RecoveredColdObject;
 
 struct FakePhysicalNof {
@@ -41,10 +42,7 @@ impl FakePhysicalNof {
 }
 
 impl NofPhysicalWrite for FakePhysicalNof {
-    fn put_batch(
-        &self,
-        requests: &[NofPhysicalWriteRequest<'_>],
-    ) -> Vec<Result<()>> {
+    fn put_batch(&self, requests: &[NofPhysicalWriteRequest<'_>]) -> Vec<Result<()>> {
         let mut records = self.records.lock();
         requests
             .iter()
@@ -210,7 +208,6 @@ impl NofManagedRecovery for FakeManagedNof {
 }
 
 impl NofBacking for FakeManagedNof {
-
     fn managed_limits(&self) -> Option<NofManagedLimits> {
         Some(NofManagedLimits {
             max_batch_items: 16,
@@ -242,12 +239,7 @@ impl NofBacking for FakeManagedNof {
 impl NofHealth for FakeManagedNof {
     fn health(&self) -> Result<NofStorageHealth> {
         let capacity = 1024usize * 1024;
-        let used = self
-            .records
-            .lock()
-            .values()
-            .map(Vec::len)
-            .sum::<usize>();
+        let used = self.records.lock().values().map(Vec::len).sum::<usize>();
         Ok(NofStorageHealth {
             capacity_bytes: Some(capacity as u64),
             available_bytes: Some(capacity.saturating_sub(used) as u64),
@@ -292,47 +284,53 @@ impl NofObjectRead for FakeObjectNof {
         key: &str,
         _known_length: Option<u64>,
     ) -> Result<NofObjectState<Vec<u8>>> {
-        Ok(match self.objects.lock().get(&(namespace.clone(), key.to_string())) {
-            Some(value) => NofObjectState::Found(value.clone()),
-            None => NofObjectState::Missing,
-        })
+        Ok(
+            match self
+                .objects
+                .lock()
+                .get(&(namespace.clone(), key.to_string()))
+            {
+                Some(value) => NofObjectState::Found(value.clone()),
+                None => NofObjectState::Missing,
+            },
+        )
     }
 }
 
 impl NofObjectQuery for FakeObjectNof {
-    fn query_object(
-        &self,
-        namespace: &NamespaceScope,
-        key: &str,
-    ) -> Result<NofObjectState<u64>> {
-        Ok(match self.objects.lock().get(&(namespace.clone(), key.to_string())) {
-            Some(value) => NofObjectState::Found(value.len() as u64),
-            None => NofObjectState::Missing,
-        })
+    fn query_object(&self, namespace: &NamespaceScope, key: &str) -> Result<NofObjectState<u64>> {
+        Ok(
+            match self
+                .objects
+                .lock()
+                .get(&(namespace.clone(), key.to_string()))
+            {
+                Some(value) => NofObjectState::Found(value.len() as u64),
+                None => NofObjectState::Missing,
+            },
+        )
     }
 }
 
 impl NofObjectDelete for FakeObjectNof {
-    fn delete_object(
-        &self,
-        namespace: &NamespaceScope,
-        key: &str,
-    ) -> Result<NofObjectState<()>> {
+    fn delete_object(&self, namespace: &NamespaceScope, key: &str) -> Result<NofObjectState<()>> {
         if self.fail_next_delete.swap(false, Ordering::Relaxed) {
             return Err(StoreError::Transport(
                 "injected NoF delete failure".to_string(),
             ));
         }
-        Ok(if self
-            .objects
-            .lock()
-            .remove(&(namespace.clone(), key.to_string()))
-            .is_some()
-        {
-            NofObjectState::Found(())
-        } else {
-            NofObjectState::Missing
-        })
+        Ok(
+            if self
+                .objects
+                .lock()
+                .remove(&(namespace.clone(), key.to_string()))
+                .is_some()
+            {
+                NofObjectState::Found(())
+            } else {
+                NofObjectState::Missing
+            },
+        )
     }
 }
 
@@ -432,6 +430,23 @@ fn single_physical_nof_client(
         .expect("physical NoF client should build");
     client.register_local_memory().unwrap();
     (client, backend)
+}
+
+#[test]
+fn managed_nof_requires_metadata_route_cas_before_registering_a_lease() {
+    let metadata: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+    let target = NofTargetConfig::new(
+        "managed-no-cas",
+        NofBackend::new(Arc::new(FakeManagedNof::default())).unwrap(),
+    )
+    .unwrap();
+    let result = StoreClientBuilder::new_embedded(metadata.clone(), "managed-no-cas-client")
+        .nof_target(target)
+        .build(test_future_expiry_ms());
+    assert!(
+        matches!(result, Err(StoreError::Unsupported(message)) if message.contains("route CAS"))
+    );
+    assert!(metadata.list_live_clients().unwrap().is_empty());
 }
 
 #[test]
@@ -550,7 +565,6 @@ fn physical_nof_persists_placement_in_object_route() {
     assert!(replica.records.lock().is_empty());
 }
 
-
 #[test]
 fn physical_nof_read_miss_removes_recorded_placement() {
     let _cold_tier_env = enable_cold_tier_for_test();
@@ -596,10 +610,12 @@ fn physical_nof_stale_miss_does_not_remove_newer_route() {
     let stale_backing = stale.cold_backing.clone().unwrap();
     let mut newer = stale.clone();
     newer.version = newer.version.next();
-    assert!(client
-        .cas_route("physical-nof-stale-miss", Some(stale.version), Some(&newer))
-        .unwrap()
-        .applied);
+    assert!(
+        client
+            .cas_route("physical-nof-stale-miss", Some(stale.version), Some(&newer))
+            .unwrap()
+            .applied
+    );
 
     assert!(!client
         .storage_owner
@@ -955,9 +971,7 @@ fn managed_nof_watermark_refreshes_capacity_and_stops_at_low() {
     client.register_local_memory().unwrap();
     for index in 0..3 {
         let key = format!("managed-nof-watermark-{index}");
-        client
-            .put(&key, &[index as u8; 100])
-            .unwrap();
+        client.put(&key, &[index as u8; 100]).unwrap();
     }
     assert_eq!(
         client
@@ -1050,9 +1064,7 @@ fn managed_nof_partial_prepare_rebuilds_deleting_offload_and_releases() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let backend_a = Arc::new(FakeManagedNof::default());
     let backend_b = Arc::new(FakeManagedNof::default());
-    backend_b
-        .fail_next_reserve
-        .store(true, Ordering::Relaxed);
+    backend_b.fail_next_reserve.store(true, Ordering::Relaxed);
     let targets = [
         NofTargetConfig::new(
             "nof-managed-replica-a",
@@ -1068,9 +1080,7 @@ fn managed_nof_partial_prepare_rebuilds_deleting_offload_and_releases() {
     let client = StoreClientBuilder::new(metadata, "nof-managed-replica-runtime")
         .state(ClientLifecycleState::Active)
         .label("storage", "true")
-        .transport(Arc::new(TestTransport::new(
-            "nof-managed-replica-segment",
-        )))
+        .transport(Arc::new(TestTransport::new("nof-managed-replica-segment")))
         .local_memory(storage_config_with_bytes(512))
         .nof_targets(targets)
         .nof_replica_count(2)
@@ -1118,7 +1128,10 @@ fn managed_nof_partial_prepare_rebuilds_deleting_offload_and_releases() {
         .unwrap();
     assert!(backend_a.records.lock().is_empty());
     assert!(backend_b.records.lock().is_empty());
-    assert!(client.query_route("managed-nof-replica-key").unwrap().is_none());
+    assert!(client
+        .query_route("managed-nof-replica-key")
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -1166,7 +1179,10 @@ fn managed_nof_hot_replica_owner_writes_for_remote_target_owner() {
                 break owner_a.clone();
             }
         }
-        assert!(Instant::now() < deadline, "managed owner views did not converge");
+        assert!(
+            Instant::now() < deadline,
+            "managed owner views did not converge"
+        );
         sleep(Duration::from_millis(25));
     };
     let (writer, non_writer) = if target_owner == *client_a.runtime_id() {
@@ -1192,7 +1208,7 @@ fn managed_nof_hot_replica_owner_writes_for_remote_target_owner() {
     let mut reassigned = route.clone();
     reassigned.version = route.version.next();
     reassigned.replicas.push(ReplicaRoute {
-            allocation_id: None,
+        allocation_id: None,
         owner: non_writer.runtime_id().clone(),
         segment_name: SegmentName::new("nof-managed-stale-writer-segment"),
         offset: None,
@@ -1252,14 +1268,13 @@ fn concurrent_managed_nof_recovery_keeps_every_target_for_the_same_object() {
     let barrier = Arc::new(std::sync::Barrier::new(workers));
     let handles = (0..workers)
         .map(|index| {
-            let metadata = metadata.clone();
             let directory = directory.clone();
             let observer = observer.clone();
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 let target_id = format!("nof-recovery-target-{index}");
                 let recovered = RecoveredColdObject {
-                    manifest: super::ColdObjectManifest {
+                    manifest: crate::client::ColdObjectManifest {
                         storage_policy: None,
                         key: ObjectKey::new("nof-recovery-race-key"),
                         namespace: None,
@@ -1274,18 +1289,17 @@ fn concurrent_managed_nof_recovery_keeps_every_target_for_the_same_object() {
                         checksum: Some(71),
                     },
                     path: std::path::PathBuf::from(format!("nof://{target_id}/{index}")),
-                    metadata: super::ColdPayloadMetadata {
+                    metadata: crate::client::ColdPayloadMetadata {
                         length: 128,
                         checksum: Some(71),
                     },
                 };
                 barrier.wait();
-                super::cold_tier_storage_backend::try_register_recovered_cold_object(
-                    metadata.as_ref(),
+                crate::client::cold_tier_storage_backend::try_register_recovered_cold_object(
                     directory.as_ref(),
                     &observer,
                     &recovered,
-                    super::cold_tier_storage_backend::RecoveredBackingKind::Nof,
+                    crate::client::cold_tier_storage_backend::RecoveredBackingKind::Nof,
                 )
             })
         })
@@ -1303,7 +1317,12 @@ fn concurrent_managed_nof_recovery_keeps_every_target_for_the_same_object() {
         .unwrap();
     let backing = route.nof_backing.unwrap();
     let targets = std::iter::once(backing.target_id)
-        .chain(backing.replicas.into_iter().map(|replica| replica.target_id))
+        .chain(
+            backing
+                .replicas
+                .into_iter()
+                .map(|replica| replica.target_id),
+        )
         .collect::<BTreeSet<_>>();
     assert_eq!(targets.len(), workers);
 }
@@ -1374,20 +1393,14 @@ fn managed_nof_resolved_read_keeps_selected_target() {
     readable.insert(client.runtime_id().clone());
 
     let resolved = client
-        .resolve_cold_backing_read(
-            route,
-            "default",
-            "managed-nof-selected-key",
-            &readable,
-        )
+        .resolve_cold_backing_read(route, "default", "managed-nof-selected-key", &readable)
         .expect("managed NoF route should resolve through the local NoF target");
-    let cold = super::cold_tier::resolved_cold_backing(&resolved)
+    let cold = crate::client::cold_tier::resolved_cold_backing(&resolved)
         .expect("resolved NoF cold backing should be retained");
 
     assert_eq!(cold.cold_tier_id, "nof-managed-selected-b");
     assert_eq!(cold.object_locator, selected_locator);
 }
-
 
 #[test]
 fn managed_nof_batch_write_keeps_original_indices_after_validation_error() {
@@ -1449,7 +1462,10 @@ fn managed_nof_batch_write_keeps_original_indices_after_validation_error() {
     let stored = backend.records.lock();
     assert_eq!(stored.len(), 1);
     let locator = NofManagedLocator::from_hex(&valid_locator).expect("valid locator");
-    assert_eq!(stored.get(&locator).map(Vec::as_slice), Some(&valid_payload[..]));
+    assert_eq!(
+        stored.get(&locator).map(Vec::as_slice),
+        Some(&valid_payload[..])
+    );
 }
 
 #[test]
@@ -1465,7 +1481,9 @@ fn physical_nof_requires_the_configured_replica_count_before_offload() {
     let client = StoreClientBuilder::new(metadata, "nof-redundancy-shortage")
         .state(ClientLifecycleState::Active)
         .label("storage", "true")
-        .transport(Arc::new(TestTransport::new("nof-redundancy-shortage-segment")))
+        .transport(Arc::new(TestTransport::new(
+            "nof-redundancy-shortage-segment",
+        )))
         .local_memory(storage_config_with_bytes(512))
         .nof_target(target)
         .nof_replica_count(2)
@@ -1684,9 +1702,7 @@ fn managed_nof_without_physical_recovery_uses_existing_routes() {
         .state(ClientLifecycleState::Active)
         .label("storage", "true")
         .route_control(RouteControlMode::EmbeddedWrh)
-        .transport(Arc::new(TestTransport::new(
-            "nof-route-recovery-segment",
-        )))
+        .transport(Arc::new(TestTransport::new("nof-route-recovery-segment")))
         .local_memory(storage_config_with_bytes(512))
         .nof_target(target)
         .build(test_future_expiry_ms())
@@ -1750,7 +1766,12 @@ fn logical_object_nof_runtime_keeps_provider_owned_replication() {
 
     let updated_payload = b"provider-owned-object-v2";
     let updated_route = client
-        .put_object_with_mode(&ObjectRef::new("object-nof-key"), updated_payload, None, false)
+        .put_object_with_mode(
+            &ObjectRef::new("object-nof-key"),
+            updated_payload,
+            None,
+            false,
+        )
         .expect("object NoF overwrite should succeed");
     assert!(
         updated_route.version > route.version,
@@ -1778,14 +1799,22 @@ fn logical_object_nof_runtime_keeps_provider_owned_replication() {
         Some(updated_payload.as_slice())
     );
     assert_eq!(
-        client.get("object-nof-key").expect("updated object NoF read should succeed"),
+        client
+            .get("object-nof-key")
+            .expect("updated object NoF read should succeed"),
         updated_payload
     );
-    assert!(wait_for_nof_reclaims(&client, || provider.objects.lock().len() == 1));
+    assert!(wait_for_nof_reclaims(&client, || provider
+        .objects
+        .lock()
+        .len()
+        == 1));
 
     force_cold_only_route(&client, "object-nof-key");
     assert_eq!(
-        client.get("object-nof-key").expect("object NoF restore should succeed"),
+        client
+            .get("object-nof-key")
+            .expect("object NoF restore should succeed"),
         updated_payload
     );
     provider.fail_next_delete.store(true, Ordering::Relaxed);
@@ -1809,6 +1838,365 @@ fn logical_object_nof_runtime_keeps_provider_owned_replication() {
     client
         .remove("object-nof-key", true)
         .expect("object NoF delete retry should succeed");
-    assert!(wait_for_nof_reclaims(&client, || provider.objects.lock().is_empty()));
+    assert!(wait_for_nof_reclaims(&client, || provider
+        .objects
+        .lock()
+        .is_empty()));
     assert!(provider.objects.lock().is_empty());
+}
+
+#[test]
+fn nof_only_data_visible_and_hard_pin_reuses_nof_route_with_active_readable_filter() {
+    struct ReadableFilterGuard(String);
+    impl Drop for ReadableFilterGuard {
+        fn drop(&mut self) {
+            mooncake_store_route::update_readable_filter(&self.0, None);
+        }
+    }
+
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let backend = Arc::new(FakeManagedNof::default());
+    let transport = Arc::new(TestTransport::new("nof-readable-filter-e2e-seg"));
+    let target = NofTargetConfig::new(
+        "nof-readable-filter-target",
+        NofBackend::new(backend.clone()).expect("managed NoF backend should build"),
+    )
+    .expect("managed NoF target should build");
+    let mut client = StoreClientBuilder::new(metadata.clone(), "nof-readable-filter-e2e")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(2048))
+        .nof_target(target)
+        .live_client_sync_interval(Duration::ZERO)
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+    client.cold_tier.shutdown();
+
+    let snapshot_policy =
+        ReplicationPolicy::new().storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["weights/nof-readable-filter".to_string()],
+            data_type: "weight".to_string(),
+        });
+
+    // Phase 1: put ordinary & hard-pinned objects and deterministically materialize NoF offloads.
+    let payload_a = [0x41u8; 64];
+    let payload_b = [0x42u8; 64];
+    let payload_snap = [0x43u8; 64];
+    client
+        .put("nof-vis-a", &payload_a)
+        .expect("put a should succeed");
+    client
+        .put("nof-vis-b", &payload_b)
+        .expect("put b should succeed");
+    client
+        .put_with_policy("nof-vis-snap", &payload_snap, &snapshot_policy)
+        .expect("hard-pinned put should succeed");
+    assert_eq!(
+        client
+            .storage_owner
+            .materialize_pending_offloads_bounded(32)
+            .expect("managed NoF offload should run"),
+        3
+    );
+
+    // Phase 2: drop hot replicas to create materialized NoF-only routes.
+    force_cold_only_route(&client, "nof-vis-a");
+    force_cold_only_route(&client, "nof-vis-b");
+    force_cold_only_route(&client, "nof-vis-snap");
+    let nof_only_a = client
+        .query_route("nof-vis-a")
+        .expect("route query a should succeed")
+        .expect("route a should exist");
+    let nof_only_b = client
+        .query_route("nof-vis-b")
+        .expect("route query b should succeed")
+        .expect("route b should exist");
+    let nof_only_snap = client
+        .query_route("nof-vis-snap")
+        .expect("route query snap should succeed")
+        .expect("route snap should exist");
+    for (key, route) in [
+        ("nof-vis-a", &nof_only_a),
+        ("nof-vis-b", &nof_only_b),
+        ("nof-vis-snap", &nof_only_snap),
+    ] {
+        assert!(
+            route.replicas.is_empty(),
+            "{key} should have no hot replicas"
+        );
+        assert!(
+            route.cold_backing.is_none(),
+            "{key} should have no cold_backing"
+        );
+        assert!(
+            route
+                .nof_backing
+                .as_ref()
+                .is_some_and(|b| b.state == mooncake_store_core::ColdBackingState::Materialized),
+            "{key} should have materialized nof_backing"
+        );
+    }
+
+    // Phase 3: activate readable filter (both with self readable and with empty readable set).
+    let namespace = metadata.route_namespace();
+    let _filter_guard = ReadableFilterGuard(namespace.clone());
+    let overwrite_payload = [0x99u8; 64];
+    client
+        .register_buffer(
+            overwrite_payload.as_ptr() as *mut c_void,
+            overwrite_payload.len(),
+        )
+        .expect("overwrite buffer should register");
+
+    for filter in [
+        BTreeSet::from([client.runtime_id().clone()]),
+        BTreeSet::new(),
+    ] {
+        mooncake_store_route::update_readable_filter(&namespace, Some(filter));
+        assert!(
+            mooncake_store_route::is_readable_filter_active(&namespace),
+            "readable filter should be active"
+        );
+
+        assert!(
+            client
+                .is_exist("nof-vis-a")
+                .expect("is_exist should succeed"),
+            "materialized NoF-only route must be visible via is_exist with readable filter active"
+        );
+        assert_eq!(
+            client
+                .batch_is_exist(&[
+                    ObjectRef::new("nof-vis-a"),
+                    ObjectRef::new("nof-vis-b"),
+                    ObjectRef::new("nof-vis-snap"),
+                ])
+                .expect("batch_is_exist should succeed"),
+            vec![true, true, true],
+            "materialized NoF-only routes must be visible via batch_is_exist with readable filter active"
+        );
+        assert_eq!(
+            client
+                .batch_is_readable(&[
+                    ObjectRef::new("nof-vis-a"),
+                    ObjectRef::new("nof-vis-b"),
+                    ObjectRef::new("nof-vis-snap"),
+                ])
+                .expect("batch_is_readable should succeed"),
+            vec![true, true, true]
+        );
+        assert_eq!(
+            client
+                .get_size("nof-vis-a")
+                .expect("get_size should succeed for NoF-only route"),
+            payload_a.len()
+        );
+
+        // Ordinary create-only batch_put_from must conflict without dropping nof_backing.
+        assert!(
+            matches!(
+                client.batch_put_from(&[PutFromRequest::new(
+                    "nof-vis-a",
+                    overwrite_payload.as_ptr().cast(),
+                    overwrite_payload.len(),
+                )]),
+                Err(StoreError::Conflict(_))
+            ),
+            "ordinary batch_put_from must conflict against existing materialized NoF-only route"
+        );
+
+        // Hard-pinned snapshot batch_put_from must recognize materialized NoF-only route as readable.
+        let accepted = client
+            .batch_put_from(&[PutFromRequest::new(
+                "nof-vis-snap",
+                overwrite_payload.as_ptr().cast(),
+                overwrite_payload.len(),
+            )
+            .replication(snapshot_policy.clone())])
+            .expect("hard-pinned snapshot batch_put_from should accept readable materialized NoF-only route");
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].version, nof_only_snap.version);
+        assert_eq!(accepted[0].nof_backing, nof_only_snap.nof_backing);
+        assert!(accepted[0].replicas.is_empty());
+    }
+
+    // Stored routes and readable payloads remain intact and un-orphaned.
+    let after_a = client
+        .query_route("nof-vis-a")
+        .expect("query_route a should succeed")
+        .expect("route a should still exist");
+    assert_eq!(after_a.version, nof_only_a.version);
+    assert_eq!(after_a.nof_backing, nof_only_a.nof_backing);
+    assert_eq!(backend.records.lock().len(), 3);
+
+    let mut buffer = vec![0u8; payload_a.len()];
+    assert_eq!(
+        client
+            .get_into("nof-vis-a", &mut buffer)
+            .expect("get_into should succeed for NoF-only route"),
+        payload_a.len()
+    );
+    assert_eq!(buffer, payload_a);
+    assert_eq!(
+        client
+            .batch_get(&[ObjectRef::new("nof-vis-b"), ObjectRef::new("nof-vis-snap")])
+            .expect("batch_get should succeed for NoF-only routes"),
+        vec![payload_b.to_vec(), payload_snap.to_vec()]
+    );
+}
+
+#[test]
+fn deleting_materialized_nof_only_route_hidden_from_is_exist_and_fences_puts() {
+    struct ReadableFilterGuard(String);
+    impl Drop for ReadableFilterGuard {
+        fn drop(&mut self) {
+            mooncake_store_route::update_readable_filter(&self.0, None);
+        }
+    }
+
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let backend = Arc::new(FakeManagedNof::default());
+    let transport = Arc::new(TestTransport::new("nof-deleting-readable-filter-seg"));
+    let target = NofTargetConfig::new(
+        "nof-deleting-readable-filter-target",
+        NofBackend::new(backend).expect("managed NoF backend should build"),
+    )
+    .expect("managed NoF target should build");
+    let mut client = StoreClientBuilder::new(metadata.clone(), "nof-deleting-readable-filter")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(1024))
+        .nof_target(target)
+        .live_client_sync_interval(Duration::ZERO)
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+    client.cold_tier.shutdown();
+
+    let snapshot_policy =
+        ReplicationPolicy::new().storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["weights/nof-deleting".to_string()],
+            data_type: "weight".to_string(),
+        });
+    let payload = [0x55u8; 64];
+    client
+        .put_with_policy("nof-del-key", &payload, &snapshot_policy)
+        .expect("put should succeed");
+    assert_eq!(
+        client
+            .storage_owner
+            .materialize_pending_offloads_bounded(32)
+            .expect("managed NoF offload should run"),
+        1
+    );
+    force_cold_only_route(&client, "nof-del-key");
+
+    // Transition to RouteState::Deleting while keeping materialized nof_backing
+    // (the in-flight/failed provider-delete state written by remove_in_scope).
+    let active_route = client
+        .query_route("nof-del-key")
+        .expect("route query should succeed")
+        .expect("route should exist");
+    let mut deleting_route = active_route.clone();
+    deleting_route.version = active_route.version.next();
+    deleting_route.state = mooncake_store_core::RouteState::Deleting;
+    assert!(
+        client
+            .cas_route(
+                "nof-del-key",
+                Some(active_route.version),
+                Some(&deleting_route),
+            )
+            .expect("deleting CAS should succeed")
+            .applied
+    );
+
+    let scoped_key = client.scoped_key(client.default_tenant(), "nof-del-key");
+    let namespace = metadata.route_namespace();
+    let _filter_guard = ReadableFilterGuard(namespace.clone());
+
+    let overwrite_payload = [0xAAu8; 64];
+    client
+        .register_buffer(
+            overwrite_payload.as_ptr() as *mut c_void,
+            overwrite_payload.len(),
+        )
+        .expect("overwrite buffer should register");
+
+    for filter in [
+        Some(BTreeSet::from([client.runtime_id().clone()])),
+        Some(BTreeSet::new()),
+        None,
+    ] {
+        mooncake_store_route::update_readable_filter(&namespace, filter);
+
+        assert!(
+            !client
+                .is_exist("nof-del-key")
+                .expect("is_exist should succeed"),
+            "Deleting materialized NoF-only route must not appear visible via is_exist"
+        );
+        assert_eq!(
+            client
+                .batch_is_exist(&[ObjectRef::new("nof-del-key")])
+                .expect("batch_is_exist should succeed"),
+            vec![false],
+            "Deleting materialized NoF-only route must not appear visible via batch_is_exist"
+        );
+        assert_eq!(
+            client
+                .batch_is_readable(&[ObjectRef::new("nof-del-key")])
+                .expect("batch_is_readable should succeed"),
+            vec![false]
+        );
+        assert!(matches!(
+            client.get("nof-del-key"),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // Delete fence must remain intact and reject routed batch_put, batch_put_from, and hard-pinned snapshot re-put.
+        assert!(matches!(
+            client.batch_put_scoped_routed(
+                &[PutRequest::new("nof-del-key", &overwrite_payload)],
+                None,
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            client.batch_put_from(&[PutFromRequest::new(
+                "nof-del-key",
+                overwrite_payload.as_ptr().cast(),
+                overwrite_payload.len(),
+            )]),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            client.batch_put_from(&[PutFromRequest::new(
+                "nof-del-key",
+                overwrite_payload.as_ptr().cast(),
+                overwrite_payload.len(),
+            )
+            .replication(snapshot_policy.clone())]),
+            Err(StoreError::Conflict(_))
+        ));
+        let retained = client
+            .route_ops()
+            .load_route(&scoped_key)
+            .expect("load_route should succeed")
+            .expect("Deleting route must remain retained as a delete fence");
+        assert_eq!(retained.version, deleting_route.version);
+        assert_eq!(retained.state, mooncake_store_core::RouteState::Deleting);
+        assert_eq!(retained.nof_backing, deleting_route.nof_backing);
+    }
 }

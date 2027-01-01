@@ -29,7 +29,7 @@ TENT redesigns the API surface based on different design goals. The following ta
 | **Memory Registration** | `registerLocalMemory(addr, len, location, remote_accessible, update_metadata)` | `registerLocalMemory(addr, size, Permission)` or `MemoryOptions` | Cleaner semantics; `Permission` replaces boolean flags; metadata updates are internal |
 | **Segment Discovery** | Via metadata service; manual cache sync with `syncSegmentCache()` | Internal control plane (metadata type = `p2p` or central); no manual sync | Simplifies metadata management; discovery handled inside runtime |
 | **Error Handling** | Mixed: some APIs return `int`, others return `Status` | Consistent: all APIs return `Status` | Uniform error handling across the API |
-| **Topology/Introspection** | Exposed: `getLocalTopology()`, `getMetadata()`, `checkOverlap()`, etc. | Internalized; not exposed | TENT handles topology and path selection internally; reduces API complexity |
+| **Topology/Introspection** | Exposed: `getLocalTopology()`, `getMetadata()`, `checkOverlap()`, etc. | Partially exposed: `getLocalTopology()`, `getLocalTopologyString()`, `getNicLoadStats()` | Topology discovery is exposed; `TransferMetadata` internals remain private |
 
 ### Design Philosophy
 
@@ -37,7 +37,7 @@ TENT redesigns the API surface based on different design goals. The following ta
 
 2. **Single Initialization**: Instead of a two-phase `constructor + init()` pattern, TENT uses configuration objects that fully describe the engine state at construction time.
 
-3. **Internal Metadata Management**: TENT does not expose metadata internals (`TransferMetadata`, `Topology`). Segment discovery is handled by the control plane (P2P or central), and the cache is managed automatically.
+3. **Internal Metadata Management**: TENT does not expose metadata internals (`TransferMetadata`). Segment discovery is handled by the control plane (P2P or central), and the cache is managed automatically. Read-only topology snapshots are available via `getLocalTopology()` and `getLocalTopologyString()`.
 
 4. **Consistent Error Model**: All TENT APIs return `Status` objects, eliminating the mixed `int` / `Status` return types in TE.
 
@@ -75,7 +75,7 @@ For users migrating from Transfer Engine, the following table shows how TE APIs 
 | `allocateBatchID(batch_size)` | `allocateBatch(batch_size)` | Renamed |
 | `freeBatchID(batch_id)` | `freeBatch(batch_id)` | Renamed |
 | `submitTransfer(batch_id, entries)` | `submitTransfer(batch_id, request_list)` | `TransferRequest` → `Request` |
-| *Not available* | `cancelTransfer(batch_id, task_id)` | TENT-only: best-effort cancellation for queued and RDMA tasks |
+| *Not available* | `cancelTransfer(batch_id, task_id)` | TENT-only: best-effort cancellation for queued, RDMA, HP_TCP, and UB tasks |
 | `submitTransferWithNotify(batch_id, entries, notify_msg)` | `submitTransfer(batch_id, request_list, notifi)` | Unified API with optional notification |
 | `getTransferStatus(batch_id, task_id, status)` | `getTransferStatus(batch_id, task_id, status)` | Same |
 | `getBatchTransferStatus(batch_id, status)` | `getTransferStatus(batch_id, status)` | Overloaded; single `TransferStatus` output = overall status |
@@ -88,11 +88,11 @@ For users migrating from Transfer Engine, the following table shows how TE APIs 
 | `getLocalIpAndPort()` | `getRpcServerAddress()` + `getRpcServerPort()` | Split into two methods |
 | `getRpcPort()` | `getRpcServerPort()` | Same |
 | `getMetadata()` | *Not available* | Metadata internals not exposed |
-| `getLocalTopology()` | *Not available* | Topology internals not exposed |
+| `getLocalTopology()` | `getLocalTopology()` | Returns live local `Topology` (`nics`/`mems`); `getLocalTopologyString()` dumps JSON |
 | `checkOverlap(addr, length)` | *Not available* | — |
 | `setAutoDiscover(auto_discover)` | *Not available* | Always enabled (ignored under `MC_USE_TENT`) |
 | `setWhitelistFilters(filters)` | *Not available* | Configure via `Config` |
-| `setRdmaNotifyEnabled(enabled)` | *Not available* | Ignored under `MC_USE_TENT` |
+| `setRdmaNotifyEnabled(enabled)` | *Not available* | Under `MC_USE_TENT`, call it before `init()`; it sets `transports/rdma/endpoint/enable_notifications` and takes precedence over `MC_TENT_CONF` |
 | `numContexts()` | *Not available* | — |
 | *Not available* | `available()` | TENT-only: check if engine initialized successfully |
 | *Not available* | `getSegmentName()` | TENT-only: get local segment name |
@@ -294,6 +294,9 @@ struct Request {
     int priority = PRIO_HIGH;
     std::optional<std::string> policy_name;
     TransportType transport_hint = UNSPEC;
+    uint64_t deadline_ns = 0;
+    IntentType intent_type = IntentType::INTENT_UNSPEC;
+    void* producer_event = nullptr;
 };
 ```
 
@@ -304,7 +307,10 @@ struct Request {
 - `length`: Number of bytes to transfer.
 - `priority`: Scheduling priority. Used by the QoS layer; see [qos.md](../../design/tent/qos.md).
 - `policy_name`: Optional. When set, the request matches the named entry instead of the first-matching policy.
-- `transport_hint`: Optional. `UNSPEC` (default) defers to `TransportSelector`. Any other `TransportType` pins this request onto that transport for its first try.
+- `transport_hint`: Optional. `UNSPEC` (default) defers to `TransportSelector`. Any other `TransportType` pins this request onto that transport for its first try (provided the matched policy permits it).
+- `deadline_ns`: Optional absolute `std::chrono::steady_clock` deadline in nanoseconds (`0` = none). Used for MLU feasibility metrics, admission-queue ordering/promotion/drop, and RDMA deadline bandwidth arbitration; see [deadline-scheduling.md](../../design/tent/deadline-scheduling.md).
+- `intent_type`: Optional transfer intent (`INTENT_UNSPEC` by default) used by intent-based policy binding in `TransportSelector`.
+- `producer_event`: Optional producer-completion event (e.g., `cudaEvent_t` on CUDA platforms) to order the copy after prior device work. Requests whose route cannot honor it (including staged routes) are rejected.
 
 #### TransferStatus
 
@@ -391,8 +397,71 @@ the task is already terminal. Continue polling `getTransferStatus` before
 calling `freeBatch`.
 
 Cancellation is idempotent. Merged public tasks share one physical transfer,
-so canceling any alias cancels the shared task. Direct cancellation of staging
-or non-RDMA transport work currently returns `Status::NotImplemented`.
+so canceling any alias cancels the shared task. Currently `RDMA`, `HP_TCP`, and
+`UB` implement `supportsCancellation() == true` and `cancelTransferTask()`;
+direct cancellation of staging or other transports returns
+`Status::NotImplemented`.
+
+#### TransferEngine::waitTransfer
+
+```cpp
+Status waitTransfer(BatchID batch_id,
+                    std::vector<TransferStatus>* status_list = nullptr,
+                    uint64_t timeout_ms = 0);
+```
+
+Blocks until every task in the batch reaches a terminal state (or `timeout_ms`
+elapses; `0` waits forever). On timeout, queued tasks are canceled and in-flight
+tasks are asked to stop; callers must confirm tasks are no longer `PENDING`
+before reusing buffers.
+
+#### TransferEngine::waitBatchOnStream
+
+```cpp
+Status waitBatchOnStream(BatchID batch_id, void* stream);
+```
+
+Orders a non-default device stream behind all submitted tasks in the batch.
+Once a transport wait starts, the batch remains sealed even on error; if the
+call fails, confirm completion on the host before reusing buffers.
+
+#### TransferEngine::progressBatch
+
+```cpp
+Status progressBatch(BatchID batch_id, TransferStatus& overall_status);
+```
+
+Non-blocking single progress step on a batch. Unlike `getTransferStatus`, this
+always allows internal failover/resubmit regardless of
+`enable_auto_failover_on_poll`.
+
+#### TransferEngine::tryParallelBatchTransfer / transferSyncBatch / transferSyncArrays
+
+```cpp
+std::optional<Status> tryParallelBatchTransfer(
+    SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
+    std::chrono::steady_clock::time_point deadline,
+    std::span<uint8_t> states, BatchTransferInfo* out_info = nullptr);
+
+Status transferSyncBatch(
+    SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
+    std::chrono::steady_clock::time_point deadline,
+    std::span<uint8_t> states, BatchTransferInfo* out_info = nullptr);
+
+Status transferSyncArrays(std::span<const uint64_t> sources,
+                          std::span<const uint64_t> destinations,
+                          std::span<const uint64_t> lengths, SegmentID peer,
+                          Request::OpCode opcode, std::span<uint8_t> states,
+                          uint64_t timeout_ms = 0);
+
+bool supportsParallelBatchSubmit(SegmentID peer) const;
+bool isBatchSubmitEligible(size_t count) const;
+```
+
+Opt-in synchronous batch-submit helpers for independent transfers to one peer.
+Check per-request `states` (and `BatchTransferInfo::all_drained` before
+reusing buffers on error); `Status::OK()` alone does not guarantee every
+individual transfer succeeded.
 
 #### TransferEngine::freeBatch
 
@@ -437,6 +506,10 @@ Frees memory previously allocated with `allocateLocalMemory`.
 - `addr`: Pointer to the memory to free.
 - Return value: `Status::OK()` on success; otherwise a non-OK status.
 
+If freeing an SHM allocation fails during cleanup, retry `freeLocalMemory`
+with the same address. The backing name may already have been removed, so
+do not re-register the allocation while cleanup is pending.
+
 #### TransferEngine::registerLocalMemory
 
 ```cpp
@@ -450,6 +523,11 @@ Status registerLocalMemory(std::vector<void*> addr_list,
 
 // Advanced version with MemoryOptions
 Status registerLocalMemory(void* addr, size_t size, MemoryOptions& options);
+
+// Batch registration with MemoryOptions
+Status registerLocalMemory(std::vector<void*> addr_list,
+                           std::vector<size_t> size_list,
+                           MemoryOptions& options);
 ```
 
 Registers externally allocated memory for use in transfers.
@@ -460,6 +538,21 @@ Registers externally allocated memory for use in transfers.
 - `addr_list` / `size_list`: For batch registration of multiple buffers.
 - `options`: Advanced options for fine-grained control.
 - Return value: `Status::OK()` on success; otherwise a non-OK status.
+
+#### TransferEngine::mapRemoteMemory / unmapRemoteMemory
+
+```cpp
+Status mapRemoteMemory(SegmentID peer, void* gva, size_t size,
+                       TransportType type = UNSPEC);
+
+Status unmapRemoteMemory(SegmentID peer, void* gva,
+                         TransportType type = UNSPEC);
+```
+
+Maps or unmaps a published global VA (GVA) region from `peer` on the caller's
+current device (supported on `NVLINK` and `MNNVL` for CUDA VMM regions, and on
+`MEMFABRIC` when its GVA mode is enabled). Both calls take the published region
+base.
 
 #### TransferEngine::unregisterLocalMemory
 
@@ -472,6 +565,13 @@ Status unregisterLocalMemory(std::vector<void*> addr_list,
 ```
 
 Unregisters previously registered memory.
+
+When the Fabric backend removes a local registration, it stops admitting new
+locally submitted transfers that use that registration and waits for already
+admitted local transfers to finish planning and any provider operations to
+complete. If unregistration times out, confirm the outstanding transfers have
+finished before freeing or reusing the memory. A successful unregistration retry
+alone does not confirm that those transfers have finished.
 
 - `addr`: Starting address of the memory region.
 - `size`: Size in bytes (optional, can be 0 if the engine tracks it).
@@ -577,6 +677,15 @@ Sends a notification to a specific segment without data transfer.
 - `notifi`: The notification payload.
 - Return value: `Status::OK()` on success; otherwise a non-OK status.
 
+Over RDMA, every endpoint has a notification QP and a 16 MiB receive buffer, set
+up with the data connection. The first notification an endpoint sends also
+allocates and registers a 16 MiB send buffer, so it takes a few milliseconds
+longer than later ones. Setting `transports/rdma/endpoint/enable_notifications`
+to `false` (default `true`) skips all of this and saves the memory. Notifications
+to and from such an engine then go over RPC when `notification/rpc_fallback` is
+`true` (the default), and fail otherwise. Peers with different settings work
+together: a pair where either side has no notification QP uses RPC.
+
 #### TransferEngine::receiveNotification
 
 ```cpp
@@ -623,6 +732,39 @@ uint16_t getRpcServerPort() const;
 
 Returns the RPC server port for this engine instance.
 
+#### TransferEngine::getLocalTopology
+
+```cpp
+std::shared_ptr<Topology> getLocalTopology() const;
+```
+
+Returns the live local topology (`nics` and `mems`), or empty if unavailable.
+
+#### TransferEngine::getLocalTopologyString
+
+```cpp
+std::string getLocalTopologyString() const;
+```
+
+Returns the native `{"nics","mems"}` JSON dump (including priority ranks), or
+`"{}"` if empty.
+
+#### TransferEngine::getNicLoadStats
+
+```cpp
+Status getNicLoadStats(std::vector<NicLoadStats>& stats) const;
+```
+
+Returns a pull-based snapshot of per-NIC inflight bytes and EWMA bandwidth.
+
+#### TransferEngine::probePeerAliveByID
+
+```cpp
+Status probePeerAliveByID(SegmentID target_id);
+```
+
+Probes whether the peer segment identified by `target_id` is alive.
+
 ## Type Reference
 
 ### Permission
@@ -651,7 +793,7 @@ as CPU memory.
 ### TransportType
 
 ```cpp
-enum TransportType {
+enum TransportType : int {
     UNSPEC = 0,
     RDMA,
     MNNVL,
@@ -662,6 +804,17 @@ enum TransportType {
     TCP,
     AscendDirect,
     SUNRISE_LINK,
+    TPU,
+    UB,
+    MPCOMM,
+    HP_TCP,
+    XPU,
+    HYLINK,
+    FABRIC,
+    MLU,
+    MEMFABRIC,
+    // Sentinel: must remain the last enumerator.
+    kNumTransportTypes,
 };
 ```
 
@@ -677,6 +830,7 @@ struct MemoryOptions {
     std::string shm_path = "";
     size_t shm_offset = 0;
     bool internal = false;
+    uint64_t global_address = 0;
 };
 ```
 

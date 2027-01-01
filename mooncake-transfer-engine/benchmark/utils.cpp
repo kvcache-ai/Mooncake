@@ -46,7 +46,8 @@ DEFINE_string(
     op_type, "read",
     "Operation type to benchmark: read|write|mix|write_seed|read_verify");
 DEFINE_bool(check_consistency, false,
-            "Validate data with alternating WRITE/READ transfers; reports "
+            "Check one --write_layout without timing, or validate data "
+            "with alternating WRITE/READ transfers; the latter reports "
             "op_type=mix regardless of --op_type=read|write|mix.");
 DEFINE_uint64(total_buffer_size, 1UL << 30,
               "Total buffer size for testing (in bytes).");
@@ -60,8 +61,17 @@ DEFINE_int32(warmup_ms, 1000,
 DEFINE_bool(cold_path, false,
             "Time engine init, buffer allocation and registration, segment "
             "open, the first transfers and unregistration once, print them "
-            "as one [cold] line per process and exit. Uses one thread and "
-            "the start block and batch sizes.");
+            "as one [cold] line per process and exit. Uses the start block "
+            "and batch sizes and one thread, or one thread per target when "
+            "--target_seg_name lists several.");
+DEFINE_int32(cold_connected_targets, 0,
+             "With --cold_path and several targets: connect to the first N "
+             "targets beforehand and report their transfer latency before and "
+             "while the others connect (0 connects to all targets at once).");
+DEFINE_uint64(cold_start_at_ms, 0,
+              "With --cold_path: wait until this Unix time in milliseconds "
+              "before the first transfers, so that several initiator "
+              "processes connect at the same time (0 does not wait).");
 DEFINE_int32(start_num_threads, 1,
              "Start number of concurrent worker threads.");
 DEFINE_int32(max_num_threads, 1,
@@ -89,6 +99,9 @@ DEFINE_string(addr_layout, "",
               "uniform:<N>, skewed:<N>, random:<N>[:<seed>], or "
               "comma-separated run lengths summing to batch_size. Adjacent "
               "runs are separated by one empty block.");
+DEFINE_string(write_layout, "",
+              "Initiator CSV file: source_offset,target_offset,length in "
+              "bytes per line, one fixed WRITE batch instead of a sweep.");
 DEFINE_string(
     qos_classes, "",
     "QoS classes as name:threads:slo_us:weight[:isolated_gbps],...; "
@@ -194,6 +207,8 @@ size_t XferBenchConfig::max_batch_size = 0;
 int XferBenchConfig::duration = 0;
 int XferBenchConfig::warmup_ms = 1000;
 bool XferBenchConfig::cold_path = false;
+int XferBenchConfig::cold_connected_targets = 0;
+uint64_t XferBenchConfig::cold_start_at_ms = 0;
 int XferBenchConfig::max_num_threads = 0;
 int XferBenchConfig::start_num_threads = 0;
 size_t XferBenchConfig::target_offset = 0;
@@ -201,6 +216,7 @@ size_t XferBenchConfig::target_range_size = 0;
 std::string XferBenchConfig::target_access;
 size_t XferBenchConfig::target_window_size = 0;
 std::string XferBenchConfig::addr_layout;
+std::string XferBenchConfig::write_layout;
 std::string XferBenchConfig::qos_classes;
 std::string XferBenchConfig::qos_classes_json;
 std::string XferBenchConfig::workload_classes_json;
@@ -298,6 +314,7 @@ void XferBenchConfig::loadFromFlags() {
     target_access = FLAGS_target_access;
     target_window_size = FLAGS_target_window_size;
     addr_layout = FLAGS_addr_layout;
+    write_layout = FLAGS_write_layout;
     qos_classes = FLAGS_qos_classes;
     qos_classes_json = FLAGS_qos_classes_json;
     workload_classes_json = FLAGS_workload_classes_json;
@@ -312,6 +329,8 @@ void XferBenchConfig::loadFromFlags() {
     duration = FLAGS_duration;
     warmup_ms = FLAGS_warmup_ms;
     cold_path = FLAGS_cold_path;
+    cold_connected_targets = FLAGS_cold_connected_targets;
+    cold_start_at_ms = FLAGS_cold_start_at_ms;
 
     metadata_type = FLAGS_metadata_type;
     metadata_url_list = FLAGS_metadata_url_list;
@@ -476,12 +495,15 @@ void printStatsHeader() {
 }
 
 void printStats(size_t block_size, size_t batch_size,
-                const XferBenchStats& stats, int num_threads) {
+                const XferBenchStats& stats, int num_threads,
+                uint64_t layout_payload) {
     size_t total_data_transferred = 0;
     double avg_latency = 0, throughput_gb = 0;
     auto num_ops = stats.transfer_duration.count();
     double total_duration = stats.total_duration.avg();
-    total_data_transferred = ((block_size * batch_size) * num_ops);
+    total_data_transferred =
+        layout_payload ? checkedMul(layout_payload, num_ops, "layout bytes")
+                       : block_size * batch_size * num_ops;
     // An empty run (e.g. --duration=0) keeps its row, with zero rates.
     if (num_ops != 0) avg_latency = (total_duration * num_threads / num_ops);
     if (total_duration > 0)
@@ -493,7 +515,7 @@ void printStats(size_t block_size, size_t batch_size,
     // Tabulate print with fixed width for each string
     // clang-format off
     std::cout << std::left << std::fixed << std::setprecision(6)
-              << std::setw(14) << block_size
+              << std::setw(14) << (layout_payload ? "explicit" : std::to_string(block_size))
               << std::setw(8)  << batch_size
               << std::setw(14) << throughput_gb
               << std::setw(18) << avg_instant_gbps

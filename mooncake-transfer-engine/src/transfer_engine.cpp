@@ -25,6 +25,7 @@
 #endif
 #include "error.h"
 #include "batch_submit.h"
+#include "integer_parser.h"
 
 namespace mooncake {
 namespace {
@@ -157,6 +158,8 @@ int TransferEngine::init(const std::string& metadata_conn_string,
                          const std::string& local_server_name,
                          const std::string& ip_or_host_name, uint64_t rpc_port,
                          const std::string& protocol) {
+    if (protocol == "mnnvl" || protocol == "nvlink_host")
+        return ERR_NOT_IMPLEMENTED;
     impl_->applyProtocolHint(protocol);
     return init(metadata_conn_string, local_server_name, ip_or_host_name,
                 rpc_port);
@@ -212,6 +215,19 @@ int TransferEngine::registerLocalMemory(void* addr, size_t length,
                                         const std::string& location,
                                         bool remote_accessible,
                                         bool update_metadata) {
+    return impl_->registerLocalMemory(addr, length, location, remote_accessible,
+                                      update_metadata);
+}
+
+int TransferEngine::registerLocalMemory(
+    void* addr, size_t length, const std::string& location,
+    bool remote_accessible, bool update_metadata, bool require_remote_export,
+    uint64_t allocation_base, size_t allocation_length) {
+    // The classic engine has no export path; the recorded extent only means
+    // something to a transport that publishes a fabric handle.
+    (void)allocation_base;
+    (void)allocation_length;
+    if (require_remote_export) return ERR_NOT_IMPLEMENTED;
     return impl_->registerLocalMemory(addr, length, location, remote_accessible,
                                       update_metadata);
 }
@@ -348,6 +364,10 @@ Status TransferEngine::getTaskCongestionDetail(
 Status TransferEngine::getBatchTransferStatus(BatchID batch_id,
                                               TransferStatus& status) {
     return impl_->getBatchTransferStatus(batch_id, status);
+}
+
+Status TransferEngine::waitBatchOnStream(BatchID, void*) {
+    return Status::NotImplemented("waitBatchOnStream requires TENT");
 }
 
 int TransferEngine::completionFd() const { return impl_->completionFd(); }
@@ -654,6 +674,7 @@ TransferEngine::TransferEngine(TransferEngine&& other) noexcept
       tent_compat_transport_(std::move(other.tent_compat_transport_)),
       shutdown_token_(nullptr),
       tent_device_filter_(std::move(other.tent_device_filter_)),
+      tent_rdma_notify_enabled_(other.tent_rdma_notify_enabled_),
       metadata_conn_string_(std::move(other.metadata_conn_string_)),
       use_tent_(other.use_tent_) {
     const bool shutdown_enabled = static_cast<bool>(other.shutdown_token_);
@@ -672,6 +693,7 @@ TransferEngine& TransferEngine::operator=(TransferEngine&& other) noexcept {
     impl_tent_ = std::move(other.impl_tent_);
     tent_compat_transport_ = std::move(other.tent_compat_transport_);
     tent_device_filter_ = std::move(other.tent_device_filter_);
+    tent_rdma_notify_enabled_ = other.tent_rdma_notify_enabled_;
     metadata_conn_string_ = std::move(other.metadata_conn_string_);
     use_tent_ = other.use_tent_;
     const bool shutdown_enabled = static_cast<bool>(other.shutdown_token_);
@@ -724,6 +746,10 @@ std::shared_ptr<mooncake::tent::Config> TransferEngine::buildTentConfig(
     if (!tent_device_filter_.empty()) {
         config->set("topology/rdma_whitelist", tent_device_filter_);
     }
+    if (tent_rdma_notify_enabled_) {
+        config->set("transports/rdma/endpoint/enable_notifications",
+                    *tent_rdma_notify_enabled_);
+    }
     return config;
 }
 
@@ -739,6 +765,13 @@ int TransferEngine::init(const std::string& metadata_conn_string,
                          const std::string& local_server_name,
                          const std::string& ip_or_host_name, uint64_t rpc_port,
                          const std::string& protocol) {
+    const bool mnnvl_protocol =
+        protocol == "mnnvl" || protocol == "nvlink_host";
+    if (mnnvl_protocol && !use_tent_) {
+        LOG(ERROR) << "protocol=" << protocol
+                   << " requires MC_USE_TENT=1 (TENT MNNVL/Fabric engine)";
+        return ERR_NOT_IMPLEMENTED;
+    }
     if (!use_tent_) {
         impl_->applyProtocolHint(protocol);
         const int result = impl_->init(metadata_conn_string, local_server_name,
@@ -747,6 +780,16 @@ int TransferEngine::init(const std::string& metadata_conn_string,
         return result;
     } else {
         auto config = buildTentConfig(metadata_conn_string, local_server_name);
+        if (mnnvl_protocol) {
+            // Protocol setup only: install MNNVL and give it the fabric EGM
+            // allocation mode. Strictness is per buffer, requested by the
+            // caller through registerLocalMemory(..., require_remote_export),
+            // so an engine that also serves plain traffic keeps its other
+            // transports, failover and dispatch settings.
+            config->set("transports/mnnvl/enable", true);
+            config->set("transports/mnnvl/egm", true);
+            config->set("transports/nvlink/handle_type", "fabric");
+        }
         if (protocol == "tcp") {
             mooncake::tent::ConfigHelper::forceTcp(*config);
             if (!std::getenv("MC_FORCE_TCP")) {
@@ -918,17 +961,41 @@ int TransferEngine::registerLocalMemory(void* addr, size_t length,
                                         const std::string& location,
                                         bool remote_accessible,
                                         bool update_metadata) {
+    return registerLocalMemory(addr, length, location, remote_accessible,
+                               update_metadata,
+                               /*require_remote_export=*/false,
+                               /*allocation_base=*/0,
+                               /*allocation_length=*/0);
+}
+
+int TransferEngine::registerLocalMemory(
+    void* addr, size_t length, const std::string& location,
+    bool remote_accessible, bool update_metadata, bool require_remote_export,
+    uint64_t allocation_base, size_t allocation_length) {
     if (use_tent_) {
+        if (!impl_tent_ || !impl_tent_->available()) return ERR_CONTEXT;
         mooncake::tent::MemoryOptions option;
+        if (require_remote_export) {
+            // MNNVL is the only transport that publishes an export; pinning
+            // the range to it keeps the selector from inventing a route that
+            // cannot carry the other side.
+            option.type = mooncake::tent::MNNVL;
+            option.require_remote_export = true;
+            // The allocator's recorded mapping extent, when the caller has it.
+            option.allocation_base = allocation_base;
+            option.allocation_length = allocation_length;
+        }
         option.perm = remote_accessible ? mooncake::tent::kGlobalReadWrite
                                         : mooncake::tent::kLocalReadWrite;
         if (!location.empty() && location != kWildcardLocation)
             option.location = location;
         auto status = impl_tent_->registerLocalMemory(addr, length, option);
         return tentToClassicError(status.code());
-    } else
+    } else {
+        if (require_remote_export) return ERR_NOT_IMPLEMENTED;
         return impl_->registerLocalMemory(addr, length, location,
                                           remote_accessible, update_metadata);
+    }
 }
 
 int TransferEngine::unregisterLocalMemory(void* addr, bool update_metadata) {
@@ -1205,6 +1272,19 @@ Status TransferEngine::getBatchTransferStatus(BatchID batch_id,
         return impl_->getBatchTransferStatus(batch_id, status);
 }
 
+Status TransferEngine::waitBatchOnStream(BatchID batch_id, void* stream) {
+    if (!use_tent_ || !impl_tent_) {
+        return Status::NotImplemented("waitBatchOnStream requires TENT");
+    }
+    auto status = impl_tent_->waitBatchOnStream(batch_id, stream);
+    if (status.ok()) return Status::OK();
+    if (status.IsInvalidArgument())
+        return Status::InvalidArgument(status.message());
+    if (status.IsNotImplemented())
+        return Status::NotImplemented(status.message());
+    return Status::Context(status.ToString());
+}
+
 int TransferEngine::completionFd() const {
     // TENT batches do not use classic BatchDesc, so the eventfd stays off
     // until that runtime publishes through its own progress path.
@@ -1315,7 +1395,16 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
 }
 
 void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
-    if (!use_tent_) impl_->setRdmaNotifyEnabled(enabled);
+    if (!use_tent_) {
+        impl_->setRdmaNotifyEnabled(enabled);
+        return;
+    }
+    if (impl_tent_) {
+        LOG(ERROR) << "setRdmaNotifyEnabled() must be called before "
+                      "init(); ignoring it";
+        return;
+    }
+    tent_rdma_notify_enabled_ = enabled;
 }
 
 void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
@@ -2310,6 +2399,23 @@ Status TransferEngine::transferScatter(
     const std::vector<ScatterTransferRange>& ranges) {
     auto operation = submitScatter(ranges);
     return operation.wait();
+}
+
+int TransferEngine::quiesce() {
+#ifdef USE_TENT
+    if (use_tent_ && impl_tent_ && impl_tent_->available())
+        return tentToClassicError(impl_tent_->quiesce().code());
+#endif
+    return ERR_NOT_IMPLEMENTED;
+}
+
+int TransferEngine::drainLocalMemoryRange(void* addr, size_t length) {
+#ifdef USE_TENT
+    if (use_tent_ && impl_tent_ && impl_tent_->available())
+        return tentToClassicError(
+            impl_tent_->drainLocalMemoryRange(addr, length).code());
+#endif
+    return ERR_NOT_IMPLEMENTED;
 }
 
 }  // namespace mooncake

@@ -82,6 +82,8 @@ struct TransferRequest
     size_t length;
     int advise_retry_cnt = 0;
     int transport_hint = 0;
+    void *producer_event = nullptr;
+    int intent_type = 0;
     uint64_t task_group_id = kNoTaskGroup;
     int priority = PRIO_MEDIUM;
     int nic_hint = -1;
@@ -126,11 +128,11 @@ Submits new `TransferRequest` tasks to `batch_id`. The task is asynchronously su
 enum TransferStatusEnum
 {
   WAITING,   // In the transfer phase
-  PENDING,   // Not supported
+  PENDING,   // Returned under TENT (MC_USE_TENT) while queued/pending
   INVALID,   // Invalid parameters
-  CANCELED,  // Not supported
+  CANCELED,  // Returned under TENT (MC_USE_TENT) when canceled
   COMPLETED, // Transfer completed
-  TIMEOUT,   // Not supported
+  TIMEOUT,   // Returned when a slice/transfer times out (e.g. MC_SLICE_TIMEOUT > 0)
   FAILED     // Transfer failed even after retries
 };
 struct TransferStatus {
@@ -265,7 +267,7 @@ Unregisters the region.
 
 - `addr`: The starting address of the registration space;
 - `update_metadata`: Whether to publish the unregistration to the metadata service.
-- Return value: If successful, returns 0; otherwise, returns a negative value.
+- Return value: If successful, returns 0; otherwise, returns a negative value. For RDMA, `unregisterLocalMemory` waits for in-flight local slices referencing the region to complete (up to 5 s) before deregistering the MR, and returns `ERR_BATCH_BUSY` without deregistering if transfers remain in flight or another unregister for the same address is already draining.
 
 #### TransferEngine::allocateSharedMemory
 
@@ -395,7 +397,7 @@ Value = {
 // Modified: TransferEngine at runtime through register / unregister to add or delete Buffer.
 Key = mooncake/ram/[segment_name]
 Value = {
-    'server_name': server_name,
+    'name': server_name,
     'protocol': rdma,
     'devices': [
         { 'name': 'mlx5_2', 'lid': 17, 'gid': 'fe:00:...' },
@@ -411,7 +413,8 @@ Value = {
             'name': 'cpu:0',
             'addr': 0x7fa16bdf5000,
             'length': 1073741824,
-            'rkey': [1fe000, 1fdf00, ...], // The length is the same as the number of elements in the 'devices' field
+            'rkey': [1fe000, 1fdf00, ...], // Same length as 'devices' and 'lkey' (validated on decode)
+            'lkey': [1fe000, 1fdf00, ...], // Same length as 'devices' and 'rkey'
         },
     ],
 }
@@ -420,7 +423,7 @@ Value = {
 // Modified: command line tool mount.py, add a mapping of the machine mounting the file to the file path on the mounting machine to the buffers.local_path_map.
 Key = mooncake/nvmeof/[segment_name]
 Value = {
-    'server_name': server_name,
+    'name': server_name,
     'protocol': nvmeof,
     'buffers':[{
         'length': 1073741824,
@@ -460,14 +463,17 @@ TransferEngine needs to be initialized by calling the `init` method before furth
 TransferEngine();
 
 int init(const std::string &metadata_conn_string,
-         const std::string &local_server_name);
+         const std::string &local_server_name,
+         const std::string &ip_or_host_name = "",
+         uint64_t rpc_port = 12345);
 ```
-There is also an extended form to override RPC binding:
+There is also a 5-argument overload specifying `protocol`:
 ```cpp
 int init(const std::string &metadata_conn_string,
          const std::string &local_server_name,
          const std::string &ip_or_host_name,
-         uint64_t rpc_port);
+         uint64_t rpc_port,
+         const std::string &protocol);
 ```
 - `metadata_conn_string`: Connecting string of metadata storage servers, i.e., the IP address/hostname of `etcd`/`redis` or the URI of the http service.
 The general form is `[proto]://[hostname:port]`. For example, the following metadata server addresses are legal:
@@ -568,7 +574,7 @@ Status submitTransferWithNotify(BatchID batch_id,
 
 Submits a batch transfer and delivers a notification upon completion.
 
-- `notify_msg`: A `{name, msg}` payload delivered to the receiver.
+- `notify_msg`: A `{name, notify_msg}` (`TransferMetadata::NotifyDesc`) payload delivered to the receiver.
 - Typical use: signal that a transferred buffer or KV-cache slice is ready to consume on the receiver side.
 
 #### TransferEngine::getNotifies

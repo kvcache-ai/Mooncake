@@ -49,6 +49,7 @@ constexpr uint8_t kRetryCount = 7;
 static void fillLocalHandshakeDesc(RdmaContext &context,
                                    const std::string &peer_nic,
                                    const std::vector<uint32_t> &qp_num,
+                                   uint64_t qp_generation,
                                    const PeerAutoGidSelection &gid_selection,
                                    RdmaEndPoint::HandShakeDesc &local_desc) {
     local_desc.local_nic_path = context.nicPath();
@@ -56,6 +57,7 @@ static void fillLocalHandshakeDesc(RdmaContext &context,
     local_desc.local_gid = gid_selection.selection.gid;
     local_desc.peer_nic_path = peer_nic;
     local_desc.qp_num = qp_num;
+    local_desc.qp_generation = qp_generation;
     local_desc.ready_ack = false;
     local_desc.ready_ack_supported = true;
     local_desc.auto_gid_reprobe_from = gid_selection.auto_gid_reprobe_from;
@@ -89,7 +91,7 @@ RdmaEndPoint::RdmaEndPoint(RdmaContext &context)
     : context_(context),
       endpoint_id_(context.allocateEndpointId()),
       status_(INITIALIZING),
-      qp_generation_(0),
+      qp_generation_(getCurrentTimeInNano()),
       has_connected_(false),
       ready_wait_start_ts_(0),
       wr_depth_list_(nullptr),
@@ -781,7 +783,8 @@ int RdmaEndPoint::setupConnectionsByActive() {
             }
             local_qp_num = qpNum();
             fillLocalHandshakeDesc(context_, peer_nic_path_, local_qp_num,
-                                   local_gid_selection, local_desc);
+                                   qp_generation_, local_gid_selection,
+                                   local_desc);
             describeNotification(local_desc);
         }
         peer_desc = HandShakeDesc();
@@ -866,6 +869,7 @@ int RdmaEndPoint::setupConnectionsByActive() {
             // active RPC confirms that the peer's passive QPs are ready.
             if (connected()) {
                 if ((peer_qp_num_list_ == peer_desc.qp_num &&
+                     peer_qp_generation_ == peer_desc.qp_generation &&
                      (!notify_.enabled ||
                       peer_notify_qp_num_ == peer_desc.notify_qp_num))) {
                     if (peer_desc.ready_ack_supported) {
@@ -965,6 +969,7 @@ int RdmaEndPoint::setupConnectionsByActive() {
                 }
 
                 if (ret == 0) {
+                    peer_qp_generation_ = peer_desc.qp_generation;
                     rememberConnectedAutoGid(local_gid_selection, peer_desc);
                     if (peer_desc.ready_ack_supported) {
                         should_send_ready_ack = true;
@@ -1053,6 +1058,7 @@ int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
         }
 
         if (peer_qp_num_list_ != peer_desc.qp_num ||
+            peer_qp_generation_ != peer_desc.qp_generation ||
             (notify_.enabled &&
              peer_notify_qp_num_ != peer_desc.notify_qp_num)) {
             local_desc.reply_msg =
@@ -1094,10 +1100,12 @@ int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
         }
         // If already connected with the same peer QP info, return success
         else if ((peer_qp_num_list_ == peer_desc.qp_num &&
+                  peer_qp_generation_ == peer_desc.qp_generation &&
                   (!notify_.enabled ||
                    peer_notify_qp_num_ == peer_desc.notify_qp_num))) {
             fillLocalHandshakeDesc(context_, peer_nic_path_, qpNum(),
-                                   advised_gid_selection, local_desc);
+                                   qp_generation_, advised_gid_selection,
+                                   local_desc);
             describeNotification(local_desc);
             if (!peer_desc.ready_ack_supported) {
                 ready_wait_start_ts_.store(0, std::memory_order_relaxed);
@@ -1143,7 +1151,8 @@ int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
             auto local_gid_selection =
                 context_.preparePeerGidSelection(peer_nic_path_);
             fillLocalHandshakeDesc(context_, peer_nic_path_, qpNum(),
-                                   local_gid_selection, local_desc);
+                                   qp_generation_, local_gid_selection,
+                                   local_desc);
             describeNotification(local_desc);
 
             SetupConnectionFailureInfo failure_info;
@@ -1156,6 +1165,7 @@ int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
                                         &failure_info, peer_desc.notify_qp_num);
             if (ret == 0) {
                 describeNotification(local_desc);
+                peer_qp_generation_ = peer_desc.qp_generation;
                 rememberConnectedAutoGid(local_gid_selection, peer_desc);
                 if (peer_desc.ready_ack_supported) {
                     ready_wait_start_ts_.store(getCurrentTimeInNano(),
@@ -1493,7 +1503,10 @@ int RdmaEndPoint::submitPostSend(
     return 0;
 }
 
-size_t RdmaEndPoint::getQPNumber() const { return qp_list_.size(); }
+size_t RdmaEndPoint::getQPNumber() const {
+    RWSpinlock::ReadGuard guard(lock_);
+    return qp_list_.size();
+}
 
 std::vector<uint32_t> RdmaEndPoint::qpNum() const {
     std::vector<uint32_t> ret;

@@ -14,10 +14,10 @@
 
 #include "tent/runtime/platform.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <mutex>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 #include <unistd.h>
 
@@ -49,6 +49,31 @@ void DmabufExport::close() {
     fd = -1;
     close_fd = false;
     if (::close(owned_fd) != 0) PLOG(WARNING) << "Failed to close dma-buf fd";
+}
+
+Platform::RdmaFilters Platform::rdmaFilters() const {
+    if (!conf_) return {};
+    const auto& keys = TentConfigKeys::all();
+    return {conf_->getArray<std::string>(keys.rdma_whitelist.path),
+            conf_->getArray<std::string>(keys.rdma_blacklist.path)};
+}
+
+bool Platform::RdmaFilters::selects(const std::string& device_name) const {
+    const auto contains = [&](const std::vector<std::string>& names) {
+        return std::find(names.begin(), names.end(), device_name) !=
+               names.end();
+    };
+    return whitelist.empty() ? !contains(blacklist) : contains(whitelist);
+}
+
+void Platform::filterInfiniBandDevices(
+    std::vector<Topology::NicEntry>& devices) const {
+    const auto filters = rdmaFilters();
+    devices.erase(std::remove_if(devices.begin(), devices.end(),
+                                 [&](const auto& entry) {
+                                     return !filters.selects(entry.name);
+                                 }),
+                  devices.end());
 }
 
 Platform& Platform::getLoader(std::shared_ptr<Config> conf) {
