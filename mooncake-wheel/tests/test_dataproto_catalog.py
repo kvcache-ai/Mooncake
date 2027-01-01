@@ -878,6 +878,112 @@ def test_read_copies_ragged_rows_before_releasing_their_buffer() -> None:
     assert all(int(base[0]) == -1 for base in transfer.bases)
 
 
+def test_read_copies_nested_containers_before_releasing_their_buffer() -> None:
+    torch = pytest.importorskip("torch")
+
+    class _NestedAliasTransfer:
+        def __init__(self) -> None:
+            self.bases: list[np.ndarray] = []
+            self.cleaned: list[str] = []
+
+        def get_dataproto(self, ref, *, fields, rows):
+            shard = int(ref["stage_refs"]["rollout"]["manifest_key"].rsplit("s", 1)[-1])
+            count = rows.stop - rows.start
+            arr_base = np.arange(shard * 2, shard * 2 + count, dtype=np.int64)
+            tensor_base = np.arange(
+                10 + shard * 2, 10 + shard * 2 + count, dtype=np.int64
+            )
+            self.bases.extend((arr_base, tensor_base))
+
+            nested = np.empty(count, dtype=object)
+            list_field: list[dict[str, object]] = []
+            for index in range(count):
+                arr_view = arr_base[index : index + 1]
+                tensor_view = torch.from_numpy(tensor_base[index : index + 1])
+                inner_obj = np.empty(1, dtype=object)
+                inner_obj[0] = arr_view
+                nested[index] = {
+                    "array": arr_view,
+                    "tensor": tensor_view,
+                    "items": [tensor_view, (arr_view,)],
+                    "nested_obj": inner_obj,
+                    "jagged": torch.nested.nested_tensor_from_jagged(
+                        tensor_view,
+                        offsets=torch.tensor([0, 1], dtype=torch.int64),
+                    ),
+                }
+                list_field.append({"array": arr_view, "tensor": tensor_view})
+
+            non_tensor: dict[str, object] = {}
+            if "nested" in fields:
+                non_tensor["nested"] = nested
+            if "list_field" in fields:
+                non_tensor["list_field"] = list_field
+            return {"batch": {}, "non_tensor_batch": non_tensor, "meta_info": {}}
+
+        def release_result(self, _part) -> None:
+            for base in self.bases:
+                base.fill(-1)
+
+        def cleanup_dataproto(self, ref) -> None:
+            self.cleaned.append(next(iter(ref["stage_refs"].values()))["manifest_key"])
+
+    transfer = _NestedAliasTransfer()
+    _catalog, client = catalog_client(transfer)
+    keys = [f"k{i}" for i in range(4)]
+    client.register("train", keys[:2], handle("s0", ["nested", "list_field"]))
+    client.register("train", keys[2:], handle("s1", ["nested", "list_field"]))
+    result = client.read("train", keys, ["nested", "list_field"])
+
+    assert transfer.bases
+    assert all(int(base[0]) == -1 for base in transfer.bases)
+
+    nested_rows = result["non_tensor_batch"]["nested"]
+    list_rows = result["non_tensor_batch"]["list_field"]
+    for idx in range(4):
+        row = nested_rows[idx]
+        assert int(row["array"][0]) == idx
+        assert int(row["tensor"][0].item()) == 10 + idx
+        assert int(row["items"][0][0].item()) == 10 + idx
+        assert int(row["items"][1][0][0]) == idx
+        assert int(row["nested_obj"][0][0]) == idx
+        assert row["jagged"].is_nested
+        assert int(row["jagged"].unbind()[0][0].item()) == 10 + idx
+        assert int(list_rows[idx]["array"][0]) == idx
+        assert int(list_rows[idx]["tensor"][0].item()) == 10 + idx
+
+
+def test_concat_field_detaches_nested_list_entries() -> None:
+    from collections import namedtuple
+
+    torch = pytest.importorskip("torch")
+    from mooncake.dataproto_catalog import _concat_field
+
+    Sample = namedtuple("Sample", ["array", "tensor"])
+    arr0 = np.array([1, 2], dtype=np.int64)
+    arr1 = np.array([3, 4], dtype=np.int64)
+    t0_base = np.array([5, 6], dtype=np.int64)
+    t1_base = np.array([7, 8], dtype=np.int64)
+
+    merged = _concat_field(
+        [
+            [{"sample": Sample(arr0, torch.from_numpy(t0_base))}],
+            [{"sample": Sample(arr1, torch.from_numpy(t1_base))}],
+        ]
+    )
+    arr0.fill(-1)
+    arr1.fill(-1)
+    t0_base.fill(-1)
+    t1_base.fill(-1)
+
+    assert isinstance(merged[0]["sample"], Sample)
+    assert isinstance(merged[1]["sample"], Sample)
+    assert merged[0]["sample"].array.tolist() == [1, 2]
+    assert merged[0]["sample"].tensor.tolist() == [5, 6]
+    assert merged[1]["sample"].array.tolist() == [3, 4]
+    assert merged[1]["sample"].tensor.tolist() == [7, 8]
+
+
 def test_confirmed_overlap_does_not_stay_in_the_retry_queue() -> None:
     catalog = DataProtoCatalog()
     failures = {"publish": 2}
