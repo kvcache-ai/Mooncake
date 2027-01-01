@@ -6,6 +6,16 @@
 
 namespace mooncake {
 
+// MOONCAKE_DFS_POSIX_O_DIRECT: the posix DFS adapter opens files O_DIRECT.
+bool PosixDfsODirectRequested();
+
+// Object alignment of the posix DFS adapter when MOONCAKE_DFS_ALIGNMENT is not
+// set, and the unit of its direct I/O. Some filesystems need page-aligned
+// direct I/O, so O_DIRECT uses the page size (64 KiB on some arm64 kernels).
+// Buffered I/O keeps 4096. Master and clients must agree: set
+// MOONCAKE_DFS_ALIGNMENT explicitly when their page sizes differ.
+uint64_t DefaultPosixDfsAlignment();
+
 struct DistributedStorageConfig {
     std::string fsdir = "/mnt/3fs/mooncake";
     std::string fs_adapter_type = "hf3fs";

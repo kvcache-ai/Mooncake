@@ -74,6 +74,7 @@ class EnvGuard {
         Save("MOONCAKE_DFS_ALIGNMENT");
         Save("MOONCAKE_DFS_SINGLE_TENANT");
         Save("MOONCAKE_DFS_READ_THREADS");
+        Save("MOONCAKE_DFS_POSIX_O_DIRECT");
     }
 
     ~EnvGuard() {
@@ -1220,6 +1221,7 @@ class ControlledPosixFsAdapter : public PosixFsAdapter {
     }
     int WriteCallCount() const { return write_calls_.load(); }
     int ReadCallCount() const { return read_calls_.load(); }
+    int LastIovCount() const { return last_iovcnt_.load(); }
 
     // Toggles the backend's fd-reopen gating. Defaults to true so the adapter
     // behaves like a real PosixFsAdapter; set false to model an adapter whose
@@ -1254,6 +1256,7 @@ class ControlledPosixFsAdapter : public PosixFsAdapter {
     tl::expected<size_t, ErrorCode> WriteAt(int fd, const iovec* iov,
                                             int iovcnt,
                                             int64_t offset) override {
+        last_iovcnt_ = iovcnt;
         const int call = ++write_calls_;
         int64_t once = fail_write_offset_once_.load();
         if (once >= 0 && once == offset &&
@@ -1275,6 +1278,7 @@ class ControlledPosixFsAdapter : public PosixFsAdapter {
 
     tl::expected<size_t, ErrorCode> ReadAt(int fd, iovec* iov, int iovcnt,
                                            int64_t offset) override {
+        last_iovcnt_ = iovcnt;
         const int call = ++read_calls_;
         if (call == fail_read_call_ || offset == fail_read_offset_) {
             return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
@@ -1294,6 +1298,7 @@ class ControlledPosixFsAdapter : public PosixFsAdapter {
     int fail_open_call_ = -1;
     std::atomic<int> write_calls_{0};
     std::atomic<int> read_calls_{0};
+    std::atomic<int> last_iovcnt_{0};
     int fail_write_call_ = -1;
     int short_write_call_ = -1;
     int fail_read_call_ = -1;
@@ -2999,6 +3004,165 @@ TEST_F(DfsBackendTest, LargeObject) {
     ASSERT_EQ(read_results.size(), 1);
     ASSERT_TRUE(read_results[0].has_value());
     EXPECT_EQ(std::memcmp(write_buf.data(), read_buf.data(), kLargeSize), 0);
+}
+
+// Requests whose size or buffer O_DIRECT cannot take go through an aligned
+// copy.
+TEST(PosixFsAdapterODirectTest, AlignedAndUnalignedRequestsRoundTrip) {
+    EnvGuard env;
+    env.Set("MOONCAKE_DFS_POSIX_O_DIRECT", "1");
+    const size_t block = DefaultPosixDfsAlignment();
+    EXPECT_EQ(block, std::max<size_t>(4096, ::sysconf(_SC_PAGESIZE)));
+
+    TempDir tmp("dfs_odirect");
+    PosixFsAdapter adapter;
+    ASSERT_TRUE(adapter.Init(tmp.path()).has_value());
+    auto fd = adapter.OpenFile(tmp.file("f"));
+    if (!fd) GTEST_SKIP() << "no O_DIRECT on this filesystem";
+    EXPECT_NE(::fcntl(*fd, F_GETFL) & O_DIRECT, 0);
+
+    AlignedBuffer out(3 * block, block);
+    AlignedBuffer in(3 * block, block);
+    ASSERT_NE(out.data(), nullptr);
+    ASSERT_NE(in.data(), nullptr);
+    for (size_t i = 0; i < out.size(); ++i) {
+        out.data()[i] = static_cast<char>(i * 31 + i / 4096);
+    }
+    struct Case {
+        size_t shift;  // of the buffer address
+        size_t size;
+    };
+    int64_t offset = 0;
+    for (const auto& c : {Case{0, 2 * block}, Case{0, block + 1234},
+                          Case{8, 2 * block}, Case{0, 100}}) {
+        SCOPED_TRACE(c.size);
+        in.Fill(0);
+        iovec w{out.data() + c.shift, c.size};
+        iovec r{in.data() + c.shift, c.size};
+        EXPECT_EQ(adapter.WriteAt(*fd, &w, 1, offset).value_or(0), c.size);
+        EXPECT_EQ(adapter.ReadAt(*fd, &r, 1, offset).value_or(0), c.size);
+        EXPECT_EQ(std::memcmp(w.iov_base, r.iov_base, c.size), 0);
+        offset += 3 * block;
+    }
+
+    // Reads may start anywhere.
+    iovec w{out.data(), 2 * block};
+    ASSERT_EQ(adapter.WriteAt(*fd, &w, 1, 0).value_or(0), 2 * block);
+    iovec parts[2] = {{in.data() + 1, 10}, {in.data() + 100, block}};
+    EXPECT_EQ(adapter.ReadAt(*fd, parts, 2, 7).value_or(0), block + 10);
+    EXPECT_EQ(std::memcmp(in.data() + 1, out.data() + 7, 10), 0);
+    EXPECT_EQ(std::memcmp(in.data() + 100, out.data() + 17, block), 0);
+    // A write that does is refused where O_DIRECT needs alignment (tmpfs does
+    // not), and never changes the bytes around it.
+    iovec shifted{out.data(), 100};
+    (void)adapter.WriteAt(*fd, &shifted, 1, 7);
+    iovec all{in.data(), 2 * block};
+    ASSERT_EQ(adapter.ReadAt(*fd, &all, 1, 0).value_or(0), 2 * block);
+    EXPECT_EQ(std::memcmp(in.data(), out.data(), 7), 0);
+    EXPECT_EQ(std::memcmp(in.data() + 107, out.data() + 107, 2 * block - 107),
+              0);
+    EXPECT_TRUE(adapter.CloseFile(*fd).has_value());
+}
+
+TEST(PosixFsAdapterODirectTest, UnalignedObjectsKeepTheirNeighbors) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    env.Set("MOONCAKE_DFS_POSIX_O_DIRECT", "1");
+    const size_t block = DefaultPosixDfsAlignment();
+    TempDir tmp("dfs_odirect_backend");
+    {
+        PosixFsAdapter probe;
+        ASSERT_TRUE(probe.Init(tmp.path()).has_value());
+        auto fd = probe.OpenFile(tmp.file("probe"));
+        if (!fd) GTEST_SKIP() << "no O_DIRECT on this filesystem";
+        ASSERT_TRUE(probe.CloseFile(*fd).has_value());
+    }
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = tmp.path();
+    DistributedStorageConfig config;
+    config.fsdir = tmp.path();
+    config.fs_adapter_type = "posix";
+    config.shard_count = 1;
+    config.shard_capacity = 64 * 1024 * 1024;
+
+    config.alignment = block / 2;  // the zero-filled page would not fit
+    EXPECT_FALSE(DistributedStorageBackend(file_config, config,
+                                           std::make_unique<PosixFsAdapter>())
+                     .Init()
+                     .has_value());
+
+    config.alignment = block;
+    const std::string shard =
+        tmp.file("dfs_shard_" + ShardAllocator::FormatShardIdx(0, 1) + ".data");
+    PosixFsAdapter files;
+    ASSERT_TRUE(files.PreallocateFile(shard, config.shard_capacity));
+    DistributedStorageBackend backend(file_config, config,
+                                      std::make_unique<PosixFsAdapter>());
+    ASSERT_TRUE(backend.Init().has_value());
+
+    // The middle object is written last and ends in the middle of its block.
+    const size_t sizes[3] = {block, block - 1234, block};
+    std::vector<std::unique_ptr<AlignedBuffer>> data;
+    for (int i = 0; i < 3; ++i) {
+        data.push_back(std::make_unique<AlignedBuffer>(block, block));
+        data[i]->Fill(static_cast<char>('a' + i));
+    }
+    auto desc = [&](int i) {
+        return DistributedFSDescriptor{shard, i * block, sizes[i], block, 0};
+    };
+    for (int i : {0, 2, 1}) {
+        auto w = backend.BatchWrite({{"k" + std::to_string(i),
+                                      desc(i),
+                                      {{data[i]->data(), sizes[i]}}}});
+        ASSERT_TRUE(w[0].has_value());
+    }
+    for (int i = 0; i < 3; ++i) {
+        AlignedBuffer in(block, block);
+        in.Fill(0);
+        auto r = backend.BatchRead(
+            {{"k" + std::to_string(i), desc(i), {{in.data(), sizes[i]}}}});
+        ASSERT_TRUE(r[0].has_value());
+        EXPECT_EQ(std::memcmp(in.data(), data[i]->data(), sizes[i]), 0);
+    }
+}
+
+// Buffers above kMaxSliceSize arrive cut at an unaligned address, which
+// O_DIRECT rejects, so adjacent slices must reach the adapter as one iovec.
+TEST_F(DfsBackendTest, AdjacentSlicesAreJoined) {
+    ControlledPosixFsAdapter* controlled = nullptr;
+    auto backend = MakeControlledBackend(tmp_->path(), &controlled);
+    ASSERT_TRUE(backend->Init().has_value());
+    AlignedBuffer out(8192);
+    AlignedBuffer in(8192);
+    ASSERT_NE(out.data(), nullptr);
+    ASSERT_NE(in.data(), nullptr);
+    for (size_t i = 0; i < out.size(); ++i) {
+        out.data()[i] = static_cast<char>(i * 31 + i / 4096);
+    }
+    in.Fill(0);
+    const DistributedFSDescriptor desc{ShardPath(0), 0, 8192, 8192, 0};
+    constexpr size_t kCut = 4096 - 16;
+
+    auto written = backend->BatchWrite(
+        {{"key",
+          desc,
+          {{out.data(), kCut}, {out.data() + kCut, 8192 - kCut}}}});
+    ASSERT_TRUE(written[0].has_value());
+    EXPECT_EQ(controlled->LastIovCount(), 1);
+    auto read = backend->BatchRead(
+        {{"key", desc, {{in.data(), kCut}, {in.data() + kCut, 8192 - kCut}}}});
+    ASSERT_TRUE(read[0].has_value());
+    EXPECT_EQ(controlled->LastIovCount(), 1);
+    EXPECT_EQ(std::memcmp(out.data(), in.data(), out.size()), 0);
+
+    // Slices in another order are not adjacent and must stay separate.
+    read = backend->BatchRead(
+        {{"key", desc, {{in.data() + 4096, 4096}, {in.data(), 4096}}}});
+    ASSERT_TRUE(read[0].has_value());
+    EXPECT_EQ(controlled->LastIovCount(), 2);
+    EXPECT_EQ(std::memcmp(out.data(), in.data() + 4096, 4096), 0);
+    EXPECT_EQ(std::memcmp(out.data() + 4096, in.data(), 4096), 0);
 }
 
 TEST_F(DfsBackendTest, FailurePaths) {

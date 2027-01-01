@@ -43,6 +43,9 @@ class PosixFsAdapter : public FileSystemAdapter {
 
     const char* GetName() const override { return "posix"; }
 
+   protected:
+    bool use_odirect_ = false;  // MOONCAKE_DFS_POSIX_O_DIRECT, set in Init()
+
    private:
     std::string mount_path_;
 };

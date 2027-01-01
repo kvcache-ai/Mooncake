@@ -1,5 +1,7 @@
 #include "config/distributed_storage_config.h"
 
+#include <unistd.h>
+
 #include <glog/logging.h>
 #include <chrono>
 #include <filesystem>
@@ -148,6 +150,18 @@ bool DistributedStorageConfig::ValidateForAllocator() const {
     return ValidateEvictionSettings(*this);
 }
 
+bool PosixDfsODirectRequested() {
+    return Environ::ReadOr(
+        DistributedStorageEnvironmentVariables::MOONCAKE_DFS_POSIX_O_DIRECT,
+        false);
+}
+
+uint64_t DefaultPosixDfsAlignment() {
+    if (!PosixDfsODirectRequested()) return 4096;
+    const long page = ::sysconf(_SC_PAGESIZE);
+    return page > 4096 ? static_cast<uint64_t>(page) : 4096;
+}
+
 DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     DistributedStorageConfig config;
     using Variables = DistributedStorageEnvironmentVariables;
@@ -179,6 +193,9 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
         Variables::MOONCAKE_DFS_BUCKET_CAPACITY, config.bucket_capacity);
     config.max_bucket_count = Environ::ReadOr(
         Variables::MOONCAKE_DFS_MAX_BUCKET_COUNT, config.max_bucket_count);
+    if (config.fs_adapter_type == "posix") {
+        config.alignment = DefaultPosixDfsAlignment();
+    }
     config.alignment =
         Environ::ReadOr(Variables::MOONCAKE_DFS_ALIGNMENT, config.alignment);
     config.single_tenant = Environ::ReadOr(

@@ -1,5 +1,7 @@
 #include "client_buffer.h"
 
+#include "config/distributed_storage_config.h"
+
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
@@ -70,7 +72,12 @@ ClientBufferAllocator::ClientBufferAllocator(
     // NoF without SGL requires block-aligned slices. A 4 KiB DMA pool base
     // preserves alignment for block-sized staging allocations; ordinary host
     // pools retain their cache-line alignment.
-    const size_t alignment = dma_allocator_ ? 4096 : 64;
+    size_t alignment = dma_allocator_ ? 4096 : 64;
+    // O_DIRECT DFS I/O can only use these buffers without an extra copy when
+    // they are aligned like the DFS objects (page size by default).
+    if (PosixDfsODirectRequested()) {
+        alignment = std::max<size_t>(alignment, DefaultPosixDfsAlignment());
+    }
     if (use_hugepage_) {
         buffer_ = allocate_buffer_mmap_memory(size, alignment);
 #ifndef USE_VRAM_SEGMENT

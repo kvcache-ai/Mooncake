@@ -101,6 +101,19 @@ bool IsBucketDescriptorRangeValid(const DistributedFSDescriptor& desc,
            desc.aligned_size <= kMaxOffset - desc.offset;
 }
 
+// Appends a slice, joining it to the previous iovec when they are adjacent in
+// memory. Large buffers arrive cut at kMaxSliceSize (16 MiB - 16), and O_DIRECT
+// rejects a request with an iovec that starts at such an unaligned address.
+void AppendIovec(std::vector<iovec>& iovs, const Slice& slice) {
+    if (!iovs.empty() &&
+        static_cast<char*>(iovs.back().iov_base) + iovs.back().iov_len ==
+            slice.ptr) {
+        iovs.back().iov_len += slice.size;
+    } else {
+        iovs.push_back({slice.ptr, slice.size});
+    }
+}
+
 // Completes a positional transfer of `total` bytes at `offset` whose first
 // `transferred` bytes are already done, retrying short transfers.
 tl::expected<void, ErrorCode> TransferAll(FileSystemAdapter& adapter, int fd,
@@ -283,6 +296,18 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::Init() {
         LOG(ERROR) << "Failed to create DFS root directory " << root_dir_
                    << ": " << ec.message();
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    }
+
+    // Direct writes zero-fill the last page of an object, which must not reach
+    // into the next one.
+    if (distributed_config_.fs_adapter_type == "posix" &&
+        PosixDfsODirectRequested() &&
+        distributed_config_.alignment % DefaultPosixDfsAlignment() != 0) {
+        LOG(ERROR) << "MOONCAKE_DFS_POSIX_O_DIRECT needs a "
+                      "MOONCAKE_DFS_ALIGNMENT that is a multiple of "
+                   << DefaultPosixDfsAlignment() << ", got "
+                   << distributed_config_.alignment;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
     auto init_result = fs_adapter_->Init(root_dir_);
@@ -945,7 +970,7 @@ DistributedStorageBackend::BatchWrite(
                 break;
             }
             total_size += slice.size;
-            iovs.push_back({slice.ptr, slice.size});
+            AppendIovec(iovs, slice);
         }
         if (invalid || total_size != desc.object_size) {
             LOG(WARNING) << "Invalid DFS write request for key " << request.key
@@ -1235,8 +1260,7 @@ DistributedStorageBackend::BatchReadOnce(
         const auto& request = requests[i];
         std::vector<iovec> iovs;
         iovs.reserve(request.slices.size());
-        for (const auto& slice : request.slices)
-            iovs.push_back({slice.ptr, slice.size});
+        for (const auto& slice : request.slices) AppendIovec(iovs, slice);
         const auto bytes = CalculateSliceBytes(request.slices);
         // Ops are collected for every request, not only for the batched
         // path: the fan-out below drains them from a shared cursor.

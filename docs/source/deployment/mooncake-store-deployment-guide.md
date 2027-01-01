@@ -1171,6 +1171,7 @@ is required.
 | `MOONCAKE_DFS_SHARD_COUNT` | Master and clients | `64` | Initial shard count. The master also discovers existing contiguous shard files at startup; running clients open added shards on demand. |
 | `MOONCAKE_DFS_SHARD_CAPACITY` | Master and clients | `4294967296` (4 GiB) | Logical file capacity of each shard in bytes. Each object is allocated wholly within one shard. |
 | `MOONCAKE_DFS_ALIGNMENT` | Master and clients | `4096` | Allocation alignment in bytes; must be a power of two and divide the shard capacity. |
+| `MOONCAKE_DFS_POSIX_O_DIRECT` | Master and clients | `false` | `posix` adapter only: open shard files with `O_DIRECT`, so that DFS I/O bypasses the page cache. Objects whose size or buffer address is not aligned are copied through an aligned buffer. `MOONCAKE_DFS_ALIGNMENT` must be a multiple of the system page size and defaults to it (at least `4096`), so use the same value of both variables in every process, and start with an empty DFS root when the alignment changes. |
 | `MOONCAKE_DFS_SINGLE_TENANT` | Master and clients | `true` | Currently must remain `true`. |
 | `MOONCAKE_DFS_EVICTION_ENABLED` | Master | `true` | Enable DFS allocator eviction. |
 | `MOONCAKE_DFS_EVICTION_HIGH_WATERMARK` | Master | `0.9` | Usage ratio that triggers eviction. |
