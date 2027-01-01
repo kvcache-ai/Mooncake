@@ -32,6 +32,18 @@ CLIENT_LOCAL_BUFFER_SIZE=${CLIENT_LOCAL_BUFFER_SIZE:-33554432}
 CLIENT_MEMORY_REPLICA_NUM=${CLIENT_MEMORY_REPLICA_NUM:-1}
 CLIENT_NOF_REPLICA_NUM=${CLIENT_NOF_REPLICA_NUM:-1}
 PRE_FAULT_SUCCESS_TARGET=${PRE_FAULT_SUCCESS_TARGET:-3}
+# kill_target: kill the target after client I/O; Master must unmount the segment.
+# reject_host: the subsystem allows no hosts, so the Master's heartbeat CONNECT
+# is rejected (Invalid Host); Master must stay up and unmount the segment.
+FAULT_MODE=${FAULT_MODE:-kill_target}
+case "$FAULT_MODE" in
+  kill_target) SUBSYSTEM_HOST_ARGS=(-a) ;;
+  reject_host) SUBSYSTEM_HOST_ARGS=() ;;
+  *)
+    echo "unknown FAULT_MODE: $FAULT_MODE"
+    exit 1
+    ;;
+esac
 
 TARGET_PID=""
 MASTER_PID=""
@@ -89,7 +101,7 @@ python3 "$REPO_ROOT/extern/spdk/scripts/rpc.py" framework_start_init >/dev/null
 python3 "$REPO_ROOT/extern/spdk/scripts/rpc.py" framework_wait_init >/dev/null
 python3 "$REPO_ROOT/extern/spdk/scripts/rpc.py" bdev_malloc_create -b Malloc0 64 4096 >/dev/null
 python3 "$REPO_ROOT/extern/spdk/scripts/rpc.py" nvmf_create_transport -t TCP >/dev/null || true
-python3 "$REPO_ROOT/extern/spdk/scripts/rpc.py" nvmf_create_subsystem "$TARGET_NQN" -a -s SPDK00000000000001 >/dev/null || true
+python3 "$REPO_ROOT/extern/spdk/scripts/rpc.py" nvmf_create_subsystem "$TARGET_NQN" "${SUBSYSTEM_HOST_ARGS[@]}" -s SPDK00000000000001 >/dev/null || true
 python3 "$REPO_ROOT/extern/spdk/scripts/rpc.py" nvmf_subsystem_add_ns "$TARGET_NQN" Malloc0 >/dev/null || true
 python3 "$REPO_ROOT/extern/spdk/scripts/rpc.py" nvmf_subsystem_add_listener "$TARGET_NQN" -t tcp -a "$TARGET_HOST" -s "$TARGET_PORT" >/dev/null || true
 
@@ -122,6 +134,22 @@ ret = MooncakeDistributedNoFRegister().real_register(
 print(f"register_ret {ret}", flush=True)
 raise SystemExit(0 if ret == 0 else 1)
 PY
+
+if [[ "$FAULT_MODE" == reject_host ]]; then
+  if ! wait_for_pattern "$LOG_DIR/master.log" 'action=unmount_nof_segment_by_heartbeat' $((HEARTBEAT_INTERVAL * HEARTBEAT_FAILURES + 20)); then
+    echo "master did not unmount nof segment after rejected heartbeat connects"
+    tail -n 40 "$LOG_DIR/master.log"
+    exit 1
+  fi
+  if ! kill -0 "$MASTER_PID" 2>/dev/null; then
+    echo "master exited after rejected heartbeat connects"
+    tail -n 40 "$LOG_DIR/master.log"
+    exit 1
+  fi
+  echo "rejected_connects=$(count_pattern "$LOG_DIR/master.log" 'reason=open_fail')"
+  echo "master_alive=1"
+  exit 0
+fi
 
 PYTHONPATH="$BUILD_DIR/mooncake-integration" python3 "$SCRIPT_DIR/store_client_e2e.py" \
   --local-hostname "127.0.0.1:50071" \
