@@ -2576,6 +2576,43 @@ TEST_F(TransferMetadataStaleSegmentInvalidationTest,
     }
 }
 
+// Regression: a segment name can be republished by a new process with a
+// different device set (a Store client picking a random port may reuse one
+// whose previous owner had different UB/RDMA devices). Handshake lookups
+// refresh once when the requested NIC is missing from the cached descriptor,
+// instead of rejecting a valid peer with ERR_DEVICE_NOT_FOUND.
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       HandshakeLookupRefreshesRepublishedDeviceSet) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+
+    const std::string peer = "10.0.0.1:17777";
+    auto desc = makeRdmaSegmentDesc(peer, 0x1000);
+    ASSERT_EQ(client.updateSegmentDesc(peer, *desc), 0);
+    auto cached = client.getSegmentDescByName(peer);
+    ASSERT_TRUE(cached);
+    ASSERT_EQ(cached->devices.size(), 1u);
+    EXPECT_EQ(cached->devices[0].name, "mlx5_0");
+
+    // New process on the same name publishes a different device.
+    desc->devices[0].name = "mlx5_1";
+    desc->devices[0].lid = 2;
+    ASSERT_EQ(client.updateSegmentDesc(peer, *desc), 0);
+
+    // Cache-hit path returns the old descriptor for a matching NIC.
+    EXPECT_EQ(client.getSegmentDescByName(peer)->devices[0].name, "mlx5_0");
+    EXPECT_EQ(client.getSegmentDescForHandshake(peer, "mlx5_0", true)
+                  ->devices[0]
+                  .name,
+              "mlx5_0");
+    // A missing NIC triggers one forced refresh and sees the new device.
+    auto fresh = client.getSegmentDescForHandshake(peer, "mlx5_1", true);
+    ASSERT_NE(fresh, nullptr);
+    ASSERT_EQ(fresh->devices.size(), 1u);
+    EXPECT_EQ(fresh->devices[0].name, "mlx5_1");
+    EXPECT_EQ(fresh->devices[0].lid, 2u);
+}
 // MC_DISABLE_METACACHE refetches the peer descriptor on every lookup.
 TEST(TransferMetadataRefreshTest, RefetchedDescriptorContinuesRoundRobin) {
     ScopedMetadataRefreshConfig restore(0, false);

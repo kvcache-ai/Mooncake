@@ -951,9 +951,10 @@ int RdmaEndPoint::setupConnectionsByActive() {
                         connected_status, &failure_message, &failure_info,
                         peer_desc.notify_qp_num);
                 } else {
-                    auto segment_desc =
-                        context_.engine().meta()->getSegmentDescByName(
-                            peer_server_name);
+                    auto meta = context_.engine().meta();
+                    auto segment_desc = meta->getSegmentDescForHandshake(
+                        peer_server_name, peer_nic_name,
+                        /*allow_forced_refresh=*/true);
                     if (segment_desc) {
                         for (auto &nic : segment_desc->devices) {
                             if (nic.name == peer_nic_name) {
@@ -1215,8 +1216,10 @@ int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
         return attempt_setup_with_peer(peer_desc.local_gid,
                                        peer_desc.local_lid);
     } else {
-        auto segment_desc =
-            context_.engine().meta()->getSegmentDescByName(peer_server_name);
+        auto meta = context_.engine().meta();
+        auto segment_desc = meta->getSegmentDescForHandshake(
+            peer_server_name, peer_nic_name,
+            /*allow_forced_refresh=*/!meta->isP2PHandshakeMode());
         if (segment_desc) {
             for (auto &nic : segment_desc->devices) {
                 if (nic.name == peer_nic_name) {

@@ -19,6 +19,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -27,6 +28,7 @@
 #include "config.h"
 #include "mock_urma_init.h"
 #include "transfer_metadata.h"
+#include "transfer_metadata_plugin.h"
 #include "transport/kunpeng_transport/ub_transport.h"
 #include "transport/kunpeng_transport/urma/urma_endpoint.h"
 
@@ -118,6 +120,150 @@ class UbContextCleanupTest : public ::testing::Test {
     GlobalConfig saved_config_;
     std::unique_ptr<UbTransport> transport_;
 };
+
+class InMemoryMetadataStoragePlugin : public MetadataStoragePlugin {
+   public:
+    bool get(const std::string& key, Json::Value& value) override {
+        ++get_calls;
+        auto it = values_.find(key);
+        if (it == values_.end()) return false;
+        value = it->second;
+        return true;
+    }
+
+    bool set(const std::string& key, const Json::Value& value) override {
+        values_[key] = value;
+        return true;
+    }
+
+    bool remove(const std::string& key) override {
+        return values_.erase(key) != 0;
+    }
+
+    int get_calls = 0;
+
+   private:
+    std::map<std::string, Json::Value> values_;
+};
+
+class TestableTransferMetadata : public TransferMetadata {
+   public:
+    explicit TestableTransferMetadata(
+        std::shared_ptr<MetadataStoragePlugin> storage_plugin)
+        : TransferMetadata(std::move(storage_plugin)) {}
+};
+
+class UbPassiveHandshakeTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        saved_config_ = globalConfig();
+        globalConfig().metacache = true;
+        globalConfig().te_metadata_refresh_interval_seconds = 0;
+        globalConfig().num_jfce_per_ctx = 2;
+        globalConfig().num_jfc_per_ctx = 2;
+        globalConfig().eid_index = 0;
+        mock_urma::failCreation(InitFailure::None, 0);
+        ASSERT_TRUE(UrmaContext::init());
+        transport_ = std::make_unique<UbTransport>();
+    }
+
+    void TearDown() override {
+        transport_.reset();
+        UrmaContext::uninit();
+        globalConfig() = saved_config_;
+    }
+
+    void bindMetadata(std::shared_ptr<TransferMetadata> metadata,
+                      const std::string& local_server_name) {
+        UbTransportTestPeer::bindMetadata(*transport_, std::move(metadata),
+                                          local_server_name);
+    }
+
+    static std::shared_ptr<TransferMetadata::SegmentDesc> makeSegmentDesc(
+        const std::string& name, const std::string& nic,
+        const std::string& eid) {
+        auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+        desc->name = name;
+        desc->protocol = "ub";
+        TransferMetadata::DeviceDesc device;
+        device.name = nic;
+        device.eid = eid;
+        desc->devices.push_back(device);
+        return desc;
+    }
+
+    GlobalConfig saved_config_;
+    std::unique_ptr<UbTransport> transport_;
+};
+
+TEST_F(UbPassiveHandshakeTest,
+       ExternalMetadataRefreshesRepublishedNicOnPassiveHandshake) {
+    const std::string local_server = "127.0.0.1:19560";
+    const std::string peer_server = "127.0.0.1:19561";
+    const std::string peer_nic = "mock_urma_device";
+    const std::string peer_nic_path = MakeNicPath(peer_server, peer_nic);
+    const std::string eid = "01:02:03:04:05:06:07:08:09:0a:0b:0c:0d:0e:0f:10";
+
+    auto store = std::make_shared<InMemoryMetadataStoragePlugin>();
+    auto local_metadata = std::make_shared<TestableTransferMetadata>(store);
+    auto publisher = std::make_shared<TestableTransferMetadata>(store);
+    bindMetadata(local_metadata, local_server);
+
+    ASSERT_EQ(publisher->updateSegmentDesc(
+                  peer_server, *makeSegmentDesc(peer_server, "stale-nic", eid)),
+              0);
+    // Prime the local metacache with the stale descriptor.
+    ASSERT_NE(local_metadata->getSegmentDescByName(peer_server), nullptr);
+
+    ASSERT_EQ(publisher->updateSegmentDesc(
+                  peer_server, *makeSegmentDesc(peer_server, peer_nic, eid)),
+              0);
+    store->get_calls = 0;
+
+    UrmaContext context(*transport_, "mock_urma_device", 4);
+    ASSERT_EQ(context.doConstruct(globalConfig()), 0);
+    UrmaEndpoint endpoint(&context);
+    ASSERT_EQ(endpoint.construct(globalConfig()), 0);
+    endpoint.setPeerNicPath(peer_nic_path);
+
+    UrmaEndpoint::HandShakeDesc peer_desc;
+    peer_desc.peer_nic_path = context.nicPath();
+    peer_desc.local_nic_path = peer_nic_path;
+    peer_desc.jetty_num = {1};
+    UrmaEndpoint::HandShakeDesc local_desc;
+    EXPECT_EQ(endpoint.setupConnectionsByPassive(peer_desc, local_desc), 0);
+    EXPECT_TRUE(endpoint.connected());
+    EXPECT_GE(store->get_calls, 1);
+}
+
+TEST_F(UbPassiveHandshakeTest,
+       P2PWarmCachePassiveHandshakeDoesNotIssueReverseMetadataRpc) {
+    const std::string local_server = "127.0.0.1:19560";
+    const std::string peer_server = "127.0.0.1:19561";
+    const std::string peer_nic = "mock_urma_device";
+    const std::string peer_nic_path = MakeNicPath(peer_server, peer_nic);
+    const std::string eid = "01:02:03:04:05:06:07:08:09:0a:0b:0c:0d:0e:0f:10";
+
+    auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    bindMetadata(metadata, local_server);
+    ASSERT_EQ(metadata->addLocalSegment(
+                  2, peer_server, makeSegmentDesc(peer_server, peer_nic, eid)),
+              0);
+
+    UrmaContext context(*transport_, "mock_urma_device", 4);
+    ASSERT_EQ(context.doConstruct(globalConfig()), 0);
+    UrmaEndpoint endpoint(&context);
+    ASSERT_EQ(endpoint.construct(globalConfig()), 0);
+    endpoint.setPeerNicPath(peer_nic_path);
+
+    UrmaEndpoint::HandShakeDesc peer_desc;
+    peer_desc.peer_nic_path = context.nicPath();
+    peer_desc.local_nic_path = peer_nic_path;
+    peer_desc.jetty_num = {1};
+    UrmaEndpoint::HandShakeDesc local_desc;
+    EXPECT_EQ(endpoint.setupConnectionsByPassive(peer_desc, local_desc), 0);
+    EXPECT_TRUE(endpoint.connected());
+}
 
 TEST_F(UbContextCleanupTest, FirstJfceFailureDeletesZeroHandles) {
     auto config = globalConfig();

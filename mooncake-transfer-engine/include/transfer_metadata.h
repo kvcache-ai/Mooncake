@@ -287,6 +287,14 @@ class TransferMetadata {
     std::shared_ptr<SegmentDesc> getSegmentDescByName(
         const std::string &segment_name, bool force_update = false);
 
+    bool isP2PHandshakeMode() const { return p2p_handshake_mode_; }
+
+    // Handshake path lookup: use cached descriptor first, then refresh once
+    // only when the requested NIC is missing from a non-null cached entry.
+    std::shared_ptr<SegmentDesc> getSegmentDescForHandshake(
+        const std::string &segment_name, const std::string &nic_name,
+        bool allow_forced_refresh);
+
     std::shared_ptr<SegmentDesc> getSegmentDescByID(SegmentID segment_id,
                                                     bool force_update = false);
 
