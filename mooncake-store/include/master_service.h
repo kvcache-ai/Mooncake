@@ -322,6 +322,14 @@ class MasterService {
     auto UnmountNoFSegment(const UUID& segment_id, const UUID& client_id)
         -> tl::expected<void, ErrorCode>;
 
+    // In-process binding point for controllers. The tenant namespace and
+    // its table stay alive for the lifetime of the service.
+    [[nodiscard]] tl::expected<metadata::SessionCowTable*, ErrorCode>
+    SessionBlocks(const TenantId& tenant_id = TenantId::Default());
+    [[nodiscard]] tl::expected<void, ErrorCode> CloneSession(
+        const SessionId& src, const SessionId& dst,
+        const TenantId& tenant_id = TenantId::Default());
+
     /**
      * @brief Check if an object exists
      * @return ErrorCode::OK if exists, otherwise return other ErrorCode

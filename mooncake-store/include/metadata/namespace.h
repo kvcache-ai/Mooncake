@@ -30,6 +30,7 @@
 #include "metadata/namespace_policy.h"
 #include "metadata/object_route.h"
 #include "metadata/object_view.h"
+#include "metadata/session_cow_table.h"
 #include "tenant_id.h"
 #include "types.h"
 
@@ -59,6 +60,7 @@ class Namespace final : private route::RouteObserver {
     Namespace& operator=(const Namespace&) = delete;
 
     route::ObjectRoute objects;
+    SessionCowTable session_blocks;
 
     const TenantId& id() const { return id_; }
 

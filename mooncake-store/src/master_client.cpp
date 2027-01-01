@@ -35,6 +35,11 @@ struct RpcNameTraits<&store::GatherReadDirectory::Resolve> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::CloneSession> {
+    static constexpr const char* value = "CloneSession";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::ExistKey> {
     static constexpr const char* value = "ExistKey";
 };
@@ -732,6 +737,12 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
     client_addr_param_ = master_addr;
     timer.LogResponse("error_code=", ErrorCode::OK);
     return ErrorCode::OK;
+}
+
+tl::expected<void, ErrorCode> MasterClient::CloneSession(const SessionId& src,
+                                                         const SessionId& dst) {
+    return invoke_rpc<&MasterRpcContract::CloneSession, void>(
+        src, dst, tenant_id_.value());
 }
 
 tl::expected<bool, ErrorCode> MasterClient::ExistKey(

@@ -370,6 +370,21 @@ TEST_F(MasterServiceTenantQuotaTest,
     EXPECT_EQ(service.tenant_quota_policy(), nullptr);
 }
 
+TEST_F(MasterServiceTenantQuotaTest, SessionClonesStayWithinTheirTenant) {
+    const TenantId a("tenant-a");
+    const TenantId b("tenant-b");
+    MasterService service(MakeConfig({{a, 1000}, {b, 1000}}));
+    auto table = service.SessionBlocks(a);
+    ASSERT_TRUE(table);
+    ASSERT_TRUE((*table)->Put("src", 0, {"a", 1}));
+    EXPECT_EQ(service.CloneSession("src", "dst", b).error(),
+              ErrorCode::SESSION_NOT_FOUND);
+    EXPECT_EQ(service.CloneSession("src", "dst", TenantId("other")).error(),
+              ErrorCode::TENANT_NOT_REGISTERED);
+    ASSERT_TRUE(service.CloneSession("src", "dst", a));
+    EXPECT_EQ((*table)->Get("dst", 0).value()->object.key, "a");
+}
+
 TEST_F(MasterServiceTenantQuotaTest,
        MultiTenantModeRejectsUnregisteredAndImplicitDefaultWrites) {
     MasterService service(MakeConfig({{TenantId("tenant-a"), 1000}}));

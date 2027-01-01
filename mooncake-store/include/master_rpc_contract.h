@@ -31,6 +31,10 @@ class MasterRpcContract {
    public:
     MasterRpcContract() = delete;
 
+    tl::expected<void, ErrorCode> CloneSession(
+        const SessionId& src, const SessionId& dst,
+        const std::string& tenant_id = "default");
+
     tl::expected<bool, ErrorCode> ExistKey(
         const std::string& key, const std::string& tenant_id = "default");
 
@@ -433,6 +437,7 @@ namespace refvalue {
             "mooncake::WrappedMasterService::" #Method;                \
     }
 
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(CloneSession);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ExistKey);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ProbeKey);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(CalcCacheStats);

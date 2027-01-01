@@ -3567,6 +3567,27 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
 #endif
 }
 
+tl::expected<metadata::SessionCowTable*, ErrorCode>
+MasterService::SessionBlocks(const TenantId& tenant_id) {
+    if (!tenant_id.IsValid()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto resolved = ResolveTenantIdForWrite(tenant_id);
+    if (!resolved) {
+        return tl::make_unexpected(resolved.error());
+    }
+    return &namespaces_.GetOrCreate(*resolved).session_blocks;
+}
+
+tl::expected<void, ErrorCode> MasterService::CloneSession(
+    const SessionId& src, const SessionId& dst, const TenantId& tenant_id) {
+    auto table = SessionBlocks(tenant_id);
+    if (!table) {
+        return tl::make_unexpected(table.error());
+    }
+    return (*table)->CloneSession(src, dst);
+}
+
 auto MasterService::ExistKey(const std::string& key, const TenantId& tenant_id)
     -> tl::expected<bool, ErrorCode> {
     return ExistKeyImpl(key, tenant_id, /*grant_lease=*/true);

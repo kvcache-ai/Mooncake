@@ -212,6 +212,15 @@ WrappedMasterService::CalcCacheStats() {
     return MasterMetricManager::instance().calculate_cache_stats();
 }
 
+tl::expected<void, ErrorCode> WrappedMasterService::CloneSession(
+    const SessionId& src, const SessionId& dst, const std::string& tenant_id) {
+    return WithWriteTenant(tenant_id, master_service_.IsTenantQuotaEnabled(),
+                           [&](const TenantId& tenant) {
+                               return master_service_.CloneSession(src, dst,
+                                                                   tenant);
+                           });
+}
+
 tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
     const std::string& key, const std::string& tenant_id) {
     return execute_rpc(
@@ -2558,6 +2567,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_INLINE_RPC(Ping);
     MOONCAKE_REGISTER_INLINE_RPC(ServiceReady);
 
+    MOONCAKE_REGISTER_POOLED_RPC(CloneSession);
     MOONCAKE_REGISTER_POOLED_RPC(ExistKey);
     MOONCAKE_REGISTER_POOLED_RPC(ProbeKey);
     MOONCAKE_REGISTER_POOLED_RPC(BatchQueryIp);

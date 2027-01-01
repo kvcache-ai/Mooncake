@@ -53,6 +53,33 @@ scope. Walks over a tenant's objects use the route's `ReadCursor()` or
 `WriteCursor()`, which hold one key at a time. Each namespace also tracks keys
 with work in flight and maintains the eviction index.
 
+## Session snapshots
+
+A controller embedded in the Master can use `SessionBlocks(tenant)` to
+bind a logical block index to a publication (`route::ObjectRef`, containing
+the physical key and generation). The first `Put` creates the session.
+Use `Get` to read a binding and `DropSession` to release the snapshot.
+Resolve the returned publication through the tenant's object route before
+using it. An evicted or replaced publication must be treated as a miss.
+
+`MasterClient::CloneSession(src, dst)` snapshots the source in the client's
+tenant. Both endpoints must support this RPC. An older master reports an
+unsupported method. Empty IDs, IDs over 4096 bytes, embedded NULs and
+self-clones return `INVALID_PARAMS`. A missing source returns
+`SESSION_NOT_FOUND` and an occupied destination returns
+`SESSION_ALREADY_EXISTS`. A successful call leaves both sessions writable.
+
+Each session owns one reference to an immutable radix tree root. Cloning
+takes constant work and space in the number of blocks. A write replaces
+one leaf and the path to it, with at most 64 branches for a 64-bit index.
+A reader can retain the old binding after a write or drop. Shared paths
+are reclaimed when the last owner releases them. The diagnostic `RefCount`
+counts session roots reaching a binding and excludes reader handles.
+
+Snapshots live only in the current Master. Ordinary Store writes do not
+populate them. They neither pin objects nor change leases, eviction,
+membership or HA recovery.
+
 ## ObjectMetadata and Replica Descriptors
 
 Each key maps to one `ObjectMetadata` record:
