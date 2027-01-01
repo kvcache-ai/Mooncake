@@ -127,6 +127,7 @@ class Evictor::Pass {
             }
             RunEntry(*entry, /*nonblocking=*/false);
         }
+        report_.moved += cursor_.Refiled();
         RunFallback();
     }
 
@@ -164,6 +165,7 @@ class Evictor::Pass {
             TakeFrom(worker_passes[i]);
         }
         report_.scanned_slots += ranges.Examined();
+        report_.moved += ranges.Refiled();
         report_.scan_waves += result.waves;
         RunFallback();
     }
