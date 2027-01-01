@@ -37,13 +37,18 @@
 namespace mooncake {
 namespace tent {
 
+struct NVLinkCompletion {
+    cudaEvent_t event = nullptr;
+    cudaError_t result = cudaErrorNotReady;
+};
+
 struct NVLinkTask {
     Request request;
     volatile TransferStatusEnum status_word;
     volatile size_t transferred_bytes;
     uint64_t target_addr = 0;
     bool is_cuda_ipc;
-    cudaEvent_t completion_event = nullptr;
+    size_t completion_index = 0;
 };
 
 struct NVLinkSubBatch : public Transport::SubBatch {
@@ -52,13 +57,11 @@ struct NVLinkSubBatch : public Transport::SubBatch {
     CUDAStreamHandle sync_stream;
     CUDAStreamHandle async_stream;
     int stream_device_id = -1;
-    // Completion events created in startTransfer (one per submit). Destroyed by
-    // the destructor (RAII); Slab<T>::deallocate() invokes ~NVLinkSubBatch()
-    // before reusing the storage, so this runs on every free.
-    std::vector<cudaEvent_t> completion_events;
-    ~NVLinkSubBatch() {
-        for (auto event : completion_events) cudaEventDestroy(event);
-    }
+    // Completion state created in startTransfer (one per async submit).
+    // Destroyed by ~NVLinkSubBatch() on stream_device_id; Slab<T>::deallocate()
+    // invokes the destructor before reusing storage.
+    std::vector<NVLinkCompletion> completions;
+    ~NVLinkSubBatch();
     virtual size_t size() const { return task_list.size(); }
 };
 
