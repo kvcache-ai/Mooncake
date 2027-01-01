@@ -58,6 +58,7 @@ class UrmaContext : public UbContext {
     int registerMemoryRegion(uint64_t va, size_t length) override;
     int unregisterMemoryRegion(uint64_t va) override;
     int doProcessContextEvents() override;
+    void reactivateIfRecovered() override;
     void* retrieveRemoteSeg(const std::string& value) override;
     int poll(int num_entries, Transport::Slice** failed_slices, int& num_failed,
              std::unordered_map<volatile int*, int>& jetty_depth_set,
@@ -84,10 +85,23 @@ class UrmaContext : public UbContext {
     static bool init();
 
    private:
+    // Why an async event made the context inactive. Written by
+    // doProcessContextEvents() and read by reactivateIfRecovered(); both run
+    // on the monitor worker thread.
+    enum class InactiveCause : int {
+        kNone,      // not disabled by an async event
+        kPortDown,  // URMA_EVENT_PORT_DOWN: recovers once the port is active
+        kFatal,     // DEV_FATAL / JFC_ERR / EID_CHANGE: needs PORT_ACTIVE
+    };
+
+    bool portIsActive();
+
     int construct(GlobalConfig& config) override;
     int deconstruct() override;
     int openDevice(const std::string& device_name, uint8_t port,
                    int& eid_index) override;
+
+    std::atomic<InactiveCause> inactive_cause_{InactiveCause::kNone};
 
     urma_target_seg_t* seg(uint64_t addr);
 

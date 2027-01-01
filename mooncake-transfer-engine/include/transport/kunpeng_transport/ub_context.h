@@ -180,6 +180,13 @@ class UbContext {
 
     virtual int doProcessContextEvents() = 0;
 
+    // Called by the monitor worker once per second. The default re-enables
+    // the context unconditionally, which lifts the inactive state set by the
+    // poll-failure heuristic in UbWorkerPool. Subclasses that disable the
+    // context on async events override it so that a rail stays disabled
+    // while the reason for disabling it still holds.
+    virtual void reactivateIfRecovered() { set_active(true); }
+
     virtual void* retrieveRemoteSeg(const std::string& value) = 0;
 
     virtual int openDevice(const std::string& device_name, uint8_t port,
