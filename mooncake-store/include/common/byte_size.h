@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <iomanip>
@@ -44,11 +45,12 @@ namespace mooncake {
     }
 
     std::string value_string = str;
-    value_string.erase(0, value_string.find_first_not_of(" \t\r\n"));
-    value_string.erase(value_string.find_last_not_of(" \t\r\n") + 1);
-    if (value_string.empty()) {
+    const auto first_non_ws = value_string.find_first_not_of(" \t\r\n");
+    if (first_non_ws == std::string::npos) {
         return std::nullopt;
     }
+    value_string.erase(0, first_non_ws);
+    value_string.erase(value_string.find_last_not_of(" \t\r\n") + 1);
     if (value_string == "infinite") {
         return std::numeric_limits<uint64_t>::max();
     }
@@ -60,15 +62,29 @@ namespace mooncake {
     } catch (const std::exception&) {
         return std::nullopt;
     }
-    if (value < 0) {
+    if (!std::isfinite(value) || value < 0 || std::signbit(value)) {
         return std::nullopt;
     }
+
+    auto to_uint64 = [](double scaled) -> std::optional<uint64_t> {
+        if (!std::isfinite(scaled) || scaled < 0 ||
+            scaled >=
+                static_cast<double>(std::numeric_limits<uint64_t>::max())) {
+            return std::nullopt;
+        }
+        return static_cast<uint64_t>(scaled);
+    };
+
     if (unit_offset >= value_string.length()) {
-        return static_cast<uint64_t>(value);
+        return to_uint64(value);
     }
 
     std::string unit = value_string.substr(unit_offset);
-    unit.erase(0, unit.find_first_not_of(" \t\r\n"));
+    const auto unit_start = unit.find_first_not_of(" \t\r\n");
+    if (unit_start == std::string::npos) {
+        return to_uint64(value);
+    }
+    unit.erase(0, unit_start);
     std::transform(unit.begin(), unit.end(), unit.begin(),
                    [](unsigned char c) -> char { return std::toupper(c); });
 
@@ -76,20 +92,20 @@ namespace mooncake {
     constexpr double kMiB = kKiB * 1024.0;
     constexpr double kGiB = kMiB * 1024.0;
     constexpr double kTiB = kGiB * 1024.0;
-    if (unit == "KB" || unit == "K") {
-        return static_cast<uint64_t>(value * kKiB);
+    if (unit == "KB" || unit == "K" || unit == "KIB") {
+        return to_uint64(value * kKiB);
     }
-    if (unit == "MB" || unit == "M") {
-        return static_cast<uint64_t>(value * kMiB);
+    if (unit == "MB" || unit == "M" || unit == "MIB") {
+        return to_uint64(value * kMiB);
     }
-    if (unit == "GB" || unit == "G") {
-        return static_cast<uint64_t>(value * kGiB);
+    if (unit == "GB" || unit == "G" || unit == "GIB") {
+        return to_uint64(value * kGiB);
     }
-    if (unit == "TB" || unit == "T") {
-        return static_cast<uint64_t>(value * kTiB);
+    if (unit == "TB" || unit == "T" || unit == "TIB") {
+        return to_uint64(value * kTiB);
     }
     if (unit == "B" || unit.empty()) {
-        return static_cast<uint64_t>(value);
+        return to_uint64(value);
     }
     return std::nullopt;
 }

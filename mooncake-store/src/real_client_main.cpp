@@ -165,8 +165,22 @@ int main(int argc, char *argv[]) {
     LOG(INFO) << "Mooncake real client version: "
               << mooncake::MOONCAKE_DISPLAY_VERSION;
 
-    size_t global_segment_size = string_to_byte_size(FLAGS_global_segment_size);
-    size_t local_buffer_size = string_to_byte_size(FLAGS_local_buffer_size);
+    auto parsed_global_segment_size =
+        try_string_to_byte_size(FLAGS_global_segment_size);
+    if (!parsed_global_segment_size) {
+        LOG(ERROR) << "Invalid --global_segment_size: '"
+                   << FLAGS_global_segment_size << "'";
+        return 1;
+    }
+    auto parsed_local_buffer_size =
+        try_string_to_byte_size(FLAGS_local_buffer_size);
+    if (!parsed_local_buffer_size) {
+        LOG(ERROR) << "Invalid --local_buffer_size: '"
+                   << FLAGS_local_buffer_size << "'";
+        return 1;
+    }
+    size_t global_segment_size = *parsed_global_segment_size;
+    size_t local_buffer_size = *parsed_local_buffer_size;
 #ifdef USE_ASCEND_DIRECT
     // just set to true, does not affect GPU process.
     globalConfig().ascend_agent_mode = true;
