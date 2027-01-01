@@ -9,8 +9,10 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -293,5 +295,119 @@ func TestConcurrentGetHolder(t *testing.T) {
 		if err := <-errCh; err != nil {
 			t.Fatalf("concurrent getHolder failed: %v", err)
 		}
+	}
+}
+
+type watchedHolderEvent struct {
+	holder      string
+	transitions int64
+}
+
+func startTrackedWatch(nsStr, ln string, client kubernetes.Interface, onHolder func(holder string, transitions int64)) (context.CancelFunc, <-chan struct{}) {
+	key := electionKey(nsStr, ln)
+	ctx, cancel := context.WithCancel(context.Background())
+	state := &watchState{cancel: cancel}
+	watchMutex.Lock()
+	watches[key] = state
+	watchMutex.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer removeWatchIfOwner(key, state)
+		runLeaseWatch(ctx, nsStr, ln, client, onHolder)
+	}()
+	return cancel, done
+}
+
+func TestWatchHolderCleanupPreservesReplacementWatch(t *testing.T) {
+	key := electionKey("default", "watch-replace")
+	state1 := &watchState{cancel: func() {}}
+	state2 := &watchState{cancel: func() {}}
+
+	watchMutex.Lock()
+	watches[key] = state2
+	watchMutex.Unlock()
+	defer func() {
+		watchMutex.Lock()
+		delete(watches, key)
+		watchMutex.Unlock()
+	}()
+
+	removeWatchIfOwner(key, state1)
+
+	watchMutex.Lock()
+	got := watches[key]
+	watchMutex.Unlock()
+	if got != state2 {
+		t.Fatalf("old watch cleanup removed replacement watch entry: got %p, want %p", got, state2)
+	}
+}
+
+func TestWatchHolderTreatsExpiredLeaseAsEmptyHolder(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+	fakeWatcher := watch.NewFake()
+	fakeClient.PrependWatchReactor("leases", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		return true, fakeWatcher, nil
+	})
+
+	eventsCh := make(chan watchedHolderEvent, 4)
+	cancel, done := startTrackedWatch("default", "watch-expired-lease", fakeClient, func(holder string, transitions int64) {
+		eventsCh <- watchedHolderEvent{holder: holder, transitions: transitions}
+	})
+	defer func() {
+		cancel()
+		fakeWatcher.Stop()
+		<-done
+	}()
+
+	holderID := "dead-leader:8080"
+	leaseDuration := int32(5)
+	transitions := int32(2)
+	expiredRenewTime := metav1.NewMicroTime(time.Now().Add(-10 * time.Second))
+	fakeWatcher.Add(&coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "watch-expired-lease",
+			Namespace: "default",
+		},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity:       &holderID,
+			LeaseDurationSeconds: &leaseDuration,
+			LeaseTransitions:     &transitions,
+			RenewTime:            &expiredRenewTime,
+		},
+	})
+
+	select {
+	case ev := <-eventsCh:
+		if ev.holder != "" {
+			t.Fatalf("expected empty holder for expired lease watch event, got %q", ev.holder)
+		}
+		if ev.transitions != int64(transitions) {
+			t.Fatalf("expected transitions %d, got %d", transitions, ev.transitions)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watch callback")
+	}
+}
+
+func TestWatchHolderCancelUnblocksIdleWatch(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+	watchStarted := make(chan struct{}, 1)
+	fakeClient.PrependWatchReactor("leases", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		w := watch.NewFake()
+		watchStarted <- struct{}{}
+		return true, w, nil
+	})
+
+	cancel, done := startTrackedWatch("default", "watch-cancel-idle", fakeClient, func(string, int64) {})
+	<-watchStarted
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled idle watch did not exit (blocked on watcher.ResultChan)")
 	}
 }

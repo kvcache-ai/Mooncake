@@ -185,20 +185,11 @@ func runElection(namespace, leaseName, identity string,
 	return nil
 }
 
-// getHolder reads the current Lease holder identity and transitions.
-func getHolder(namespace, leaseName string) (string, int64, error) {
-	if err := ensureClientInitialized(); err != nil {
-		return "", 0, err
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	lease, err := globalClient.CoordinationV1().Leases(namespace).Get(ctx, leaseName, metav1.GetOptions{})
-	if err != nil {
-		return "", 0, fmt.Errorf("failed to get lease: %w", err)
-	}
-
+// leaseHolderState extracts holder identity and transitions from a Lease.
+// Expired leases (renewTime + leaseDurationSeconds in the past) are reported
+// with an empty holder so standbys attempt acquisition instead of staying in
+// standby.
+func leaseHolderState(lease *coordinationv1.Lease, now time.Time) (string, int64) {
 	holder := ""
 	if lease.Spec.HolderIdentity != nil {
 		holder = *lease.Spec.HolderIdentity
@@ -208,14 +199,44 @@ func getHolder(namespace, leaseName string) (string, int64, error) {
 		transitions = int64(*lease.Spec.LeaseTransitions)
 	}
 
-	// Treat expired leases as having no holder so that the C++ supervisor
-	// will attempt acquisition instead of going to standby.
 	if holder != "" && lease.Spec.RenewTime != nil && lease.Spec.LeaseDurationSeconds != nil {
 		expiry := lease.Spec.RenewTime.Time.Add(time.Duration(*lease.Spec.LeaseDurationSeconds) * time.Second)
-		if time.Now().After(expiry) {
+		if now.After(expiry) {
 			holder = ""
 		}
 	}
+	return holder, transitions
+}
+
+func getClient() kubernetes.Interface {
+	clientMutex.Lock()
+	defer clientMutex.Unlock()
+	return globalClient
+}
+
+func removeWatchIfOwner(key string, state *watchState) {
+	watchMutex.Lock()
+	if watches[key] == state {
+		delete(watches, key)
+	}
+	watchMutex.Unlock()
+}
+
+// getHolder reads the current Lease holder identity and transitions.
+func getHolder(namespace, leaseName string) (string, int64, error) {
+	if err := ensureClientInitialized(); err != nil {
+		return "", 0, err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	lease, err := getClient().CoordinationV1().Leases(namespace).Get(ctx, leaseName, metav1.GetOptions{})
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to get lease: %w", err)
+	}
+
+	holder, transitions := leaseHolderState(lease, time.Now())
 	return holder, transitions, nil
 }
 
@@ -386,86 +407,87 @@ func K8sLeaseWatchHolder(
 		return -1
 	}
 
+	client := getClient()
 	ctx, cancel := context.WithCancel(context.Background())
-	watches[key] = &watchState{cancel: cancel}
+	state := &watchState{cancel: cancel}
+	watchMutex.Lock()
+	watches[key] = state
 	watchMutex.Unlock()
 
 	go func() {
-		defer func() {
-			watchMutex.Lock()
-			delete(watches, key)
-			watchMutex.Unlock()
-		}()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
+		defer removeWatchIfOwner(key, state)
+		runLeaseWatch(ctx, nsStr, ln, client, func(holder string, transitions int64) {
+			var holderPtr *C.char
+			var holderSize C.size_t
+			if holder != "" {
+				holderPtr = C.CString(holder)
+				holderSize = C.size_t(len(holder))
 			}
 
-			watcher, err := globalClient.CoordinationV1().Leases(nsStr).Watch(ctx, metav1.ListOptions{
-				FieldSelector: "metadata.name=" + ln,
-			})
-			if err != nil {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-					time.Sleep(time.Second)
-					continue
-				}
+			C.call_holder_change_cb(callbackFunc, callbackCtx,
+				holderPtr, holderSize, C.int64_t(transitions))
+
+			if holderPtr != nil {
+				C.free(unsafe.Pointer(holderPtr))
 			}
-
-			for event := range watcher.ResultChan() {
-				select {
-				case <-ctx.Done():
-					watcher.Stop()
-					return
-				default:
-				}
-
-				if event.Type == watch.Modified || event.Type == watch.Added {
-					lease, ok := event.Object.(*coordinationv1.Lease)
-					if !ok {
-						continue
-					}
-					holder := ""
-					if lease.Spec.HolderIdentity != nil {
-						holder = *lease.Spec.HolderIdentity
-					}
-					transitions := int64(0)
-					if lease.Spec.LeaseTransitions != nil {
-						transitions = int64(*lease.Spec.LeaseTransitions)
-					}
-
-					var holderPtr *C.char
-					var holderSize C.size_t
-					if holder != "" {
-						holderPtr = C.CString(holder)
-						holderSize = C.size_t(len(holder))
-					}
-
-					C.call_holder_change_cb(callbackFunc, callbackCtx,
-						holderPtr, holderSize, C.int64_t(transitions))
-
-					if holderPtr != nil {
-						C.free(unsafe.Pointer(holderPtr))
-					}
-				}
-			}
-
-			// Watch channel closed — retry unless cancelled
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				time.Sleep(time.Second)
-			}
-		}
+		})
 	}()
 
 	return 0
+}
+
+func waitWatchRetry(ctx context.Context) bool {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func runLeaseWatch(ctx context.Context, nsStr, ln string, client kubernetes.Interface, onHolder func(holder string, transitions int64)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		watcher, err := client.CoordinationV1().Leases(nsStr).Watch(ctx, metav1.ListOptions{
+			FieldSelector: "metadata.name=" + ln,
+		})
+		if err != nil {
+			if !waitWatchRetry(ctx) {
+				return
+			}
+			continue
+		}
+
+		stopOnCancel := context.AfterFunc(ctx, watcher.Stop)
+		for event := range watcher.ResultChan() {
+			if ctx.Err() != nil {
+				break
+			}
+
+			if event.Type == watch.Modified || event.Type == watch.Added {
+				lease, ok := event.Object.(*coordinationv1.Lease)
+				if !ok || lease.Name != ln {
+					continue
+				}
+				holder, transitions := leaseHolderState(lease, time.Now())
+				onHolder(holder, transitions)
+			}
+		}
+		stopOnCancel()
+		watcher.Stop()
+
+		// Watch channel closed — retry unless cancelled.
+		if !waitWatchRetry(ctx) {
+			return
+		}
+	}
 }
 
 //export K8sLeaseCancelWatch
