@@ -2724,8 +2724,10 @@ class ElasticBuffer:
                 "expanded combine expects weights applied to expert outputs"
             )
         if topk_weights is None and not handle.do_expand:
-            topk_weights = torch.ones_like(
-                handle.topk_idx, dtype=torch.float32, device=x.device
+            topk_weights = torch.ones(
+                (x.shape[0], handle.topk_idx.shape[1]),
+                dtype=torch.float32,
+                device=x.device,
             )
         combined_x = torch.empty(
             (handle.topk_idx.shape[0], x.shape[1]), dtype=x.dtype, device=x.device
