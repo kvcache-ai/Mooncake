@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <future>
 #include <mutex>
@@ -277,6 +278,20 @@ class NativeNotifyTest : public ::testing::Test {
         if (engine->init("P2PHANDSHAKE", name)) return nullptr;
         return engine;
     }
+    // Like makeEngine(), from the current globalConfig() with `tweak` applied
+    // to the engine's own configuration. The engine keeps those settings
+    // whatever later happens to globalConfig().
+    std::unique_ptr<TransferEngine> makeConfiguredEngine(
+        const std::string &name,
+        const std::function<void(TransferEngineConfig &)> &tweak) {
+        auto config = TransferEngineConfig::FromEnvironment();
+        config.auto_discover.enabled = true;
+        config.whitelist_filters = {device_};
+        tweak(config);
+        auto engine = std::make_unique<TransferEngine>(config);
+        if (engine->init("P2PHANDSHAKE", name)) return nullptr;
+        return engine;
+    }
     void TearDown() override {
         sender_.reset();
         receiver_.reset();
@@ -358,6 +373,14 @@ TEST_F(NativeNotifyTest, DataAndNotificationsReuseEndpoint) {
 }
 
 TEST_F(NativeNotifyTest, LocalNotificationFailureDoesNotResetDataQps) {
+    // This sender allows the TCP fallback, so the ERR_ENDPOINT below shows
+    // that a broken channel is not replayed over TCP even then.
+    sender_.reset();
+    sender_ = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_oob_fallback = true;
+    });
+    ASSERT_NE(sender_, nullptr);
+    sender_name_ = sender_->getLocalIpAndPort();
     ASSERT_NO_FATAL_FAILURE(prepareBuffers());
     ASSERT_NO_FATAL_FAILURE(transfer(TransferRequest::WRITE));
     auto endpoint =
@@ -366,7 +389,6 @@ TEST_F(NativeNotifyTest, LocalNotificationFailureDoesNotResetDataQps) {
     // A local channel failure is sticky. It must not replay via TCP or evict
     // a healthy data connection merely because a notification was requested.
     RdmaNotificationTestPeer::stop(*endpoint);
-    globalConfig().rdma_notify_oob_fallback = true;
     EXPECT_EQ(sender_->sendNotifyByName(receiver_name_, {"failed", "x"}),
               ERR_ENDPOINT);
     EXPECT_EQ(RdmaNotificationTestPeer::endpoint(*sender_, receiver_name_),
@@ -414,14 +436,16 @@ TEST_F(NativeNotifyTest, DefaultSettingsEnableNativeNotifications) {
     globalConfig().rdma_notify_enabled = defaults.rdma_notify_enabled;
     globalConfig().rdma_notify_oob_fallback = defaults.rdma_notify_oob_fallback;
     loadGlobalConfig(globalConfig());
-    sender_ = makeEngine("127.0.0.1:0");
+    // The sender keeps the default notification switch but disallows the
+    // fallback, so that a TCP success cannot mask bad routing.
+    sender_ = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_oob_fallback = false;
+    });
     receiver_ = makeEngine("127.0.0.1:0");
     ASSERT_NE(sender_, nullptr);
     ASSERT_NE(receiver_, nullptr);
     ASSERT_TRUE(RdmaNotificationTestPeer::hasNativeService(*sender_));
     ASSERT_TRUE(RdmaNotificationTestPeer::hasNativeService(*receiver_));
-    // Disable fallback for this send so a TCP success cannot mask bad routing.
-    globalConfig().rdma_notify_oob_fallback = false;
     ASSERT_EQ(sender_->sendNotifyByName(receiver_->getLocalIpAndPort(),
                                         {"default", "rdma"}),
               0);
@@ -455,10 +479,12 @@ TEST_F(NativeNotifyTest, SharedSwitchDisablesNativeServiceAndUsesTcp) {
 
 TEST_F(NativeNotifyTest, EngineSwitchLeavesOtherEnginesAlone) {
     sender_.reset();
-    auto quiet = std::make_unique<TransferEngine>(
-        true, std::vector<std::string>{device_});
-    quiet->setRdmaNotifyEnabled(false);
-    // An engine set up between the call and init() keeps its own setting.
+    auto quiet_config = TransferEngineConfig::FromEnvironment();
+    quiet_config.rdma_notify_enabled = false;
+    quiet_config.auto_discover.enabled = true;
+    quiet_config.whitelist_filters = {device_};
+    auto quiet = std::make_unique<TransferEngine>(quiet_config);
+    // An engine set up between construction and init() keeps its own setting.
     sender_ = makeEngine("127.0.0.1:0");
     ASSERT_NE(sender_, nullptr);
     ASSERT_EQ(quiet->init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
@@ -477,9 +503,10 @@ TEST_F(NativeNotifyTest, EngineSwitchLeavesOtherEnginesAlone) {
     ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
     ASSERT_EQ(got.size(), 1u);
     EXPECT_EQ(got[0].name, "quiet");
-    // A call after init() changes nothing: the native channel stays selected
-    // and refuses a payload larger than its slot.
-    sender_->setRdmaNotifyEnabled(false);
+    // Turning the process-wide switch off after init() changes nothing: the
+    // native channel stays selected and refuses a payload larger than its
+    // slot.
+    globalConfig().rdma_notify_enabled = false;
     EXPECT_EQ(sender_->sendNotifyByName(receiver_name_,
                                         {"late", std::string(kSlotBytes, 'x')}),
               ERR_NOT_IMPLEMENTED);
@@ -492,10 +519,10 @@ TEST_F(NativeNotifyTest, EngineSwitchAppliesToTwosided) {
     loadGlobalConfig(globalConfig());
     sender_ = makeEngine("127.0.0.1:0");
     ASSERT_NE(sender_, nullptr);
-    auto quiet = std::make_unique<TransferEngine>(
-        true, std::vector<std::string>{device_});
-    quiet->setRdmaNotifyEnabled(false);
-    ASSERT_EQ(quiet->init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
+    auto quiet = makeConfiguredEngine(
+        "127.0.0.1:0",
+        [](TransferEngineConfig &c) { c.rdma_notify_enabled = false; });
+    ASSERT_NE(quiet, nullptr);
     ASSERT_NE(quiet->getTransport("rdma_twosided"), nullptr);
     // The quiet engine refuses the control channel, and fallback is off.
     EXPECT_EQ(
@@ -509,6 +536,79 @@ TEST_F(NativeNotifyTest, EngineSwitchAppliesToTwosided) {
     ASSERT_TRUE(waitForNotifies(*sender_, 1, got));
     ASSERT_EQ(got.size(), 1u);
     EXPECT_EQ(got[0].name, "quiet");
+}
+
+// Two engines in one process, one configured with notifications on and one
+// with them off. Both disallow the TCP fallback.
+TEST_F(NativeNotifyTest, ConfigNotifyOnOffPerEngine) {
+    auto on = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_enabled = true;
+        c.rdma_notify_oob_fallback = false;
+    });
+    auto off = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_enabled = false;
+        c.rdma_notify_oob_fallback = false;
+    });
+    ASSERT_NE(on, nullptr);
+    ASSERT_NE(off, nullptr);
+    EXPECT_TRUE(RdmaNotificationTestPeer::hasNativeService(*on));
+    EXPECT_FALSE(RdmaNotificationTestPeer::hasNativeService(*off));
+    // With the fallback off, only the native channel can deliver this one.
+    ASSERT_EQ(on->sendNotifyByName(receiver_name_, {"on", "rdma"}), 0);
+    std::vector<Notify> got;
+    ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].name, "on");
+    // TCP is the selected path of the engine with notifications off, so its
+    // disabled fallback does not apply.
+    ASSERT_EQ(off->sendNotifyByName(receiver_name_, {"off", "tcp"}), 0);
+    ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].name, "off");
+    // The engine with notifications off has no channel to deliver to, and
+    // the sender may not fall back.
+    EXPECT_EQ(on->sendNotifyByName(off->getLocalIpAndPort(), {"x", "y"}),
+              ERR_NOT_IMPLEMENTED);
+}
+
+TEST_F(NativeNotifyTest, ConfigNotifyOnOffPerEngineTwosided) {
+    sender_.reset();
+    receiver_.reset();
+    setenv("MC_USE_RDMA_TWOSIDED", "1", 1);
+    loadGlobalConfig(globalConfig());
+    auto on = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_enabled = true;
+        c.rdma_notify_oob_fallback = false;
+    });
+    auto on2 = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_enabled = true;
+        c.rdma_notify_oob_fallback = false;
+    });
+    auto off = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_enabled = false;
+        c.rdma_notify_oob_fallback = false;
+    });
+    ASSERT_NE(on, nullptr);
+    ASSERT_NE(on2, nullptr);
+    ASSERT_NE(off, nullptr);
+    ASSERT_NE(on->getTransport("rdma_twosided"), nullptr);
+    ASSERT_NE(off->getTransport("rdma_twosided"), nullptr);
+    // Two engines with notifications on use the control channel.
+    ASSERT_EQ(on2->sendNotifyByName(on->getLocalIpAndPort(), {"ctrl", "x"}), 0);
+    std::vector<Notify> got;
+    ASSERT_TRUE(waitForNotifies(*on, 1, got));
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].name, "ctrl");
+    // The engine with notifications off refuses the control channel, and the
+    // sender may not fall back.
+    EXPECT_EQ(on->sendNotifyByName(off->getLocalIpAndPort(), {"refused", "x"}),
+              ERR_ENDPOINT);
+    // Its own notifications use TCP.
+    ASSERT_EQ(off->sendNotifyByName(on->getLocalIpAndPort(), {"off", "tcp"}),
+              0);
+    ASSERT_TRUE(waitForNotifies(*on, 1, got));
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].name, "off");
 }
 
 TEST_F(NativeNotifyTest, TwosidedKeepsItsOwnNotificationService) {
@@ -679,18 +779,22 @@ TEST_F(NativeNotifyTest, LoopbackDoesNotDeadlock) {
 
 TEST_F(NativeNotifyTest, DisabledPeerFallsBackOnlyWhenAllowed) {
     receiver_.reset();
-    globalConfig().rdma_notify_enabled = false;
-    receiver_ = makeEngine("127.0.0.1:0");
+    receiver_ = makeConfiguredEngine(
+        "127.0.0.1:0",
+        [](TransferEngineConfig &c) { c.rdma_notify_enabled = false; });
     ASSERT_NE(receiver_, nullptr);
     receiver_name_ = receiver_->getLocalIpAndPort();
-    globalConfig().rdma_notify_enabled = true;
+    // sender_ disallows the fallback (MC_RDMA_NOTIFY_OOB_FALLBACK=0).
     EXPECT_EQ(sender_->sendNotifyByName(receiver_name_, {"strict", "x"}),
               ERR_NOT_IMPLEMENTED);
     std::vector<Notify> got;
     receiver_->getNotifies(got);
     EXPECT_TRUE(got.empty());
-    globalConfig().rdma_notify_oob_fallback = true;
-    ASSERT_EQ(sender_->sendNotifyByName(receiver_name_, {"fallback", "tcp"}),
+    auto lenient = makeConfiguredEngine(
+        "127.0.0.1:0",
+        [](TransferEngineConfig &c) { c.rdma_notify_oob_fallback = true; });
+    ASSERT_NE(lenient, nullptr);
+    ASSERT_EQ(lenient->sendNotifyByName(receiver_name_, {"fallback", "tcp"}),
               0);
     ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
     ASSERT_EQ(got.size(), 1u);
@@ -699,10 +803,14 @@ TEST_F(NativeNotifyTest, DisabledPeerFallsBackOnlyWhenAllowed) {
 
 TEST_F(NativeNotifyTest, OversizedPayloadFallsBackOnlyWhenAllowed) {
     Notify large{"large", std::string(kSlotBytes, 'x')};
+    // sender_ disallows the fallback (MC_RDMA_NOTIFY_OOB_FALLBACK=0).
     EXPECT_EQ(sender_->sendNotifyByName(receiver_name_, large),
               ERR_NOT_IMPLEMENTED);
-    globalConfig().rdma_notify_oob_fallback = true;
-    ASSERT_EQ(sender_->sendNotifyByName(receiver_name_, large), 0);
+    auto lenient = makeConfiguredEngine(
+        "127.0.0.1:0",
+        [](TransferEngineConfig &c) { c.rdma_notify_oob_fallback = true; });
+    ASSERT_NE(lenient, nullptr);
+    ASSERT_EQ(lenient->sendNotifyByName(receiver_name_, large), 0);
     std::vector<Notify> got;
     ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
     ASSERT_EQ(got.size(), 1u);

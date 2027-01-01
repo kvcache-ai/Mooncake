@@ -110,6 +110,10 @@ TransferEngine::TransferEngine(bool auto_discover,
     : impl_(std::make_shared<TransferEngineImpl>(auto_discover, filter)),
       batch_submit_executor_(std::make_shared<BatchSubmitExecutor>()) {}
 
+TransferEngine::TransferEngine(const TransferEngineConfig& config)
+    : impl_(std::make_shared<TransferEngineImpl>(config)),
+      batch_submit_executor_(std::make_shared<BatchSubmitExecutor>()) {}
+
 TransferEngine::TransferEngine(TransferEngine&& other) noexcept
     : impl_(std::move(other.impl_)),
       batch_submit_executor_(std::move(other.batch_submit_executor_)),
@@ -429,14 +433,14 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
     impl_->setAutoDiscover(config);
 }
 
-void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
-    impl_->setRdmaNotifyEnabled(enabled);
-}
-
 void* TransferEngine::getBaseAddr() { return impl_->getBaseAddr(); }
 
 void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
     impl_->setWhitelistFilters(std::move(filters));
+}
+
+TransferEngineConfig TransferEngine::config() const {
+    return impl_ ? impl_->config() : TransferEngineConfig();
 }
 
 int TransferEngine::numContexts() const { return impl_->numContexts(); }
@@ -667,6 +671,24 @@ TransferEngine::TransferEngine(bool auto_discover,
     }
 }
 
+TransferEngine::TransferEngine(const TransferEngineConfig& config) {
+    if (isTransferEngineEnvEnabled("MC_USE_TENT") ||
+        isTransferEngineEnvEnabled("MC_USE_TEV1")) {
+        use_tent_ = true;
+    }
+    if (use_tent_) {
+        // TENT has its own configuration; only the device whitelist carries
+        // over, as with TransferEngine(auto_discover, filter), and
+        // notifications turned off, which buildTentConfig() passes on. With
+        // notifications on, the default, TENT keeps its own setting.
+        tent_device_filter_ = config.whitelist_filters;
+        if (!config.rdma_notify_enabled) tent_rdma_notify_enabled_ = false;
+    } else {
+        impl_ = std::make_shared<TransferEngineImpl>(config);
+        batch_submit_executor_ = std::make_shared<BatchSubmitExecutor>();
+    }
+}
+
 TransferEngine::TransferEngine(TransferEngine&& other) noexcept
     : impl_(std::move(other.impl_)),
       batch_submit_executor_(std::move(other.batch_submit_executor_)),
@@ -837,8 +859,12 @@ int TransferEngine::init(const std::string& metadata_conn_string,
         config->set("transports/memfabric/store_te_init",
                     globalConfig().ascend_store_te_init);
 #endif
-        impl_tent_ = std::make_shared<mooncake::tent::TransferEngine>(config);
-        if (!impl_tent_->available()) return ERR_CONTEXT;
+        // Keep the TENT instance only once it is up: setWhitelistFilters()
+        // refuses changes while impl_tent_ is set, so a failed init() must
+        // leave it empty for the retry to see a new whitelist.
+        auto engine = std::make_shared<mooncake::tent::TransferEngine>(config);
+        if (!engine->available()) return ERR_CONTEXT;
+        impl_tent_ = std::move(engine);
         metadata_conn_string_ = metadata_conn_string;
         return 0;
     }
@@ -1394,19 +1420,6 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
     if (!use_tent_) impl_->setAutoDiscover(config);
 }
 
-void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
-    if (!use_tent_) {
-        impl_->setRdmaNotifyEnabled(enabled);
-        return;
-    }
-    if (impl_tent_) {
-        LOG(ERROR) << "setRdmaNotifyEnabled() must be called before "
-                      "init(); ignoring it";
-        return;
-    }
-    tent_rdma_notify_enabled_ = enabled;
-}
-
 void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
     if (!use_tent_) {
         impl_->setWhitelistFilters(std::move(filters));
@@ -1415,6 +1428,20 @@ void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
     } else {
         LOG(WARNING) << "Cannot change the TENT RDMA device filter after init";
     }
+}
+
+TransferEngineConfig TransferEngine::config() const {
+    if (use_tent_ || !impl_) {
+        // TENT does not use the classic configuration; only the whitelist
+        // and notifications turned off carry over.
+        TransferEngineConfig config;
+        config.whitelist_filters = tent_device_filter_;
+        if (tent_rdma_notify_enabled_) {
+            config.rdma_notify_enabled = *tent_rdma_notify_enabled_;
+        }
+        return config;
+    }
+    return impl_->config();
 }
 
 int TransferEngine::numContexts() const {
