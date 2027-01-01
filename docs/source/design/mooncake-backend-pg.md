@@ -234,9 +234,9 @@ kernel, once the host worker has checked that those peers have read the buffer
 half's last run, the same check that precedes its own writes; a copy of the
 local piece alone runs before the chunk is handed to the host worker. The host
 worker writes only the remaining pieces, for peers on other hosts or peers that
-are not mapped, through Transfer Engine, and it still exchanges the peers'
-synchronization flags through Transfer Engine, so a collective completes as
-before. A local piece stored by a copy needs no loopback flag.
+are not mapped, through Transfer Engine. By default it also exchanges the
+peers' synchronization flags through Transfer Engine. A local piece stored by
+a copy needs no loopback flag.
 
 Mappings are opened by the thread that issues collectives, never by the host
 worker and never during a stream capture. A communicator opens its peers'
@@ -272,6 +272,16 @@ rank's communicator shut down. Other drivers were not tried. So a communicator
 keeps at most two imports per peer slot (up to 64 MiB): after the second, it
 maps no later process in that slot, sends that slot's chunks through Transfer
 Engine, and logs a warning.
+
+`MOONCAKE_PG_LOCAL_SYNC` defaults to `off`. On Linux, `on` lets host workers
+exchange same-host flags through a shared `memfd` inbox after a peer copy,
+when sending no payload to that peer, or after a Classic TCP v2 write.
+RDMA loopback writes keep their flags on Transfer Engine (TE) so a CPU store
+cannot overtake the data. `MC_TCP_PROTO=1` disables local sync. Workers poll
+both the inbox and TE because imports can succeed in only one direction.
+An in-place replacement switches that peer to TE. Admitting a rank after
+bootstrap switches all new runs to TE, while in-flight runs can still read
+the inbox. Mappings stay open until communicator teardown.
 
 ### P2P
 
