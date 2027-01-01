@@ -2025,6 +2025,39 @@ TEST_F(TransportTest, UnregisterLocalMemoryBatchContinuesAfterAddressError) {
     EXPECT_FALSE(contains_buffer(registered.data() + 1));
 }
 
+// #4240 review: a batch transport returns one aggregate code for the whole
+// list, so ERR_ADDRESS_NOT_REGISTERED cannot prove that every address reached
+// the terminal state. The engine must keep treating it as an error rather
+// than erasing top-level regions while a live MR may still exist.
+TEST_F(TransportTest, BatchAggregateNotRegisteredStillBlocksAddressReuse) {
+    TransferEngineImpl engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
+    auto transport =
+        std::make_shared<BatchResultTransport>(ERR_ADDRESS_NOT_REGISTERED);
+    TransferEngineImplTestPeer::replaceTransports(engine, {{"a", transport}});
+
+    std::array<char, 1> buffer{};
+    ASSERT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
+              0);
+    EXPECT_TRUE(engine.checkOverlap(buffer.data(), buffer.size()));
+
+    EXPECT_EQ(engine.unregisterLocalMemoryBatch({buffer.data()}),
+              ERR_ADDRESS_NOT_REGISTERED);
+    EXPECT_TRUE(engine.checkOverlap(buffer.data(), buffer.size()));
+}
+
+// An empty batch must still go through the transports and succeed, matching
+// main's batch contract.
+TEST_F(TransportTest, BatchUnregisterEmptyListStillCallsTransports) {
+    TransferEngineImpl engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
+    auto transport = std::make_shared<BatchResultTransport>();
+    TransferEngineImplTestPeer::replaceTransports(engine, {{"a", transport}});
+
+    EXPECT_EQ(engine.unregisterLocalMemoryBatch({}), 0);
+    EXPECT_EQ(transport->unregisterBatchCalls(), 1);
+}
+
 TEST_F(TransportTest, RegisterLocalMemoryBatchRollsBackAttemptedTransports) {
     TransferEngineImpl engine(false);
     ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
