@@ -51,6 +51,7 @@ TEST(EtcdHaKvBackendWriteResultTest, SuccessCompareAndAmbiguousWrapperErrors) {
     const std::vector<std::pair<ErrorCode, KvWriteStatus>> cases{
         {ErrorCode::OK, KvWriteStatus::kCommitted},
         {ErrorCode::ETCD_TRANSACTION_FAIL, KvWriteStatus::kCompareFailed},
+        {ErrorCode::INVALID_PARAMS, KvWriteStatus::kRejected},
         {ErrorCode::ETCD_OPERATION_ERROR, KvWriteStatus::kOutcomeUnknown},
         {ErrorCode::ETCD_CTX_CANCELLED, KvWriteStatus::kOutcomeUnknown},
     };

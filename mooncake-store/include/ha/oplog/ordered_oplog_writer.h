@@ -19,6 +19,9 @@ namespace mooncake {
 
 struct OrderedOpLogWriterConfig {
     size_t max_entries_per_batch{1024};
+    // Bounds each encoded record admitted with allow_oversize. Zero disables
+    // this check. Normal admission is still bounded by max_entries_per_batch.
+    size_t max_batch_record_bytes{DEFAULT_OPLOG_REPAIR_MAX_BATCH_RECORD_BYTES};
     DurablePrefix initial_durable_prefix{};
     std::chrono::milliseconds retry_timeout{0};
 };
@@ -81,10 +84,12 @@ class OrderedOpLogWriter {
 
     tl::expected<Reservation, ErrorCode> Reserve();
     // Reserve slots for one indivisible group of entries, to be committed
-    // together via CommitBatch. The same admission cap applies, so a group
-    // larger than max_entries_per_batch is rejected up front instead of
-    // producing an oversized record the backend might refuse.
-    tl::expected<Reservation, ErrorCode> ReserveBatch(size_t entry_count);
+    // together via CommitBatch. allow_oversize bypasses the waiting-slot budget
+    // for one group at a time, until it is discarded or sealed. That group gets
+    // its own record and is subject to max_batch_record_bytes.
+    tl::expected<Reservation, ErrorCode> ReserveBatch(
+        size_t entry_count, bool allow_oversize = false);
+    // Only ordinary single-entry reservations are valid here.
     virtual tl::expected<PendingHandle, ErrorCode> Commit(
         Reservation&& reservation, OpLogEntry entry, DurableCallback callback);
     // Commit all entries as one indivisible group: they are sealed into a

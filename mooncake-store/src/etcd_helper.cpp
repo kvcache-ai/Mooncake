@@ -292,8 +292,9 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
     if (ret != 0) {
         LOG(ERROR) << "TxnCompareAndPut failed: "
                    << (err_msg == nullptr ? "" : err_msg);
-        if (err_msg != nullptr) {
-            free(err_msg);
+        free(err_msg);
+        if (ret == ETCD_TXN_REQUEST_TOO_LARGE) {
+            return ErrorCode::INVALID_PARAMS;
         }
         return ErrorCode::ETCD_OPERATION_ERROR;
     }

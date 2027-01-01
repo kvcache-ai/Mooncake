@@ -1,5 +1,6 @@
 #include "ha/oplog/oplog_batch_codec.h"
 
+#include <limits>
 #include <memory>
 #include <sstream>
 
@@ -79,14 +80,16 @@ uint32_t ComputeJsonChecksum(const Json::Value& value) {
         XXH32(stable_payload.data(), stable_payload.size(), 0));
 }
 
-Json::Value BatchRecordToJson(const OpLogBatchRecord& batch) {
+Json::Value BatchRecordToJson(uint64_t batch_id, uint64_t first_seq,
+                              uint64_t last_seq,
+                              const std::vector<OpLogEntry>& batch_entries) {
     Json::Value root(Json::arrayValue);
     root.append(static_cast<Json::UInt>(kOpLogBatchRecordSchemaVersion));
-    root.append(static_cast<Json::UInt64>(batch.batch_id));
-    root.append(static_cast<Json::UInt64>(batch.first_seq));
-    root.append(static_cast<Json::UInt64>(batch.last_seq));
+    root.append(static_cast<Json::UInt64>(batch_id));
+    root.append(static_cast<Json::UInt64>(first_seq));
+    root.append(static_cast<Json::UInt64>(last_seq));
     Json::Value entries(Json::arrayValue);
-    for (const auto& entry : batch.entries) {
+    for (const auto& entry : batch_entries) {
         Json::Value entry_root(Json::arrayValue);
         entry_root.append(static_cast<Json::UInt>(entry.op_type));
         entry_root.append(entry.tenant_id);
@@ -95,8 +98,6 @@ Json::Value BatchRecordToJson(const OpLogBatchRecord& batch) {
         entries.append(entry_root);
     }
     root.append(std::move(entries));
-    // Hash the five-field array before appending its checksum.
-    root.append(ComputeJsonChecksum(root));
     return root;
 }
 
@@ -187,7 +188,18 @@ bool DecodeDurablePrefix(const std::string& value, DurablePrefix* prefix,
 }
 
 std::string EncodeOpLogBatchRecord(const OpLogBatchRecord& batch) {
-    return WriteJson(BatchRecordToJson(batch));
+    auto root = BatchRecordToJson(batch.batch_id, batch.first_seq,
+                                  batch.last_seq, batch.entries);
+    // Hash the five-field array before appending its checksum.
+    root.append(ComputeJsonChecksum(root));
+    return WriteJson(root);
+}
+
+size_t MaxEncodedOpLogBatchRecordSize(const std::vector<OpLogEntry>& entries) {
+    constexpr auto max_id = std::numeric_limits<uint64_t>::max();
+    auto root = BatchRecordToJson(max_id, max_id, max_id, entries);
+    root.append(static_cast<Json::UInt>(std::numeric_limits<uint32_t>::max()));
+    return WriteJson(root).size();
 }
 
 bool DecodeOpLogBatchRecord(const std::string& value, OpLogBatchRecord* batch,

@@ -5,6 +5,8 @@ package main
 #include <stdlib.h>
 #include <string.h>
 
+enum { ETCD_TXN_REQUEST_TOO_LARGE = -3 };
+
 // Trampolines to invoke C/C++ function pointers safely from Go via cgo.
 // NOTE: Calling a C function pointer by converting it to a Go func is undefined
 // and can crash. Always go through a C helper like these.
@@ -50,6 +52,8 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/concurrency"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // prefixWatchInfo stores cancel function and callback context for a prefix watch
@@ -1134,6 +1138,22 @@ func EtcdStoreBatchCreateWrapper(keys **C.char, values **C.char, count C.int, er
 	return 0
 }
 
+const txnRequestTooLarge = C.ETCD_TXN_REQUEST_TOO_LARGE
+
+func txnCommitErrorCode(err error) int {
+	if errors.Is(err, rpctypes.ErrRequestTooLarge) || errors.Is(err, rpctypes.ErrGRPCRequestTooLarge) {
+		return txnRequestTooLarge
+	}
+	// grpc-go's unary client emits this before sending the request. Do not
+	// match the server's "grpc:" send error or a receive error: the server
+	// may already have committed the transaction before sending its response.
+	if s, ok := status.FromError(err); ok && s.Code() == codes.ResourceExhausted &&
+		strings.HasPrefix(s.Message(), "trying to send message larger than max (") {
+		return txnRequestTooLarge
+	}
+	return -1
+}
+
 //export EtcdStoreTxnCompareAndPutWrapper
 func EtcdStoreTxnCompareAndPutWrapper(compareKeys **C.char, compareKeySizes *C.int, compareKinds *C.int, compareValues **C.char, compareValueSizes *C.int, compareRevisions *int64, compareCount C.int, putKeys **C.char, putKeySizes *C.int, putValues **C.char, putValueSizes *C.int, putPreserveLeases *C.int, putCount C.int, errMsg **C.char) int {
 	cli := getStoreClient()
@@ -1193,7 +1213,7 @@ func EtcdStoreTxnCompareAndPutWrapper(compareKeys **C.char, compareKeySizes *C.i
 	resp, err := cli.Txn(ctx).If(cmps...).Then(ops...).Commit()
 	if err != nil {
 		*errMsg = C.CString(err.Error())
-		return -1
+		return txnCommitErrorCode(err)
 	}
 	if !resp.Succeeded {
 		*errMsg = C.CString("transaction compare failed")
