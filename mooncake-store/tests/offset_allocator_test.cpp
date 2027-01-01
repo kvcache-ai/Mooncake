@@ -707,6 +707,40 @@ TEST_F(OffsetAllocatorTest, ImpossibleAllocationDoesNotAcquireMutex) {
     EXPECT_FALSE(result.get().has_value());
 }
 
+TEST_F(OffsetAllocatorTest,
+       LargestFreeRegionHintRecoversAfterMetadataCapacityExhaustion) {
+    constexpr uint64_t MiB = 1024ull * 1024ull;
+    constexpr uint64_t ALLOCATOR_SIZE = 100 * MiB;
+    constexpr uint32 MAX_ALLOCS = 4;  // 3 active allocations + 1 tail free node
+    auto allocator =
+        OffsetAllocator::create(0, ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
+
+    auto h0 = allocator->allocate(1 * MiB);
+    auto h1 = allocator->allocate(1 * MiB);
+    auto h2 = allocator->allocate(1 * MiB);
+    ASSERT_TRUE(h0.has_value());
+    ASSERT_TRUE(h1.has_value());
+    ASSERT_TRUE(h2.has_value());
+
+    // Exhausted metadata capacity tightens the hint to 0 even though a 97 MiB
+    // tail region (96 MiB bin) remains free.
+    EXPECT_FALSE(allocator->allocate(1 * MiB).has_value());
+    EXPECT_EQ(allocator->getLargestFreeRegion(), 0u);
+    EXPECT_TRUE(isLargestFreeRegionHintTightened(allocator));
+
+    // Freeing h0 then h1 coalesces a 2 MiB region and frees a metadata slot
+    // without touching the 97 MiB tail region.
+    h0.reset();
+    h1.reset();
+
+    const uint64_t actual_largest =
+        allocator->storageReport().largestFreeRegion;
+    EXPECT_EQ(actual_largest, 96 * MiB);
+    EXPECT_GE(allocator->getLargestFreeRegion(), actual_largest);
+    EXPECT_TRUE(allocator->allocate(16 * MiB).has_value());
+    EXPECT_TRUE(allocator->allocate(96 * MiB).has_value());
+}
+
 TEST_F(OffsetAllocatorTest, FastFailMatchesAllocatorAcrossBinBoundaries) {
     constexpr uint32 MAX_ALLOCS = 8;
     for (uint32 i = 16; i + 1 < NUM_BINS; ++i) {
