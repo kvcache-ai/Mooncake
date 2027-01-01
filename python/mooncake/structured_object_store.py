@@ -5239,7 +5239,10 @@ class _MooncakePayloadTransport:
         key = payload_spec["key"]
         if not callable(get_tensor):
             raise RuntimeError("structured tensor payload does not support get_tensor")
-        return get_tensor(key)
+        tensor = get_tensor(key)
+        if tensor is None:
+            raise RuntimeError(f"get_tensor failed for {key}")
+        return tensor
 
     def read_payload_into(
         self, payload_spec: Mapping[str, Any], destination: bytearray | np.ndarray

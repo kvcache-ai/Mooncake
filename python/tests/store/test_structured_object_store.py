@@ -404,6 +404,16 @@ class PutTensorOnlyStore(InMemoryStore):
     get_tensor = None
 
 
+class FailedTensorReadStore(InMemoryStore):
+    """Report failed tensor reads the way the C++ store does, by returning None."""
+
+    def get_tensor(self, key: str):
+        return None
+
+    def get_tensor_into(self, key: str, buffer_ptr: int, size: int):
+        return None
+
+
 class NoTensorFastPathStore(InMemoryStore):
     put_tensor = None
     pub_tensor = None
@@ -1676,6 +1686,39 @@ def test_get_object_requires_get_tensor_for_tensor_payload() -> None:
 
     with pytest.raises(RuntimeError, match="does not support get_tensor"):
         transfer.get_object(ref)
+
+
+def test_failed_tensor_read_raises() -> None:
+    torch = pytest.importorskip("torch")
+    store, transfer = make_transfer(FailedTensorReadStore())
+    ref = transfer.put_object({"tensor": torch.arange(6).reshape(2, 3)})
+
+    with pytest.raises(RuntimeError, match="get_tensor failed for"):
+        transfer.get_object(ref)
+
+
+def test_failed_tensor_read_into_destination_raises() -> None:
+    torch = pytest.importorskip("torch")
+    store, transfer = make_transfer(FailedTensorReadStore())
+    ref = transfer.put_dataproto(
+        SimpleDataProto(batch={"tensor": torch.arange(6).reshape(2, 3)})
+    )
+    payload = ref.stage_refs["default"].manifest["buffers"]["batch.tensor"]
+    assert payload["kind"] == "tensor"
+    destination = ctypes.create_string_buffer(payload["bytes"])
+
+    with pytest.raises(RuntimeError, match="get_tensor_into failed for"):
+        transfer.get_dataproto(
+            ref,
+            destinations={
+                "tensor": tensor_object_buffer(
+                    ctypes.addressof(destination),
+                    len(destination),
+                    destination,
+                    batch_size=2,
+                )
+            },
+        )
 
 
 def test_put_object_torch_tensor_raw_fallback_roundtrip() -> None:

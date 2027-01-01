@@ -86,7 +86,12 @@ class StructuredStoreBackend:
             raise RuntimeError(
                 "structured tensor payload does not support get_tensor_into"
             )
-        return get_tensor_into(key, ptr, size)
+        tensor = get_tensor_into(key, ptr, size)
+        # The C++ Store returns None on failure, but callers of this method read
+        # None as "the destination was filled".
+        if tensor is None:
+            raise RuntimeError(f"get_tensor_into failed for {key}")
+        return tensor
 
     def existence_status(self, key: str) -> int | None:
         is_exist = getattr(self.store, "is_exist", None)
