@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 import sys
 import unittest
@@ -21,6 +23,24 @@ class ParseSizeTest(unittest.TestCase):
     def test_rejects_invalid_values(self) -> None:
         with self.assertRaises(ValueError):
             helper.parse_size("eight-gigabytes")
+
+
+class SizingCliTest(unittest.TestCase):
+    def test_invalid_capacity_inputs_return_usage_error(self) -> None:
+        required = ["--tp-size=1", "--hicache-size=8gb", "--global-segment-size=2gb"]
+        for options in (
+            ["--hugepage-size=bad", "--available-hugetlb=12gb"],
+            ["--hugepage-size=0", "--available-hugetlb=12gb"],
+            ["--hugepage-size=0"],
+            ["--available-hugetlb="],
+        ):
+            with self.subTest(options=options):
+                stdout, stderr = StringIO(), StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    status = helper.main(required + options)
+                self.assertEqual(status, 64)
+                self.assertTrue(stderr.getvalue().startswith("error:"))
+                self.assertEqual(stdout.getvalue(), "")
 
 
 class EvaluateBudgetTest(unittest.TestCase):
