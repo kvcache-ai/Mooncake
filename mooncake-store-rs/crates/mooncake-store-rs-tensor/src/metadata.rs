@@ -278,23 +278,40 @@ impl TensorMetadata {
         })
     }
 
-    /// Validate metadata invariants.
+    /// Byte length implied by the local shape and dtype.
+    ///
+    /// Unused dimensions are ignored. Rust writers zero-fill them, while C++
+    /// writers store -1, and both are valid stored objects.
+    fn expected_local_data_bytes(&self) -> Option<u64> {
+        let dtype = TensorDtype::from_i32(self.header.dtype)?;
+        let ndim = usize::try_from(self.header.ndim).ok()?;
+        if ndim > MAX_TENSOR_DIMS {
+            return None;
+        }
+        let mut numel: u64 = 1;
+        for index in 0..ndim {
+            let local = self.layout.local_shape.dims[index];
+            let global = self.layout.global_shape.dims[index];
+            if local < 0 || global < 0 {
+                return None;
+            }
+            numel = numel.checked_mul(u64::try_from(local).ok()?)?;
+        }
+        numel.checked_mul(u64::try_from(dtype.element_size()).ok()?)
+    }
+
+    /// Validate metadata invariants against the complete object length.
     pub fn validate(&self, total_length: usize) -> bool {
         if !self.validate_prefix() {
             return false;
         }
-        if self.header.data_offset as usize > total_length {
+        let Ok(data_offset) = usize::try_from(self.header.data_offset) else {
             return false;
-        }
-        let end = self.header.data_offset.checked_add(self.header.data_bytes);
-        match end {
-            Some(e) => match usize::try_from(e) {
-                Ok(end) if end <= total_length => {}
-                _ => return false,
-            },
-            _ => return false,
-        }
-        true
+        };
+        let Ok(data_bytes) = usize::try_from(self.header.data_bytes) else {
+            return false;
+        };
+        data_offset.checked_add(data_bytes) == Some(total_length)
     }
 
     /// Validate fixed-prefix metadata invariants that do not require the object
@@ -337,7 +354,15 @@ impl TensorMetadata {
         {
             return false;
         }
-        true
+        if self.header.layout_kind != TensorLayoutKind::Full as u32
+            && self.header.layout_kind != TensorLayoutKind::Shard as u32
+        {
+            return false;
+        }
+        let Some(expected) = self.expected_local_data_bytes() else {
+            return false;
+        };
+        self.header.data_bytes == expected
     }
 
     /// Total object size (metadata + data). Returns `None` on overflow.
@@ -433,5 +458,57 @@ mod tests {
         let s = TensorShape::from_slice(&[2, 3, 4]);
         assert_eq!(s.to_vec(3), vec![2, 3, 4]);
         assert_eq!(s.dims[3..], [0; 5]);
+    }
+
+    fn object_bytes(meta: &TensorMetadata) -> Vec<u8> {
+        let total = TensorMetadata::WIRE_SIZE + meta.header.data_bytes as usize;
+        let mut buf = vec![0u8; total];
+        buf[..TensorMetadata::WIRE_SIZE].copy_from_slice(meta.as_bytes());
+        buf
+    }
+
+    #[test]
+    fn test_validate_accepts_empty_local_dimension() {
+        let meta = TensorMetadata::build_full(TensorDtype::Float32 as i32, &[0, 3], 0);
+        assert!(TensorMetadata::parse(&object_bytes(&meta)).is_some());
+    }
+
+    #[test]
+    fn test_validate_rejects_illegal_tensor_metadata() {
+        let meta = TensorMetadata::build_full(TensorDtype::Int32 as i32, &[2, 3], 24);
+        assert!(TensorMetadata::parse(&object_bytes(&meta)).is_some());
+
+        let mut bad_version = meta;
+        bad_version.header.version = 65535;
+        assert!(TensorMetadata::parse_prefix(bad_version.as_bytes()).is_none());
+
+        let mut bad_header_size = meta;
+        bad_header_size.header.header_size = 0;
+        assert!(TensorMetadata::parse_prefix(bad_header_size.as_bytes()).is_none());
+
+        let mut bad_offset = meta;
+        bad_offset.header.data_offset = 0;
+        assert!(TensorMetadata::parse_prefix(bad_offset.as_bytes()).is_none());
+
+        let mut bad_data_bytes = meta;
+        bad_data_bytes.header.data_bytes = 25;
+        assert!(TensorMetadata::parse_prefix(bad_data_bytes.as_bytes()).is_none());
+
+        let mut bad_local_dim = meta;
+        bad_local_dim.layout.local_shape.dims[0] = -1;
+        assert!(TensorMetadata::parse_prefix(bad_local_dim.as_bytes()).is_none());
+
+        let mut bad_global_dim = meta;
+        bad_global_dim.layout.global_shape.dims[0] = -1;
+        assert!(TensorMetadata::parse_prefix(bad_global_dim.as_bytes()).is_none());
+
+        let mut bad_layout = meta;
+        bad_layout.header.layout_kind = 99;
+        assert!(TensorMetadata::parse_prefix(bad_layout.as_bytes()).is_none());
+
+        let mut trailing = object_bytes(&meta);
+        trailing.push(0);
+        assert!(TensorMetadata::parse(&trailing).is_none());
+        assert!(TensorMetadata::parse_prefix(&trailing[..TensorMetadata::WIRE_SIZE]).is_some());
     }
 }
