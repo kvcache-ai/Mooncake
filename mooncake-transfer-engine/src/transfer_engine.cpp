@@ -1886,15 +1886,6 @@ class TransferEngine::ScatterTransferOperation::Impl {
 #endif
     }
 
-    int closeSegment(SegmentHandle handle) {
-#ifdef USE_TENT
-        if (backend_.tent)
-            return tentToClassicError(
-                backend_.tent->closeSegment(handle).code());
-#endif
-        return backend_.legacy->closeSegment(handle);
-    }
-
     Status getStatus(BatchID batch_id, size_t task_id, TransferStatus& status) {
 #ifdef USE_TENT
         if (backend_.tent) {
@@ -1925,21 +1916,24 @@ class TransferEngine::ScatterTransferOperation::Impl {
         if (aggregate_status_.ok() && !status.ok()) aggregate_status_ = status;
     }
 
-    Status closeSegments(Status status) {
-        for (const auto& entry : segment_handles_) {
-            if (entry.second ==
-                static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT))
-                continue;
-            if (closeSegment(entry.second) != 0 && status.ok())
-                status =
-                    Status::Context("failed to close scatter transfer segment");
+    void releaseSegments() {
+        // TENT opens are idempotent. Closing the engine's shared mapping
+        // here would invalidate other operations using the same peer.
+        if (!useTent()) {
+            for (const auto& entry : segment_handles_) {
+                if (entry.second ==
+                    static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT))
+                    continue;
+                if (backend_.legacy->closeSegment(entry.second) != 0)
+                    remember(Status::Context(
+                        "failed to close scatter transfer segment"));
+            }
         }
         segment_handles_.clear();
-        return status;
     }
 
     void finish() {
-        aggregate_status_ = closeSegments(aggregate_status_);
+        releaseSegments();
         completed_ = true;
         callbacks_.clear();
         requests_.clear();

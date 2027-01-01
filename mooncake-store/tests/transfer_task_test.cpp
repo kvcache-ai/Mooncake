@@ -260,15 +260,18 @@ TEST_F(TransferTaskTest, TransferScatterHandlesFragmentedCpuBuffers) {
 }
 
 #ifdef USE_TENT
-TEST_F(TransferTaskTest, NativeScatterPreservesSharedRemoteSegment) {
+template <typename Submit>
+static void checkSharedRemoteSegment(const char* protocol, Submit submit) {
     ScopedEnvVar use_tent("MC_USE_TENT", "1");
-    ScopedEnvVar force_tcp("MC_FORCE_TCP", "1");
     ScopedEnvVar ipv6("MC_USE_IPV6", nullptr);
+    ScopedEnvVar hostname("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1");
     ScopedEnvVar tcp_bind("MC_TCP_BIND_ADDRESS", "127.0.0.1");
     TransferEngine client(false), server(false);
-    ASSERT_EQ(client.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
-    ASSERT_EQ(server.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    ASSERT_EQ(client.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, protocol), 0);
+    ASSERT_EQ(server.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, protocol), 0);
     ASSERT_TRUE(client.isUsingTent());
+    ASSERT_TRUE(server.isUsingTent());
+    ASSERT_NE(client.getLocalIpAndPort(), server.getLocalIpAndPort());
     constexpr size_t kSize = 128;
     std::vector<char> source(kSize, 'T'), destination(kSize, 0);
     ASSERT_EQ(server.registerLocalMemory(source.data(), kSize, "cpu:0"), 0);
@@ -276,7 +279,7 @@ TEST_F(TransferTaskTest, NativeScatterPreservesSharedRemoteSegment) {
               0);
 
     const auto peer = server.getLocalIpAndPort();
-    const auto shared_handle = client.openSegment(peer);
+    auto shared_handle = client.openSegment(peer);
     ASSERT_NE(shared_handle, static_cast<uint64_t>(ERR_INVALID_ARGUMENT));
     std::vector<SegmentBufferInfo> buffers;
     ASSERT_EQ(client.getSegmentBuffers(shared_handle, buffers), 0);
@@ -286,34 +289,80 @@ TEST_F(TransferTaskTest, NativeScatterPreservesSharedRemoteSegment) {
     {
         TransferSubmitter submitter(client, backend,
                                     client.getLocalIpAndPort());
-        for (bool invalid_range : {false, true}) {
-            lengths[0] = invalid_range ? kSize + 1 : kSize;
+        enum class Case { Read, InvalidLength, InvalidIntent };
+        for (auto test :
+             {Case::Read, Case::InvalidLength, Case::InvalidIntent}) {
+            lengths[0] = test == Case::InvalidLength ? kSize + 1 : kSize;
+            // Both paths validate the intent after opening the peer.
+            const int intent = test == Case::InvalidIntent ? -1 : 0;
+            SCOPED_TRACE("length=" + std::to_string(lengths[0]) +
+                         ", intent=" + std::to_string(intent));
             {
-                auto operation = submitter.submitNativeScatter(
-                    {{.opcode = TransferRequest::READ,
-                      .remote_segment = peer,
-                      .remote_base_offset =
-                          reinterpret_cast<uintptr_t>(source.data()),
-                      .remote_size = kSize,
-                      .local_buffer = destination.data(),
-                      .local_capacity = kSize,
-                      .local_offsets = offsets,
-                      .remote_offsets = offsets,
-                      .lengths = lengths}},
-                    TransferIntent::kForegroundGet);
-                EXPECT_EQ(operation.wait().ok(), !invalid_range);
+                auto operation = submit(
+                    submitter, {{.opcode = TransferRequest::READ,
+                                 .remote_segment = peer,
+                                 .remote_base_offset =
+                                     reinterpret_cast<uintptr_t>(source.data()),
+                                 .remote_size = kSize,
+                                 .local_buffer = destination.data(),
+                                 .local_capacity = kSize,
+                                 .local_offsets = offsets,
+                                 .remote_offsets = offsets,
+                                 .lengths = lengths,
+                                 .on_fragment_complete = {},
+                                 .intent_type = intent}});
+                const auto status = operation.wait();
+                if (test == Case::Read) {
+                    ASSERT_TRUE(status.ok()) << status.ToString();
+                    ASSERT_EQ(destination, source);
+                } else {
+                    ASSERT_TRUE(status.IsInvalidArgument())
+                        << status.ToString();
+                }
                 // Another caller may still use the same idempotently opened
                 // handle after this operation finishes or is destroyed.
                 EXPECT_EQ(client.getSegmentBuffers(shared_handle, buffers), 0);
             }
             EXPECT_EQ(client.getSegmentBuffers(shared_handle, buffers), 0);
-            EXPECT_EQ(client.openSegment(peer), shared_handle);
+            const auto reopened = client.openSegment(peer);
+            EXPECT_EQ(reopened, shared_handle);
+            shared_handle = reopened;
         }
     }
     EXPECT_EQ(destination, source);
     EXPECT_EQ(client.closeSegment(shared_handle), 0);
     EXPECT_EQ(client.unregisterLocalMemory(destination.data()), 0);
     EXPECT_EQ(server.unregisterLocalMemory(source.data()), 0);
+}
+
+TEST_F(TransferTaskTest, NativeScatterPreservesSharedRemoteSegment) {
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", "1");
+    ScopedEnvVar conf("MC_TENT_CONF", nullptr);
+    checkSharedRemoteSegment(
+        "tcp",
+        [](TransferSubmitter& submitter,
+           const std::vector<TransferEngine::ScatterTransferRange>& ranges) {
+            return submitter.submitNativeScatter(
+                ranges, TransferIntent::kForegroundGet);
+        });
+}
+
+TEST_F(TransferTaskTest, CompatibilityScatterPreservesSharedRemoteSegment) {
+    // Compatibility scatter requires a cancellable transport. Plain TCP
+    // rejects the submission before any data is transferred.
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", nullptr);
+    ScopedEnvVar conf(
+        "MC_TENT_CONF",
+        R"({"transports":{"tcp":{"enable":false},"rdma":{"enable":false},)"
+        R"("io_uring":{"enable":false},"hp_tcp":{"enable":true,)"
+        R"("bind_address":"127.0.0.1","advertise_address":"127.0.0.1","port":0}},)"
+        R"("policy":[{"segment_type":"memory","transports":["hp_tcp"]}]})");
+    checkSharedRemoteSegment(
+        "",
+        [](TransferSubmitter& submitter,
+           const std::vector<TransferEngine::ScatterTransferRange>& ranges) {
+            return submitter.submitScatter(ranges);
+        });
 }
 
 TEST_F(TransferTaskTest, TransferSubmitterScatterUsesTentDataPath) {
