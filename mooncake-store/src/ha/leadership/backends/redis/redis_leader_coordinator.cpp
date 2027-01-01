@@ -416,120 +416,133 @@ tl::expected<bool, ErrorCode> RedisLeaderCoordinator::RenewLeadership(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    std::thread thread_to_join;
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        if (shutdown_requested_) {
-            return false;
-        }
-
-        if (renew_thread_.joinable()) {
-            if (renew_owner_token_ != session.owner_token) {
+    while (true) {
+        std::thread thread_to_join;
+        bool return_false_after_join = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (shutdown_requested_) {
                 return false;
             }
-            if (renew_stopped_) {
-                thread_to_join = std::move(renew_thread_);
-                renew_owner_token_.clear();
-                renew_session_ = LeadershipSession{};
-                ClearLeadershipMonitorStateLocked();
+            if (!releasing_owner_token_.empty() &&
+                releasing_owner_token_ == session.owner_token) {
+                return false;
+            }
+
+            if (renew_thread_.joinable()) {
+                if (renew_stopped_) {
+                    return_false_after_join =
+                        (renew_owner_token_ == session.owner_token);
+                    thread_to_join = std::move(renew_thread_);
+                    renew_owner_token_.clear();
+                    renew_session_ = LeadershipSession{};
+                    renew_stopped_ = false;
+                    ClearLeadershipMonitorStateLocked();
+                } else if (renew_owner_token_ != session.owner_token) {
+                    return false;
+                } else {
+                    return true;
+                }
             } else {
+                auto err = ConnectLocked();
+                if (err != ErrorCode::OK) {
+                    return tl::make_unexpected(err);
+                }
+                bool renewed = false;
+                const auto renewal_started = std::chrono::steady_clock::now();
+                err = RenewLeadershipOnceLocked(session, renewed);
+                if (err != ErrorCode::OK) {
+                    return tl::make_unexpected(err);
+                }
+                if (!renewed) {
+                    return false;
+                }
+
+                renew_session_ = session;
+                renew_owner_token_ = session.owner_token;
+                renew_stopped_ = false;
+                renew_stop_requested_ = false;
+                renew_result_ = ErrorCode::OK;
+                ClearLeadershipMonitorStateLocked();
+                renew_thread_ = std::thread([this, session, renewal_started]() {
+                    const auto renew_interval =
+                        ResolveRenewInterval(session.lease_ttl);
+                    auto next_renewal = renewal_started + renew_interval;
+                    ErrorCode renew_result = ErrorCode::OK;
+                    LeadershipLossReason loss_reason =
+                        LeadershipLossReason::kLostLeadership;
+
+                    while (true) {
+                        std::unique_lock<std::mutex> lock(state_mutex_);
+                        if (renew_cv_.wait_until(
+                                lock, next_renewal, [this, &session] {
+                                    return shutdown_requested_ ||
+                                           renew_stop_requested_ ||
+                                           renew_owner_token_ !=
+                                               session.owner_token;
+                                })) {
+                            break;
+                        }
+
+                        auto err = ConnectLocked();
+                        if (err != ErrorCode::OK) {
+                            renew_result = err;
+                            loss_reason = ClassifyLeadershipLossReason(err);
+                            break;
+                        }
+
+                        // ACK latency must not extend the lease renewal
+                        // cadence.
+                        next_renewal =
+                            std::chrono::steady_clock::now() + renew_interval;
+                        bool renewed = false;
+                        err = RenewLeadershipOnceLocked(session, renewed);
+                        if (err != ErrorCode::OK) {
+                            renew_result = err;
+                            loss_reason = ClassifyLeadershipLossReason(err);
+                            break;
+                        }
+                        if (!renewed) {
+                            renew_result = ErrorCode::OK;
+                            loss_reason = LeadershipLossReason::kLostLeadership;
+                            break;
+                        }
+                    }
+
+                    std::shared_ptr<std::atomic<bool>> monitor_armed;
+                    LeadershipLostCallback on_leadership_lost;
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        renew_result_ = renew_result;
+                        renew_stopped_ = true;
+                        if (!shutdown_requested_ && !renew_stop_requested_ &&
+                            renew_owner_token_ ==
+                                leadership_monitor_owner_token_) {
+                            monitor_armed = leadership_monitor_armed_;
+                            on_leadership_lost =
+                                std::move(leadership_monitor_callback_);
+                            leadership_monitor_armed_.reset();
+                            leadership_monitor_owner_token_.clear();
+                        }
+                    }
+
+                    if (monitor_armed != nullptr &&
+                        monitor_armed->exchange(false) &&
+                        on_leadership_lost != nullptr) {
+                        on_leadership_lost(loss_reason);
+                    }
+                });
                 return true;
             }
-        } else {
-            auto err = ConnectLocked();
-            if (err != ErrorCode::OK) {
-                return tl::make_unexpected(err);
-            }
-            bool renewed = false;
-            const auto renewal_started = std::chrono::steady_clock::now();
-            err = RenewLeadershipOnceLocked(session, renewed);
-            if (err != ErrorCode::OK) {
-                return tl::make_unexpected(err);
-            }
-            if (!renewed) {
-                return false;
-            }
+        }
 
-            renew_session_ = session;
-            renew_owner_token_ = session.owner_token;
-            renew_stopped_ = false;
-            renew_stop_requested_ = false;
-            renew_result_ = ErrorCode::OK;
-            ClearLeadershipMonitorStateLocked();
-            renew_thread_ = std::thread([this, session, renewal_started]() {
-                const auto renew_interval =
-                    ResolveRenewInterval(session.lease_ttl);
-                auto next_renewal = renewal_started + renew_interval;
-                ErrorCode renew_result = ErrorCode::OK;
-                LeadershipLossReason loss_reason =
-                    LeadershipLossReason::kLostLeadership;
-
-                while (true) {
-                    std::unique_lock<std::mutex> lock(state_mutex_);
-                    if (renew_cv_.wait_until(lock, next_renewal,
-                                             [this, &session] {
-                                                 return shutdown_requested_ ||
-                                                        renew_stop_requested_ ||
-                                                        renew_owner_token_ !=
-                                                            session.owner_token;
-                                             })) {
-                        break;
-                    }
-
-                    auto err = ConnectLocked();
-                    if (err != ErrorCode::OK) {
-                        renew_result = err;
-                        loss_reason = ClassifyLeadershipLossReason(err);
-                        break;
-                    }
-
-                    // ACK latency must not extend the lease renewal cadence.
-                    next_renewal =
-                        std::chrono::steady_clock::now() + renew_interval;
-                    bool renewed = false;
-                    err = RenewLeadershipOnceLocked(session, renewed);
-                    if (err != ErrorCode::OK) {
-                        renew_result = err;
-                        loss_reason = ClassifyLeadershipLossReason(err);
-                        break;
-                    }
-                    if (!renewed) {
-                        renew_result = ErrorCode::OK;
-                        loss_reason = LeadershipLossReason::kLostLeadership;
-                        break;
-                    }
-                }
-
-                std::shared_ptr<std::atomic<bool>> monitor_armed;
-                LeadershipLostCallback on_leadership_lost;
-                {
-                    std::lock_guard<std::mutex> lock(state_mutex_);
-                    renew_result_ = renew_result;
-                    renew_stopped_ = true;
-                    if (!shutdown_requested_ && !renew_stop_requested_ &&
-                        renew_owner_token_ == leadership_monitor_owner_token_) {
-                        monitor_armed = leadership_monitor_armed_;
-                        on_leadership_lost =
-                            std::move(leadership_monitor_callback_);
-                        leadership_monitor_armed_.reset();
-                        leadership_monitor_owner_token_.clear();
-                    }
-                }
-
-                if (monitor_armed != nullptr &&
-                    monitor_armed->exchange(false) &&
-                    on_leadership_lost != nullptr) {
-                    on_leadership_lost(loss_reason);
-                }
-            });
-            return true;
+        if (thread_to_join.joinable()) {
+            thread_to_join.join();
+        }
+        if (return_false_after_join) {
+            return false;
         }
     }
-
-    if (thread_to_join.joinable()) {
-        thread_to_join.join();
-    }
-    return false;
 }
 
 tl::expected<ViewChangeResult, ErrorCode>
@@ -607,14 +620,36 @@ ErrorCode RedisLeaderCoordinator::ReleaseLeadership(
         return ErrorCode::INVALID_PARAMS;
     }
 
+    struct ReleaseTokenGuard {
+        RedisLeaderCoordinator* self;
+        OwnerToken token;
+        bool active = false;
+
+        ~ReleaseTokenGuard() {
+            if (!active) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(self->state_mutex_);
+            if (self->releasing_owner_token_ == token) {
+                self->releasing_owner_token_.clear();
+            }
+        }
+    } release_guard{this, session.owner_token, false};
+
     std::thread thread_to_join;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!releasing_owner_token_.empty() &&
+            releasing_owner_token_ != session.owner_token) {
+            return ErrorCode::INVALID_PARAMS;
+        }
         if (!renew_owner_token_.empty() &&
-            renew_owner_token_ != session.owner_token) {
+            renew_owner_token_ != session.owner_token && !renew_stopped_) {
             return ErrorCode::INVALID_PARAMS;
         }
 
+        releasing_owner_token_ = session.owner_token;
+        release_guard.active = true;
         renew_stop_requested_ = true;
         renew_cv_.notify_all();
         if (renew_thread_.joinable()) {
@@ -630,18 +665,24 @@ ErrorCode RedisLeaderCoordinator::ReleaseLeadership(
         thread_to_join.join();
     }
 
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    bool leadership_missing = false;
-    bool owner_mismatch = false;
-    auto err = ReleaseLeadershipOnceLocked(session.owner_token,
-                                           leadership_missing, owner_mismatch);
-    if (err != ErrorCode::OK) {
-        return err;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        bool leadership_missing = false;
+        bool owner_mismatch = false;
+        auto err = ReleaseLeadershipOnceLocked(
+            session.owner_token, leadership_missing, owner_mismatch);
+        if (releasing_owner_token_ == session.owner_token) {
+            releasing_owner_token_.clear();
+        }
+        release_guard.active = false;
+        if (err != ErrorCode::OK) {
+            return err;
+        }
+        if (owner_mismatch) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        return ErrorCode::OK;
     }
-    if (owner_mismatch) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    return ErrorCode::OK;
 }
 
 ClusterNamespace RedisLeaderCoordinator::ResolveClusterNamespace(

@@ -96,6 +96,7 @@ class RedisLeaderCoordinator final : public LeaderCoordinator {
     std::thread renew_thread_;
     LeadershipSession renew_session_;
     OwnerToken renew_owner_token_;
+    OwnerToken releasing_owner_token_;
     bool renew_stopped_ = false;
     bool renew_stop_requested_ = false;
     bool shutdown_requested_ = false;
