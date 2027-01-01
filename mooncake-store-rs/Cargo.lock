@@ -1313,6 +1313,7 @@ dependencies = [
 name = "mooncake-store-authority"
 version = "0.1.0"
 dependencies = [
+ "hashbrown 0.14.5",
  "hashlink",
  "mooncake-store-core",
  "parking_lot",
