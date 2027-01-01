@@ -1960,6 +1960,11 @@ class FileStorageTest : public ::testing::Test {
         return fileStorage.OffloadObjects(offloading_objects);
     }
 
+    void SetStorageBackend(FileStorage& fileStorage,
+                           std::shared_ptr<StorageBackendInterface> backend) {
+        fileStorage.storage_backend_ = std::move(backend);
+    }
+
     std::unordered_map<std::string, OffloadTaskItem>
     GetDeferredTaskByStorageKey(FileStorage& fileStorage) {
         return fileStorage.deferred_task_by_storage_key_;
@@ -4528,6 +4533,153 @@ TEST_F(FileStorageTest, NullSsdMetricDoesNotCrash) {
         FileStorageBatchLoad(fileStorage, allocate_res.value()->slices);
     ASSERT_TRUE(load_result);
     // No crash = success. No metrics pointer, so nothing to verify.
+}
+
+TEST_F(FileStorageTest, OffloadObjectsRecordsSsdDailyWriteMetrics) {
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_default_kv_lease_ttl(0)
+                                 .set_root_fs_dir("")
+                                 .build()));
+    constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+    std::unique_ptr<void, decltype(&std::free)> segment(
+        allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+    ASSERT_NE(segment, nullptr);
+    SimpleAllocator allocator(kSegmentSize);
+    const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                  std::nullopt, master.master_address());
+    ASSERT_TRUE(created);
+    auto client = *created;
+    ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+    ASSERT_TRUE(client->RegisterLocalMemory(allocator.getBase(), kSegmentSize,
+                                            kWildcardLocation, false, false));
+    ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+    constexpr size_t kSize = 8192;
+    const std::string key = "daily-write-offload-key";
+    auto* buffer = allocator.allocate(kSize);
+    ASSERT_NE(buffer, nullptr);
+    std::memset(buffer, 'w', kSize);
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    std::vector<Slice> slices{{buffer, kSize}};
+    ASSERT_TRUE(client->Put(key, slices, replicate));
+    allocator.deallocate(buffer, kSize);
+
+    std::tm tm_val{};
+    tm_val.tm_year = 2026 - 1900;
+    tm_val.tm_mon = 6 - 1;
+    tm_val.tm_mday = 15;
+    tm_val.tm_hour = 23;
+    tm_val.tm_min = 59;
+    tm_val.tm_sec = 0;
+    tm_val.tm_isdst = -1;
+    auto fake_now =
+        std::chrono::system_clock::from_time_t(std::mktime(&tm_val));
+    SsdMetric ssd_metric({}, [&fake_now]() { return fake_now; });
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path + "/daily_write_offload";
+    config.local_buffer_size = 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage storage(config, client, endpoint, &ssd_metric);
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 1;
+    auto backend =
+        std::make_shared<BucketStorageBackend>(config, bucket_config);
+    SetStorageBackend(storage, backend);
+    ASSERT_TRUE(backend->Init());
+
+    std::vector<OffloadTaskItem> tasks;
+    ASSERT_TRUE(client->OffloadObjectHeartbeat(true, tasks));
+    ASSERT_EQ(1u, tasks.size());
+    ASSERT_TRUE(FileStorageOffloadObjects(storage, tasks));
+
+    EXPECT_EQ(ssd_metric.ssd_write_ops.value(), 1);
+    EXPECT_EQ(ssd_metric.ssd_write_bytes.value(), static_cast<int64_t>(kSize));
+    EXPECT_EQ(ssd_metric.GetDailyWriteBytes(), static_cast<int64_t>(kSize));
+
+    std::string serialized;
+    ssd_metric.serialize(serialized);
+    EXPECT_NE(serialized.find("mooncake_ssd_daily_write_bytes " +
+                              std::to_string(kSize)),
+              std::string::npos);
+
+    // Advance past local midnight without further writes: daily gauge resets to
+    // 0 on scrape while cumulative write bytes stay unchanged.
+    fake_now += std::chrono::hours(1);
+    serialized.clear();
+    ssd_metric.serialize(serialized);
+    EXPECT_NE(serialized.find("mooncake_ssd_daily_write_bytes 0"),
+              std::string::npos);
+    EXPECT_EQ(ssd_metric.GetDailyWriteBytes(), 0);
+    EXPECT_EQ(ssd_metric.ssd_write_bytes.value(), static_cast<int64_t>(kSize));
+
+    EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+    EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+}
+
+TEST_F(FileStorageTest, OffloadStreamRecordsSsdDailyWriteMetrics) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path + "/daily_write_stream";
+    config.local_buffer_size = 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+
+    std::tm tm_val{};
+    tm_val.tm_year = 2026 - 1900;
+    tm_val.tm_mon = 6 - 1;
+    tm_val.tm_mday = 15;
+    tm_val.tm_hour = 23;
+    tm_val.tm_min = 59;
+    tm_val.tm_sec = 0;
+    tm_val.tm_isdst = -1;
+    auto fake_now =
+        std::chrono::system_clock::from_time_t(std::mktime(&tm_val));
+    SsdMetric ssd_metric({}, [&fake_now]() { return fake_now; });
+    FileStorage storage(config, nullptr, "localhost:9003", &ssd_metric);
+    ASSERT_TRUE(InitStorageBackend(storage));
+
+    constexpr uint64_t kStreamSize = 4096;
+    ASSERT_TRUE(storage.OffloadStream(
+        TenantId::Default().MakeScopedKey("stream-ok"), kStreamSize,
+        [](int fd, uint64_t offset,
+           uint64_t size) -> tl::expected<void, ErrorCode> {
+            std::string data(size, 's');
+            if (::pwrite(fd, data.data(), data.size(), offset) !=
+                static_cast<ssize_t>(size)) {
+                return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+            }
+            return {};
+        },
+        nullptr));
+    EXPECT_EQ(ssd_metric.ssd_write_ops.value(), 1);
+    EXPECT_EQ(ssd_metric.ssd_write_bytes.value(),
+              static_cast<int64_t>(kStreamSize));
+    EXPECT_EQ(ssd_metric.GetDailyWriteBytes(),
+              static_cast<int64_t>(kStreamSize));
+
+    // A failed OffloadStream must not increment write or daily write metrics.
+    auto failed = storage.OffloadStream(
+        TenantId::Default().MakeScopedKey("stream-fail"), kStreamSize,
+        [](int, uint64_t, uint64_t) -> tl::expected<void, ErrorCode> {
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        },
+        nullptr);
+    EXPECT_FALSE(failed);
+    EXPECT_EQ(ssd_metric.ssd_write_ops.value(), 1);
+    EXPECT_EQ(ssd_metric.ssd_write_bytes.value(),
+              static_cast<int64_t>(kStreamSize));
+    EXPECT_EQ(ssd_metric.GetDailyWriteBytes(),
+              static_cast<int64_t>(kStreamSize));
+
+    // Crossing local midnight resets the daily gauge while preserving total
+    // write bytes.
+    fake_now += std::chrono::hours(1);
+    EXPECT_EQ(ssd_metric.GetDailyWriteBytes(), 0);
+    EXPECT_EQ(ssd_metric.ssd_write_bytes.value(),
+              static_cast<int64_t>(kStreamSize));
 }
 
 // Issue #3709: a RemoveAll-style physical wipe of the SSD files while master
