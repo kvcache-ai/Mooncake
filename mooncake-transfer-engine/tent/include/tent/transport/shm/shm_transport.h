@@ -20,6 +20,13 @@
 #include <memory>
 #include <queue>
 #include <string>
+#include <unordered_map>
+
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+#include <map>
+#include <optional>
+#include <sys/types.h>
+#endif
 
 #include "tent/runtime/control_plane.h"
 #include "tent/runtime/transport.h"
@@ -80,11 +87,35 @@ class ShmTransport : public Transport {
    private:
     friend class ShmTransportTestPeer;
 
-    void startTransfer(ShmTask *task, ShmSubBatch *batch);
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+    struct BackingFile {
+        dev_t device;
+        ino_t inode;
+
+        bool operator==(const BackingFile &other) const {
+            return device == other.device && inode == other.inode;
+        }
+    };
+
+#endif
+    struct ResolvedTarget {
+        uint64_t addr;
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+        std::optional<BackingFile> backing = std::nullopt;
+#endif
+    };
+
+    void startTransfer(ShmTask *task, ShmSubBatch *batch,
+                       const ResolvedTarget &target);
+
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+    std::optional<BackingFile> localBackingFile(void *addr, size_t length);
+    bool canCopyOnCpu(const Request &request, const ResolvedTarget &target);
+#endif
 
     void *createSharedMemory(const std::string &path, size_t size);
 
-    Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
+    Status relocateSharedMemoryAddress(ResolvedTarget &dest, uint64_t length,
                                        uint64_t target_id);
 
    private:
@@ -96,13 +127,18 @@ class ShmTransport : public Transport {
     struct OpenedShmEntry {
         void *shm_addr;
         uint64_t length;
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+        BackingFile backing{};
+#endif
+
+        void resolve(uint64_t base, uint64_t bytes, ResolvedTarget &dest) const;
     };
 
     using RelocateMap = std::unordered_map<uint64_t, OpenedShmEntry>;
     using HashMap = std::unordered_map<SegmentID, RelocateMap>;
 
-    static bool tryResolve(const RelocateMap &relocate_map, uint64_t &dest_addr,
-                           uint64_t length);
+    static bool tryResolve(const RelocateMap &relocate_map,
+                           ResolvedTarget &dest, uint64_t length);
 
     RWSpinlock relocate_lock_;
     HashMap relocate_map_;
@@ -113,13 +149,20 @@ class ShmTransport : public Transport {
     struct LocalAllocation {
         std::string path;  // Empty once the backing name has been removed.
         size_t size;
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+        std::optional<BackingFile> backing = std::nullopt;
+#endif
         bool releasing = false;
         bool release_pending = false;
     };
 
     // Protects the map and each allocation's cleanup state.
     std::mutex shm_path_mutex_;
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+    std::map<void *, std::shared_ptr<LocalAllocation>> shm_path_map_;
+#else
     std::unordered_map<void *, std::shared_ptr<LocalAllocation>> shm_path_map_;
+#endif
 
     std::string cxl_mount_path_;
 

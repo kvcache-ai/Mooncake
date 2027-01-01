@@ -26,7 +26,9 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
+#include <iterator>
 #include <memory>
 
 #include "tent/common/status.h"
@@ -37,6 +39,15 @@
 
 namespace mooncake {
 namespace tent {
+
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+static bool containsRange(uint64_t base, uint64_t size, uint64_t addr,
+                          uint64_t length) {
+    if (addr < base) return false;
+    const auto offset = addr - base;
+    return offset <= size && length <= size - offset;
+}
+#endif
 
 ShmTransport::ShmTransport() : installed_(false) {}
 
@@ -108,38 +119,77 @@ Status ShmTransport::submitTransferTasks(
     // transfer starts; otherwise a mid-batch relocate failure would leave the
     // earlier requests already copied, and the engine's failover retry would
     // execute them twice.
-    std::vector<uint64_t> target_addrs;
-    target_addrs.reserve(request_list.size());
+    std::vector<ResolvedTarget> targets;
+    targets.reserve(request_list.size());
     for (auto &request : request_list) {
-        uint64_t target_addr = request.target_offset;
+        ResolvedTarget target{request.target_offset};
         if (request.target_id != LOCAL_SEGMENT_ID) {
-            auto status = relocateSharedMemoryAddress(
-                target_addr, request.length, request.target_id);
+            auto status = relocateSharedMemoryAddress(target, request.length,
+                                                      request.target_id);
             if (!status.ok()) return status;
         }
-        target_addrs.push_back(target_addr);
+        targets.push_back(target);
     }
     for (size_t i = 0; i < request_list.size(); ++i) {
         shm_batch->task_list.push_back(ShmTask{});
         auto &task = shm_batch->task_list[shm_batch->task_list.size() - 1];
-        task.target_addr = target_addrs[i];
+        task.target_addr = targets[i].addr;
         task.request = request_list[i];
         task.status_word = TransferStatusEnum::PENDING;
-        startTransfer(&task, shm_batch);
+        startTransfer(&task, shm_batch, targets[i]);
     }
     return Status::OK();
 }
 
-void ShmTransport::startTransfer(ShmTask *task, ShmSubBatch *batch) {
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+std::optional<ShmTransport::BackingFile> ShmTransport::localBackingFile(
+    void *addr, size_t length) {
+    std::lock_guard<std::mutex> lock(shm_path_mutex_);
+    auto next = shm_path_map_.upper_bound(addr);
+    if (next == shm_path_map_.begin()) return std::nullopt;
+    const auto &[base, allocation] = *std::prev(next);
+    if (allocation->release_pending ||
+        !containsRange(reinterpret_cast<uintptr_t>(base), allocation->size,
+                       reinterpret_cast<uintptr_t>(addr), length)) {
+        return std::nullopt;
+    }
+    return allocation->backing;
+}
+
+bool ShmTransport::canCopyOnCpu(const Request &request,
+                                const ResolvedTarget &target) {
+    // A relocated peer address is backed by our mmap. For local addresses,
+    // require a complete range from our own SHM allocator; a failed Tang
+    // pointer query cannot prove a buffer is safe to access from the CPU.
+    const auto local_backing = localBackingFile(request.source, request.length);
+    if (!local_backing) return false;
+    if (request.target_id == LOCAL_SEGMENT_ID) {
+        return localBackingFile(reinterpret_cast<void *>(target.addr),
+                                request.length)
+            .has_value();
+    }
+    // A peer may map the very same file at another virtual address.
+    return target.backing && !(*local_backing == *target.backing);
+}
+#endif
+
+void ShmTransport::startTransfer(ShmTask *task, ShmSubBatch *batch,
+                                 const ResolvedTarget &target) {
+    const auto &request = task->request;
+    auto *local = request.source;
+    auto *remote = reinterpret_cast<void *>(target.addr);
+    const bool read = request.opcode == Request::READ;
+    auto *dst = read ? local : remote;
+    auto *src = read ? remote : local;
     Status status;
-    if (task->request.opcode == Request::READ)
-        status = Platform::getLoader().copy(task->request.source,
-                                            (void *)task->target_addr,
-                                            task->request.length);
-    else
-        status = Platform::getLoader().copy((void *)task->target_addr,
-                                            task->request.source,
-                                            task->request.length);
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+    if (canCopyOnCpu(request, target)) {
+        std::memmove(dst, src, request.length);
+    } else
+#endif
+    {
+        status = Platform::getLoader().copy(dst, src, request.length);
+    }
     if (status.ok()) {
         task->transferred_bytes = task->request.length;
         task->status_word = TransferStatusEnum::COMPLETED;
@@ -327,33 +377,50 @@ void *ShmTransport::createSharedMemory(const std::string &path, size_t size) {
         return nullptr;
     }
 
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+    struct stat st;
+    if (fstat(shm_fd, &st) == 0) {
+        allocation->backing = BackingFile{st.st_dev, st.st_ino};
+    } else {
+        PLOG(WARNING) << "Cannot identify SHM backing " << path;
+    }
+#endif
     close(shm_fd);
     std::lock_guard<std::mutex> lock(shm_path_mutex_);
     shm_path_map_.insert_or_assign(mapped_addr, std::move(allocation));
     return mapped_addr;
 }
 
+void ShmTransport::OpenedShmEntry::resolve(uint64_t base, uint64_t bytes,
+                                           ResolvedTarget &dest) const {
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+    // An existing mapping can be shorter than the current registration.
+    if (containsRange(base, length, dest.addr, bytes)) dest.backing = backing;
+#else
+    (void)bytes;
+#endif
+    dest.addr = dest.addr - base + reinterpret_cast<uint64_t>(shm_addr);
+}
+
 bool ShmTransport::tryResolve(const RelocateMap &relocate_map,
-                              uint64_t &dest_addr, uint64_t length) {
-    for (const auto &entry : relocate_map) {
-        if (entry.first <= dest_addr &&
-            dest_addr + length <= entry.first + entry.second.length) {
-            dest_addr = dest_addr - entry.first +
-                        reinterpret_cast<uint64_t>(entry.second.shm_addr);
+                              ResolvedTarget &dest, uint64_t length) {
+    for (const auto &[base, entry] : relocate_map) {
+        if (base <= dest.addr && dest.addr + length <= base + entry.length) {
+            entry.resolve(base, length, dest);
             return true;
         }
     }
     return false;
 }
 
-Status ShmTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
+Status ShmTransport::relocateSharedMemoryAddress(ResolvedTarget &dest,
                                                  uint64_t length,
                                                  uint64_t target_id) {
     {
         RWSpinlock::ReadGuard guard(relocate_lock_);
         auto target = relocate_map_.find(target_id);
         if (target != relocate_map_.end() &&
-            tryResolve(target->second, dest_addr, length))
+            tryResolve(target->second, dest, length))
             return Status::OK();
     }
 
@@ -366,7 +433,7 @@ Status ShmTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
     // pending. Recheck before opening and mapping the same shared-memory file.
     auto target = relocate_map_.find(target_id);
     if (target != relocate_map_.end() &&
-        tryResolve(target->second, dest_addr, length))
+        tryResolve(target->second, dest, length))
         return Status::OK();
 
     BufferDesc *buffer;
@@ -380,24 +447,22 @@ Status ShmTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
     // those mappings until uninstall().
     CHECK_STATUS(segment_manager.withCachedSegment(
         target_id, pin, [&](SegmentDesc *segment) {
-            buffer = segment->findBuffer(dest_addr, length);
+            buffer = segment->findBuffer(dest.addr, length);
             if (!buffer || buffer->shm_path.empty())
                 return Status::NeedsRefreshCache(
                     "Requested address is not in registered buffer" LOC_MARK);
             return Status::OK();
         }));
 
-    void *shm_addr = nullptr;
-    bool mapping_found = false;
+    const OpenedShmEntry *entry = nullptr;
     if (target != relocate_map_.end()) {
         auto mapping = target->second.find(buffer->addr);
         if (mapping != target->second.end()) {
-            shm_addr = mapping->second.shm_addr;
-            mapping_found = true;
+            entry = &mapping->second;
         }
     }
 
-    if (!mapping_found) {
+    if (!entry) {
         LocationParser location(buffer->location);
         if (location.type() == "cuda") {
             return Status::NotImplemented(
@@ -435,8 +500,9 @@ Status ShmTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                                 "buffer length: ") +
                     buffer->shm_path + LOC_MARK);
             }
-            shm_addr = mmap(nullptr, buffer->length, PROT_READ | PROT_WRITE,
-                            MAP_SHARED, shm_fd, 0);
+            void *shm_addr =
+                mmap(nullptr, buffer->length, PROT_READ | PROT_WRITE,
+                     MAP_SHARED, shm_fd, 0);
             if (shm_addr == MAP_FAILED) {
                 close(shm_fd);
                 return Status::InternalError(
@@ -447,14 +513,16 @@ Status ShmTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                       << "--" << (void *)(buffer->addr + buffer->length);
             LOG(INFO) << "Remapped shared memory: " << (void *)shm_addr << "--"
                       << (void *)((uintptr_t)shm_addr + buffer->length);
-            OpenedShmEntry shm_entry;
-            shm_entry.shm_addr = shm_addr;
-            shm_entry.length = buffer->length;
-            relocate_map_[target_id][buffer->addr] = shm_entry;
+            auto &mapped = relocate_map_[target_id][buffer->addr];
+            mapped = {shm_addr, buffer->length};
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+            mapped.backing = {st.st_dev, st.st_ino};
+#endif
+            entry = &mapped;
         }
     }
 
-    dest_addr = dest_addr - buffer->addr + reinterpret_cast<uint64_t>(shm_addr);
+    entry->resolve(buffer->addr, length, dest);
     return Status::OK();
 }
 

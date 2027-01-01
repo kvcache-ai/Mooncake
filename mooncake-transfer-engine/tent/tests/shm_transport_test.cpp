@@ -115,8 +115,11 @@ class ShmTransportTestPeer {
    public:
     static Status relocate(ShmTransport& transport, uint64_t& address,
                            uint64_t length, SegmentID target_id) {
-        return transport.relocateSharedMemoryAddress(address, length,
-                                                     target_id);
+        ShmTransport::ResolvedTarget target{address};
+        auto status =
+            transport.relocateSharedMemoryAddress(target, length, target_id);
+        address = target.addr;
+        return status;
     }
 
     static size_t mappingCount(ShmTransport& transport, SegmentID target_id) {
@@ -135,6 +138,43 @@ class ShmTransportTestPeer {
                                     const std::string& path, size_t size) {
         return transport.createSharedMemory(path, size);
     }
+
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+    static bool canCopyOnCpu(ShmTransport& transport, const Request& request) {
+        return transport.canCopyOnCpu(request, {request.target_offset});
+    }
+
+    static void expectAliasedMappingUsesPlatform(ShmTransport& transport,
+                                                 const Request& request) {
+        const auto backing =
+            transport.localBackingFile(request.source, request.length);
+        ASSERT_TRUE(backing.has_value());
+
+        auto resolve = [&](ShmTransport::ResolvedTarget& target) {
+            // Provide the peer's buffer description from the local fixture,
+            // while evaluating the request as a peer copy.
+            auto status = transport.relocateSharedMemoryAddress(
+                target, request.length, LOCAL_SEGMENT_ID);
+            ASSERT_TRUE(status.ok()) << status.ToString();
+            ASSERT_TRUE(target.backing.has_value());
+            EXPECT_EQ(*target.backing, *backing);
+            EXPECT_NE(target.addr, request.target_offset);
+            EXPECT_FALSE(transport.canCopyOnCpu(request, target));
+        };
+
+        ShmTransport::ResolvedTarget first{request.target_offset};
+        {
+            SCOPED_TRACE("first lookup");
+            ASSERT_NO_FATAL_FAILURE(resolve(first));
+        }
+        ShmTransport::ResolvedTarget cached{request.target_offset};
+        {
+            SCOPED_TRACE("cached lookup");
+            ASSERT_NO_FATAL_FAILURE(resolve(cached));
+        }
+        EXPECT_EQ(cached.addr, first.addr);
+    }
+#endif
 };
 
 namespace {
@@ -193,13 +233,12 @@ class ShmReleaseTest : public ::testing::TestWithParam<bool> {
             char dir[] = "/tmp/mooncake_shm_release_XXXXXX";
             ASSERT_NE(mkdtemp(dir), nullptr);
             directory_ = dir;
-            auto conf = std::make_shared<Config>();
-            conf->set("transports/shm/cxl_mount_path", directory_);
-            auto metadata =
-                std::make_shared<ControlService>("p2p", "", nullptr);
-            std::string name = "shm_release_test";
-            ASSERT_TRUE(transport_.install(name, metadata, nullptr, conf).ok());
         }
+        auto conf = std::make_shared<Config>();
+        conf->set("transports/shm/cxl_mount_path", directory_);
+        metadata_ = std::make_shared<ControlService>("p2p", "", nullptr);
+        std::string name = "shm_release_test";
+        ASSERT_TRUE(transport_.install(name, metadata_, nullptr, conf).ok());
         const long page_size = sysconf(_SC_PAGESIZE);
         ASSERT_GT(page_size, 0);
         size_ = 2 * static_cast<size_t>(page_size);
@@ -228,6 +267,7 @@ class ShmReleaseTest : public ::testing::TestWithParam<bool> {
                                   : unlink(path_.c_str());
     }
 
+    std::shared_ptr<ControlService> metadata_;
     ShmTransport transport_;
     MemoryOptions options_;
     void* addr_ = nullptr;
@@ -236,6 +276,66 @@ class ShmReleaseTest : public ::testing::TestWithParam<bool> {
     std::string path_;
     ShmReleaseCalls calls_{};
 };
+
+#if defined(USE_SUNRISE) && !defined(USE_CUDA) && !defined(USE_HIP)
+TEST_P(ShmReleaseTest, CopiesOverlappingInteriorRanges) {
+    auto* bytes = static_cast<char*>(addr_);
+    Request request{};
+    request.source = bytes + 1;
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uint64_t>(bytes + 2);
+    request.length = 4;
+    ShmSubBatch batch;
+    batch.max_size = 2;
+    auto copy = [&](Request::OpCode opcode, const char* expected) {
+        std::memcpy(bytes, "abcdef", 6);
+        request.opcode = opcode;
+        const int task_id = batch.size();
+        ASSERT_TRUE(transport_.submitTransferTasks(&batch, {request}).ok());
+        TransferStatus status;
+        ASSERT_TRUE(transport_.getTransferStatus(&batch, task_id, status).ok());
+        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(std::string(bytes, 6), expected);
+    };
+    copy(Request::WRITE, "abbcde");
+    copy(Request::READ, "acdeff");
+}
+
+TEST_P(ShmReleaseTest, CpuCopyRequiresCompleteHostRanges) {
+    auto* bytes = static_cast<char*>(addr_);
+    Request request{};
+    request.source = bytes + 1;
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uint64_t>(bytes + 2);
+    request.length = size_ - 2;
+    EXPECT_TRUE(ShmTransportTestPeer::canCopyOnCpu(transport_, request));
+
+    ++request.length;
+    EXPECT_FALSE(ShmTransportTestPeer::canCopyOnCpu(transport_, request));
+    --request.length;
+    char unknown = 0;
+    request.source = &unknown;
+    request.length = 1;
+    EXPECT_FALSE(ShmTransportTestPeer::canCopyOnCpu(transport_, request));
+
+    request.source = bytes + 1;
+    request.target_id = LOCAL_SEGMENT_ID + 1;
+    EXPECT_FALSE(ShmTransportTestPeer::canCopyOnCpu(transport_, request));
+}
+
+TEST_P(ShmReleaseTest, AliasedPeerMappingUsesPlatform) {
+    const auto base = reinterpret_cast<uint64_t>(addr_);
+    ASSERT_TRUE(
+        installLocalSegmentWithShm(*metadata_, options_.shm_path, base, size_)
+            .ok());
+    Request request{};
+    request.source = static_cast<char*>(addr_) + 1;
+    request.target_id = LOCAL_SEGMENT_ID + 1;
+    request.target_offset = base + 1;
+    request.length = size_ - 1;
+    ShmTransportTestPeer::expectAliasedMappingUsesPlatform(transport_, request);
+}
+#endif
 
 TEST_P(ShmReleaseTest, FreeRequiresOriginalAllocationSize) {
     EXPECT_TRUE(
