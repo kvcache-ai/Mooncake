@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -536,6 +537,84 @@ TEST(NVLinkVmmMemoryTest, FailedFixedMappingCanBeRetriedOnSameObject) {
     ASSERT_TRUE(owner->release().ok());
     ASSERT_TRUE(retry->map(access, cuda_memory_test::kAddress).ok());
     EXPECT_EQ(retry->address(), cuda_memory_test::kAddress);
+}
+
+TEST(NVLinkTransportTest, ProgressWorkerDeliversNotificationsAcrossAppends) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || !count) GTEST_SKIP();
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cuda_memory_test::TransportEnvironment env(NVLINK);
+    constexpr size_t bytes = 4 << 20;
+    struct Buffers {
+        unsigned char *gpu = nullptr, *host = nullptr;
+        ~Buffers() {
+            if (host) cudaFreeHost(host);
+            if (gpu) cudaFree(gpu);
+        }
+    } buffers;
+    ASSERT_EQ(cudaMalloc(&buffers.gpu, bytes), cudaSuccess);
+    ASSERT_EQ(cudaMallocHost(&buffers.host, bytes), cudaSuccess);
+
+    for (bool queue : {false, true}) {
+        SCOPED_TRACE(queue);
+        auto config = cuda_memory_test::config(NVLINK);
+        config->set("enable_progress_worker", !queue);
+        config->set("enable_runtime_queue", queue);
+        config->set("runtime_queue/max_dispatch_owners", 1UL);
+        config->set("runtime_queue/progress_fallback_interval_us", 0UL);
+        TransferEngine engine(config);
+        ASSERT_TRUE(engine.available());
+        MemoryOptions options;
+        options.type = NVLINK;
+        options.location = "cuda:0";
+        ASSERT_TRUE(
+            engine.registerLocalMemory(buffers.gpu, bytes, options).ok());
+        options.location = "cpu:0";
+        ASSERT_TRUE(
+            engine.registerLocalMemory(buffers.host, bytes, options).ok());
+
+        const auto id = engine.allocateBatch(4);
+        ASSERT_NE(id, 0u);
+        for (int pass = 1; pass <= 2; ++pass) {
+            ASSERT_EQ(cudaMemset(buffers.gpu, pass, bytes), cudaSuccess);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::memset(buffers.host, 0, bytes);
+            Request first{};
+            first.opcode = Request::WRITE;
+            first.source = buffers.gpu;
+            first.target_id = LOCAL_SEGMENT_ID;
+            first.target_offset =
+                reinterpret_cast<uint64_t>(buffers.host + bytes / 2);
+            first.length = bytes / 2;
+            first.transport_hint = NVLINK;
+            Request second = first;
+            second.source = buffers.gpu + bytes / 2;
+            second.target_offset -= bytes / 2;
+            Notification note{"kv", std::to_string(pass)};
+            ASSERT_TRUE(engine.submitTransfer(id, {first, second}, note).ok());
+
+            // Only the worker may poll the transfer or refill the window.
+            std::vector<Notification> received;
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            do {
+                (void)engine.receiveNotification(received);
+                if (!received.empty()) break;
+                std::this_thread::yield();
+            } while (std::chrono::steady_clock::now() < deadline);
+            ASSERT_EQ(received.size(), 1u);
+            EXPECT_EQ(received.front().msg, note.msg);
+            EXPECT_TRUE(
+                std::all_of(buffers.host, buffers.host + bytes,
+                            [pass](unsigned char b) { return b == pass; }));
+        }
+        ASSERT_TRUE(engine.freeBatch(id).ok());
+        std::vector<Notification> extra;
+        (void)engine.receiveNotification(extra);
+        EXPECT_TRUE(extra.empty());
+        ASSERT_TRUE(engine.unregisterLocalMemory(buffers.host).ok());
+        ASSERT_TRUE(engine.unregisterLocalMemory(buffers.gpu).ok());
+    }
 }
 
 TEST(NVLinkTransportTest, SmallCopyIsVisibleWhenCompleted) {

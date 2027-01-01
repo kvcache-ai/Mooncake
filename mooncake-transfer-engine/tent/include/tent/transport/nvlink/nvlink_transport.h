@@ -47,6 +47,9 @@ struct NVLinkTask {
 };
 
 struct NVLinkSubBatch : public Transport::SubBatch {
+    // CUDA events become ready without emitting a second transport wake.
+    bool needsProgressPolling() const override { return true; }
+
     std::vector<NVLinkTask> task_list;
     size_t max_size;
     CUDAStreamHandle sync_stream;
@@ -115,6 +118,9 @@ class NVLinkTransport : public Transport {
     Status mapVmmLocked(const BufferDesc &buffer, SegmentID peer,
                         bool fixed_address, int device,
                         std::shared_ptr<CudaSharedMemory> &memory);
+
+    Status appendTransferTasks(NVLinkSubBatch *batch,
+                               const std::vector<Request> &request_list);
 
     Status setPeerAccess();
 
