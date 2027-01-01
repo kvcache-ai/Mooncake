@@ -1182,6 +1182,17 @@ class Client {
    private:
     friend class RealClient;
 
+    struct FabricMount {
+        std::optional<UUID> id;
+        bool retain = false;
+    };
+    tl::expected<UUID, ErrorCode> MountSegmentImpl(
+        const void* buffer, size_t size, const std::string& protocol,
+        const std::string& location, FabricMount* stripe,
+        std::shared_ptr<MnnvlMountState> cleanup_state = {});
+    ErrorCode UnmountFabricStripe(const UUID& id, bool skip_rpc);
+    tl::expected<bool, ErrorCode> CanStripeAscendStore();
+
     struct CreateFailure {
         ErrorCode code;
         bool retryable_on_new_endpoint = false;

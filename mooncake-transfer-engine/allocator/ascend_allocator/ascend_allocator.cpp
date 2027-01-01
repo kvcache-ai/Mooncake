@@ -8,6 +8,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -643,6 +645,68 @@ void* AllocateFabricBestEffort(size_t target_size, size_t* actual_size) {
 }
 #endif
 }  // namespace
+
+#ifdef ASCEND_SUPPORT_FABRIC_MEM
+static bool CanAllocateNumaFabric() {
+    return FabricMemEnabled() && !AgentModeEnabled() &&
+           &adxl::AdxlEngine::MallocMem != nullptr &&
+           &adxl::AdxlEngine::FreeMem != nullptr;
+}
+#endif
+
+std::vector<int> ascend_fabric_numa_nodes() {
+    std::vector<int> nodes;
+#ifdef ASCEND_SUPPORT_FABRIC_MEM
+    if (CanAllocateNumaFabric()) {
+        for (const auto& entry : NumaNodeCpuLists()) {
+            nodes.push_back(entry.first);
+        }
+    }
+#endif
+    return nodes;
+}
+
+void* ascend_allocate_fabric_on_numa(int node, size_t bytes,
+                                     size_t* actual_size) {
+#ifdef ASCEND_SUPPORT_FABRIC_MEM
+    if (!actual_size) return nullptr;
+    *actual_size = 0;
+    if (!CanAllocateNumaFabric()) return nullptr;
+    aclrtContext ctx = nullptr;
+    if (aclrtGetCurrentContext(&ctx) != ACL_ERROR_NONE || !ctx) {
+        LOG(ERROR) << "No ACL context for FabricMem allocation on node "
+                   << node;
+        return nullptr;
+    }
+    for (const auto& entry : NumaNodeCpuLists()) {
+        if (entry.first != node) continue;
+        // Call the native allocator directly on a short-lived bound thread.
+        // RunBoundAlloc would redirect it to the device's shared affinity pool.
+        void* ptr = nullptr;
+        try {
+            std::thread worker([&] {
+                try {
+                    if (TryBindCurrentThread(entry.second) &&
+                        aclrtSetCurrentContext(ctx) == ACL_ERROR_NONE) {
+                        ptr = AllocateFabricBestEffort(bytes, actual_size);
+                    }
+                } catch (...) {
+                    LOG(ERROR) << "FabricMem allocation threw on node " << node;
+                }
+            });
+            worker.join();
+        } catch (const std::system_error& e) {
+            LOG(ERROR) << "FabricMem worker failed: " << e.what();
+        }
+        return ptr;
+    }
+#else
+    (void)node;
+    (void)bytes;
+    (void)actual_size;
+#endif
+    return nullptr;
+}
 
 void* ascend_allocate_vmm_memory_direct(size_t total_size) {
 #ifdef ASCEND_SUPPORT_FABRIC_MEM

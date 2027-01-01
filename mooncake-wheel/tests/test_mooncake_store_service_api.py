@@ -132,6 +132,39 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
         self.service.last_mount_info = {}
         self.service._state_lock = asyncio.Lock()
 
+    async def test_standalone_ascend_stripes_are_opt_in(self):
+        self.service.config = mock.Mock(protocol="ascend")
+        with patch(
+            "mooncake.mooncake_store_service.MooncakeDistributedStore",
+            return_value=self.fake_store,
+        ), patch.dict("os.environ", {}, clear=True) as env:
+            self.assertTrue(await self.service.start_store_service(max_wait_time=1))
+            self.assertNotIn(
+                "standalone_ascend_numa_stripes", self.fake_store.setup_calls[-1][0]
+            )
+            env["ASCEND_NUMA_STRIPED_SEGMENTS"] = "1"
+            env["MC_ASCEND_NUMA_STRIPED_SEGMENTS"] = ""
+            self.assertTrue(await self.service.start_store_service(max_wait_time=1))
+            self.assertNotIn(
+                "standalone_ascend_numa_stripes", self.fake_store.setup_calls[-1][0]
+            )
+            env["MC_ASCEND_NUMA_STRIPED_SEGMENTS"] = "1"
+            self.assertTrue(await self.service.start_store_service(max_wait_time=1))
+            self.assertNotIn("ascend_numa_nodes", self.fake_store.setup_calls[-1][0])
+            env["ASCEND_NUMA_NODES"] = "2,4"
+            env["MC_ASCEND_NUMA_NODES"] = ""
+            self.assertTrue(await self.service.start_store_service(max_wait_time=1))
+            config = self.fake_store.setup_calls[-1][0]
+            self.assertEqual(config["ascend_numa_nodes"], "")
+            env["MC_ASCEND_NUMA_NODES"] = "0,2,4,6"
+            self.assertTrue(await self.service.start_store_service(max_wait_time=1))
+            config = self.fake_store.setup_calls[-1][0]
+            self.assertEqual(config["standalone_ascend_numa_stripes"], "1")
+            self.assertEqual(config["ascend_numa_nodes"], "0,2,4,6")
+            self.service.config.protocol = "tcp"
+            self.assertTrue(await self.service.start_store_service(max_wait_time=1))
+            self.assertNotIn("ascend_numa_nodes", self.fake_store.setup_calls[-1][0])
+
     async def test_start_store_service_passes_tenant_id_to_setup(self):
         fake_store = FakeStore()
         self.service.config = SimpleNamespace(

@@ -52,6 +52,7 @@
 #include "bool_parser.h"
 #include "client_auto_port_config.h"
 #include "config/cxl_segment_config.h"
+#include "config/ascend_numa_stripe_config.h"
 #include "config/egm_store_pool_config.h"
 #include "config/hugepage_config.h"
 #include "integer_parser.h"
@@ -310,6 +311,10 @@ RealClient::InitFileStorageAndOpenOffloadAdmission(
 
 namespace {
 constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
+#if defined(USE_ASCEND_DIRECT) && !defined(USE_MEMFABRIC)
+// The standalone service retries setup with a new client in the same process.
+std::atomic<bool> fabric_stripe_quarantined{false};
+#endif
 
 // Unconditionally hops execution back to the caller's executor even if the
 // coroutine's cancellation slot was signaled while blocked on a worker thread.
@@ -1338,7 +1343,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const std::string &ssd_offload_path, const std::string &tenant_id,
     bool enable_client_http_server, int client_http_port,
     bool enable_embedded_master, bool enable_ssd_prefetch,
-    int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec) {
+    int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec,
+    const std::string &standalone_numa_nodes) {
     // Re-entry guard (mirrors initAll_internal): a second setup would
     // overwrite client_ and skip the first instance's ordered cleanup.
     if (client_) {
@@ -1608,6 +1614,36 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         enable_ssd_offload &&
         FileStorage::NeedsDirectIOMemory(FileStorageConfig::FromEnvironment());
 
+#if defined(USE_ASCEND_DIRECT) && !defined(USE_MEMFABRIC)
+    std::vector<ascend_stripe::Stripe> stripes;
+    if (!standalone_numa_nodes.empty() && !globalConfig().ascend_agent_mode &&
+        globalConfig().ascend_use_fabric_mem) {
+        auto nodes = FilterNumaNodesToAllowed(ascend_fabric_numa_nodes());
+        nodes.erase(std::remove_if(nodes.begin(), nodes.end(),
+                                   [](int node) {
+                                       long long available = 0;
+                                       return numa_node_size64(
+                                                  node, &available) <= 0 ||
+                                              available <= 0;
+                                   }),
+                    nodes.end());
+        stripes = ascend_stripe::Plan(global_segment_size,
+                                      standalone_numa_nodes, nodes);
+        if (!stripes.empty()) {
+            auto eligible = client_->CanStripeAscendStore();
+            if (!eligible) return tl::unexpected(eligible.error());
+            if (!*eligible) stripes.clear();
+        }
+        if (stripes.empty()) {
+            LOG(WARNING) << "No eligible standalone ADXL NUMA layout for "
+                         << standalone_numa_nodes
+                         << ", using native allocation";
+        }
+    }
+#else
+    (void)standalone_numa_nodes;
+#endif
+
     // If global_segment_size is 0, skip mount segment and its EGM capacity
     // planning. Transports with a registration limit split it into balanced
     // chunks; other transports use one segment.
@@ -1629,6 +1665,40 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             return tl::unexpected(mount_result.error());
         }
 
+#if defined(USE_ASCEND_DIRECT) && !defined(USE_MEMFABRIC)
+    } else if (!stripes.empty()) {
+        fabric_stripes_.reserve(stripes.size());
+        size_t mounted = 0;
+        size_t largest = 0;
+        for (const auto &stripe : stripes) {
+            // Finish all allocations before publishing the first segment.
+            fabric_stripes_.push_back({{nullptr, AscendSegmentDeleter{}}, {}});
+            auto &owner = fabric_stripes_.back();
+            owner.memory.reset(ascend_allocate_fabric_on_numa(
+                stripe.node, stripe.bytes, &owner.bytes));
+            if (!owner.memory) {
+                LOG(ERROR) << "FabricMem allocation failed on NUMA node "
+                           << stripe.node << " bytes=" << stripe.bytes;
+                return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+        }
+        for (size_t i = 0; i < stripes.size(); ++i) {
+            const auto &stripe = stripes[i];
+            auto &owner = fabric_stripes_[i];
+            const size_t actual = owner.bytes;
+            auto result =
+                client_->MountSegmentImpl(owner.memory.get(), actual, protocol,
+                                          kWildcardLocation, &owner.mount);
+            if (!result) return tl::unexpected(result.error());
+            mounted += actual;
+            largest = std::max(largest, actual);
+            LOG(INFO) << "Mounted FabricMem segment target_numa=" << stripe.node
+                      << " requested=" << stripe.bytes << " mounted=" << actual
+                      << " total=" << mounted << "/" << global_segment_size;
+        }
+        LOG(INFO) << "FabricMem segments=" << stripes.size()
+                  << " largest_mounted_bytes=" << largest;
+#endif
     } else {
         uint64_t total_glbseg_size = global_segment_size;  // For logging
         uint64_t current_glbseg_size = 0;                  // For logging
@@ -2307,6 +2377,20 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     auto egm_config =
         ParseEgmStorePoolConfig(config, protocol, global_segment_size);
     if (!egm_config) return tl::unexpected(egm_config.error());
+    std::string nodes;
+#if defined(USE_ASCEND_DIRECT) && !defined(USE_MEMFABRIC)
+    if (!client_ && protocol == "ascend" && global_segment_size > 0 &&
+        !enable_embedded_master && !globalConfig().ascend_agent_mode &&
+        get_config_bool(config, "standalone_ascend_numa_stripes", false)) {
+        if (fabric_stripe_quarantined.load()) {
+            LOG(ERROR) << "Restart the process before retrying a quarantined "
+                          "FabricMem Store";
+            return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        nodes = get_config(config, "ascend_numa_nodes", "auto");
+    }
+#endif
+    const bool rollback = egm_config->enabled || !nodes.empty();
     try {
         auto result = setup_internal(
             *egm_config, local_hostname, metadata_server, global_segment_size,
@@ -2315,14 +2399,14 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             ssd_offload_path, tenant_id, enable_client_http_server,
             client_http_port, enable_embedded_master, enable_ssd_prefetch,
             static_cast<int64_t>(*prefetch_cooldown_opt),
-            static_cast<int64_t>(*prefetch_dedup_ttl_opt));
-        if (!result && egm_config->enabled) {
+            static_cast<int64_t>(*prefetch_dedup_ttl_opt), nodes);
+        if (!result && rollback) {
             (void)tearDownAll_internal();
         }
         return result;
     } catch (...) {
         // The Python wrapper still owns this client when setup throws.
-        if (egm_config->enabled) (void)tearDownAll_internal();
+        if (rollback) (void)tearDownAll_internal();
         throw;
     }
 }
@@ -2395,6 +2479,27 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
 
     ErrorCode cleanup_error = storage_shutdown_error_;
     if (client_) {
+#if defined(USE_ASCEND_DIRECT) && !defined(USE_MEMFABRIC)
+        // A replica task can still submit another slice from a mounted range.
+        if (!fabric_stripes_.empty()) client_->StopStoreWorkers();
+        // Bound teardown when the Master is unreachable. A failed unmount
+        // must never release backing memory still reachable through the TE.
+        unsigned failures = 0;
+        for (auto it = fabric_stripes_.rbegin(); it != fabric_stripes_.rend();
+             ++it) {
+            if (!it->mount.id) continue;
+            auto err =
+                client_->UnmountFabricStripe(*it->mount.id, failures >= 2);
+            if (err == ErrorCode::OK) {
+                it->mount.retain = false;
+                continue;
+            }
+            if (cleanup_error == ErrorCode::OK) cleanup_error = err;
+            if (err == ErrorCode::RPC_FAIL || err == ErrorCode::RPC_TIMEOUT) {
+                ++failures;
+            }
+        }
+#endif
         for (auto it = egm_segments_.rbegin(); it != egm_segments_.rend();
              ++it) {
             auto &owner = it->allocation;
@@ -2471,6 +2576,21 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
             (void)owner.release();
         }
     }
+#if defined(USE_ASCEND_DIRECT) && !defined(USE_MEMFABRIC)
+    while (!fabric_stripes_.empty()) {
+        auto &stripe = fabric_stripes_.back();
+        if (stripe.mount.retain) {
+            if (cleanup_error == ErrorCode::OK)
+                cleanup_error = ErrorCode::INTERNAL_ERROR;
+            storage_shutdown_error_ = cleanup_error;
+            fabric_stripe_quarantined.store(true);
+            auto *retained = stripe.memory.release();
+            LOG(ERROR) << "Retaining unconfirmed FabricMem segment until exit "
+                       << retained;
+        }
+        fabric_stripes_.pop_back();
+    }
+#endif
     egm_segments_.clear();
     ReleaseAllMountedSegmentRecords();
     ReleaseAllAllocatedSegmentRecords();

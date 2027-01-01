@@ -30,6 +30,11 @@ void ascend_allocator_set_runtime_flags(bool agent_mode, bool use_fabric_mem);
 // ContextManager. Otherwise the standalone split is total/device_count.
 size_t ascend_agent_mode_store_chunk_cap(size_t total_size);
 
+// Standalone Store only. No targets for Agent, host or direct VMM allocation.
+std::vector<int> ascend_fabric_numa_nodes();
+void* ascend_allocate_fabric_on_numa(int node, size_t bytes,
+                                     size_t* actual_size);
+
 // Allocate Ascend host memory following the allocation priority:
 //   1. FabricMem enabled (or ubshmem) -> VMM allocation (highest priority)
 //   2. MC_ASCEND_USE_SHMEM -> shared memfd + THP
