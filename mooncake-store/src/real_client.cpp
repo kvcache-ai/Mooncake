@@ -26,6 +26,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -7178,13 +7179,65 @@ tl::expected<void, ErrorCode> RealClient::upsert_batch_internal(
         LOG(ERROR) << "Client buffer allocator is not provided";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    std::vector<BufferHandle> buffer_handles;
-    std::unordered_map<std::string, std::vector<Slice>> batched_slices;
-    batched_slices.reserve(keys.size());
+    if (!config.ValidSessionIds(keys.size()) ||
+        !config.HasValidKeyHints(keys.size())) {
+        LOG(ERROR) << "Invalid session_ids or per-key hints for upsert_batch";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (keys.empty()) {
+        return {};
+    }
 
+    std::unordered_map<std::string_view, size_t> last_index_by_key;
+    last_index_by_key.reserve(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
-        auto &key = keys[i];
-        auto &value = values[i];
+        if (keys[i].empty() || values[i].empty() ||
+            values[i].data() == nullptr) {
+            LOG(ERROR) << "Invalid empty key or null/empty value in "
+                          "upsert_batch, key: "
+                       << keys[i] << ", index: " << i;
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        auto [it, inserted] = last_index_by_key.emplace(keys[i], i);
+        if (!inserted) {
+            const size_t prev_idx = it->second;
+            if (config.group_ids.has_value() &&
+                config.group_ids->at(prev_idx) != config.group_ids->at(i)) {
+                LOG(ERROR) << "Conflicting group_ids for duplicate key: "
+                           << keys[i];
+                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            if (config.residency_affinity_ids.has_value() &&
+                config.residency_affinity_ids->at(prev_idx) !=
+                    config.residency_affinity_ids->at(i)) {
+                LOG(ERROR)
+                    << "Conflicting residency_affinity_ids for duplicate key: "
+                    << keys[i];
+                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            it->second = i;
+        }
+    }
+
+    std::vector<size_t> unique_indices;
+    unique_indices.reserve(last_index_by_key.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto it = last_index_by_key.find(keys[i]);
+        if (it != last_index_by_key.end() && it->second == i) {
+            unique_indices.push_back(i);
+        }
+    }
+
+    std::vector<std::string> unique_keys;
+    std::vector<BufferHandle> buffer_handles;
+    std::vector<std::vector<Slice>> unique_batched_slices;
+    unique_keys.reserve(unique_indices.size());
+    buffer_handles.reserve(unique_indices.size());
+    unique_batched_slices.reserve(unique_indices.size());
+
+    for (size_t idx : unique_indices) {
+        const auto &key = keys[idx];
+        const auto &value = values[idx];
         auto alloc_result =
             client_buffer_allocator->allocate(value.size_bytes());
         if (!alloc_result) {
@@ -7202,25 +7255,23 @@ tl::expected<void, ErrorCode> RealClient::upsert_batch_internal(
         }
         auto slices = split_into_slices(buffer_handle);
         buffer_handles.emplace_back(std::move(*alloc_result));
-        batched_slices.emplace(key, std::move(slices));
+        unique_keys.emplace_back(key);
+        unique_batched_slices.emplace_back(std::move(slices));
     }
 
-    // Convert unordered_map to vector format expected by BatchUpsert
-    std::vector<std::vector<mooncake::Slice>> ordered_batched_slices;
-    ordered_batched_slices.reserve(keys.size());
-    for (const auto &key : keys) {
-        auto it = batched_slices.find(key);
-        if (it != batched_slices.end()) {
-            ordered_batched_slices.emplace_back(it->second);
-        } else {
-            LOG(ERROR) << "Missing slices for key: " << key;
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
+    std::optional<ReplicateConfig> compact_config;
+    if (unique_indices.size() != keys.size() && config.HasPerKeyHints()) {
+        compact_config = config.ForKeySubset(unique_indices);
     }
-
-    auto results = client_->BatchUpsert(keys, ordered_batched_slices, config);
+    const ReplicateConfig &effective_config =
+        compact_config ? *compact_config : config;
+    auto results = client_->BatchUpsert(unique_keys, unique_batched_slices,
+                                        effective_config);
 
     // Check if any operations failed
+    if (results.size() != unique_keys.size()) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i]) {
             return tl::unexpected(results[i].error());
