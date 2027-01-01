@@ -491,7 +491,7 @@ Status HighPerformanceTcpTransport::allocateSubBatch(SubBatchRef& batch,
     return Status::OK();
 }
 
-Status HighPerformanceTcpTransport::freeSubBatch(SubBatchRef& batch) {
+Status HighPerformanceTcpTransport::recycleSubBatch(SubBatchRef& batch) {
     auto* hp_batch = dynamic_cast<HighPerformanceTcpSubBatch*>(batch);
     if (hp_batch == nullptr) {
         return Status::InvalidArgument("invalid HP TCP SubBatch" LOC_MARK);
@@ -504,6 +504,12 @@ Status HighPerformanceTcpTransport::freeSubBatch(SubBatchRef& batch) {
         }
     }
     hp_batch->tasks.clear();
+    return Status::OK();
+}
+
+Status HighPerformanceTcpTransport::freeSubBatch(SubBatchRef& batch) {
+    CHECK_STATUS(recycleSubBatch(batch));
+    auto* hp_batch = static_cast<HighPerformanceTcpSubBatch*>(batch);
     hp_batch->max_size = 0;
     Slab<HighPerformanceTcpSubBatch>::Get().deallocate(hp_batch);
     batch = nullptr;
@@ -809,6 +815,9 @@ Status HighPerformanceTcpTransport::getTransferStatus(SubBatchRef batch,
     if (status.s == PENDING) {
         return CheckRuntimeHealth(workers_.get(), admission_.get());
     }
+    // A timed out/canceled WRITE can also have an unknown outcome. Its
+    // public status is terminal; retain the classification for reuse only.
+    if (status.s == TIMEOUT || status.s == CANCELED) return Status::OK();
     const auto remote_status = task->remoteStatus();
     if (remote_status.has_value()) return RemoteWireStatus(*remote_status);
     return Status::OK();

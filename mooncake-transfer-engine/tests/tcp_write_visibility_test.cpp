@@ -4069,6 +4069,46 @@ TEST(TcpWriteVisibilityTest,
     EXPECT_EQ(session_dirty_terminal_count.load(std::memory_order_acquire), 1);
 }
 
+TEST(TcpWriteVisibilityTest, PreparedWriteRequiresAcknowledgedFraming) {
+    ScopedEnvVar legacy_proto("MC_TCP_PROTO", "1");
+    EngineHandle h;
+    h.init(P2PHANDSHAKE, "127.0.0.2:18063", 8ull << 20);
+    ASSERT_TRUE(h.ok);
+    TransferEngine::PreparedBatch handle;
+    auto read = makeReadRequest(h, h.pool, 16);
+    const auto write = makeWriteRequest(h, 16);
+    EXPECT_FALSE(h.engine->prepareBatch({write}, handle).ok());
+    read.task_group_id = 42;
+    EXPECT_FALSE(h.engine->prepareBatch({read, write}, handle).ok());
+    ASSERT_TRUE(h.engine->prepareBatch({read}, handle).ok());
+    EXPECT_TRUE(h.engine->freePreparedBatch(handle).ok());
+}
+
+TEST(TcpWriteVisibilityTest, PreparedWriteWithLostAckCanOnlyBeReleased) {
+    for (const auto* pool : {"0", "1"}) {
+        SCOPED_TRACE(pool);
+        ScopedEnvVar pooling("MC_TCP_ENABLE_CONNECTION_POOL", pool);
+        ScopedSessionProgressHooks session_hooks(
+            kSessionWriteAckSuccess, kSessionCommitTimeoutBeforeProgress);
+        ReusingWriteServer peer;
+        ASSERT_TRUE(peer.ok());
+        EngineHandle h;
+        h.init(P2PHANDSHAKE, "127.0.0.2:18064", 8ull << 20);
+        ASSERT_TRUE(h.ok);
+        pointTcpSegmentAt(h, peer.port());
+        TransferEngine::PreparedBatch handle;
+        ASSERT_TRUE(
+            h.engine->prepareBatch({makeWriteRequest(h, 64)}, handle).ok());
+        ASSERT_TRUE(h.engine->submitPreparedBatch(handle).ok());
+        ASSERT_TRUE(waitForPredicate(
+            [&] { return h.engine->checkPreparedBatchStatus(handle) == -1; },
+            std::chrono::seconds(5)));
+        ASSERT_FALSE(h.engine->submitPreparedBatch(handle).ok());
+        EXPECT_TRUE(h.engine->freePreparedBatch(handle).ok());
+        EXPECT_EQ(peer.acceptedCount(), 1);
+    }
+}
+
 TEST(TcpWriteVisibilityTest, ProgressBeforeDeadlineMakesOldTimerStale) {
     ScopedEnvVar lanes("MC_TCP_LANES_PER_PEER", "1");
     ScopedEnvVar progress_timeout("MC_TCP_PROGRESS_TIMEOUT_SEC", "30");

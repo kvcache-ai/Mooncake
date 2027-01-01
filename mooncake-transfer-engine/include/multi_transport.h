@@ -76,6 +76,31 @@ class MultiTransport {
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest> &entries);
 
+    struct PreparedTransfer {
+        struct Group {
+            std::vector<Transport::TransferTask *> tasks;
+            Transport::PreparedPost post;
+        };
+        std::vector<TransferRequest> requests;
+        std::vector<bool> drained;
+        struct Peer {
+            std::shared_ptr<TransferMetadata::SegmentDesc> desc;
+            std::shared_ptr<std::atomic<bool>> closed;
+        };
+        std::map<Transport::SegmentID, Peer> peers;
+        bool replayable = true;
+#ifdef USE_ASCEND_HETEROGENEOUS
+        // The staging transport rewrites the source in its working requests.
+        std::vector<TransferRequest> working_requests;
+#endif
+        std::map<Transport *, Group> groups;
+    };
+
+    void closePreparedSegment(Transport::SegmentID id);
+    Status prepareBatch(BatchID id, PreparedTransfer &plan);
+    Status submitPreparedBatch(BatchID id, PreparedTransfer &plan);
+    int pollPreparedBatch(BatchID id, PreparedTransfer &plan, bool failed);
+
     Status submitScatter(const std::vector<TransferRequest> &entries,
                          ScatterSubmission &submission);
 
@@ -210,6 +235,11 @@ class MultiTransport {
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;
+
+    // Each open peer has one invalidation flag shared by its live plans.
+    std::mutex prepared_peers_mutex_;
+    std::unordered_map<Transport::SegmentID, std::weak_ptr<std::atomic<bool>>>
+        prepared_peers_;
 
     std::mutex deferred_cleanup_mutex_;
     std::condition_variable deferred_cleanup_cv_;

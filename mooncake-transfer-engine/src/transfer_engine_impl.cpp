@@ -886,6 +886,7 @@ Status TransferEngineImpl::CheckSegmentStatus(SegmentID sid) {
 }
 
 int TransferEngineImpl::closeSegment(Transport::SegmentHandle handle) {
+    if (multi_transports_) multi_transports_->closePreparedSegment(handle);
     return 0;
 }
 

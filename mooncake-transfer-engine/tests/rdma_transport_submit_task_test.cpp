@@ -36,6 +36,7 @@
 #include "transfer_metadata.h"
 #include "transport/rdma_transport/endpoint_store.h"
 #include "transport/rdma_transport/rdma_context.h"
+#include "transport/rdma_transport/rdma_registration_lease.h"
 #include "transport/rdma_transport/rdma_slice_pool.h"
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_transport/worker_pool.h"
@@ -50,6 +51,14 @@ class WorkerPoolTestPeer {
         pool.workers_running_.store(false);
         pool.cond_var_.notify_all();
         for (auto &thread : pool.worker_thread_) thread.join();
+    }
+
+    static void completeSuccessfully(WorkerPool &pool,
+                                     Transport::Slice *slice) {
+        ibv_wc wc{};
+        wc.status = IBV_WC_SUCCESS;
+        wc.wr_id = reinterpret_cast<uint64_t>(slice);
+        pool.processCompletions(0, &wc, 1);
     }
 
     static std::vector<Transport::Slice *> takeQueuedSlices(WorkerPool &pool) {
@@ -484,6 +493,61 @@ TEST_F(SubmitTransferTaskTest, TopologyMissIsNotReportedAsInactiveRnic) {
               std::string::npos)
         << message;
     EXPECT_EQ(message.find("RNIC"), std::string::npos) << message;
+}
+
+TEST_F(SubmitTransferTaskTest, PreparedPostsHoldLeaseOnlyWhileInFlight) {
+    auto &context = *transport_->getContextList()[local_device_id_];
+    RdmaContextTestPeer::setTransferWorkerCount(context, 1);
+    RdmaContextTestPeer::bindEndpointStore(
+        context, std::make_shared<SIEVEEndpointStore>(8));
+    auto pool = std::make_shared<WorkerPool>(context);
+    WorkerPoolTestPeer::stopWorkers(*pool);
+    RdmaContextTestPeer::bindWorkerPool(context, pool);
+
+    auto desc = std::make_shared<SegmentDesc>(
+        *metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID));
+    for (const auto &hca : desc->topology.getHcaList()) {
+        desc->devices.emplace_back();
+        desc->devices.back().name = hca;
+    }
+    auto lease = RdmaRegistrationLease::create();
+    desc->buffers[0].rdma_lease.ptr = lease;
+    desc->rebuildBufferRangeIndex();
+    metadata_->addLocalSegment(LOCAL_SEGMENT_ID, desc->name, std::move(desc));
+
+    Transport::TransferRequest request{};
+    request.opcode = Transport::TransferRequest::WRITE;
+    request.source = reinterpret_cast<void *>(kBufferAddr);
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = kBufferAddr;
+    request.length = 64;
+    // A valid, sealed single-slice task takes the CQ worker's fast path.
+    Transport::BatchDesc batch{};
+    batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+    batch.batch_size = 1;
+    batch.task_list.resize(1);
+    auto &active = batch.task_list.front();
+    active.batch_id = batch.id;
+    Transport::TransferTask stale;
+    active.request = stale.request = &request;
+    Transport::PreparedPost first, second;
+    ASSERT_TRUE(transport_->prepareTransferTasks({&active}, first).ok());
+    ASSERT_TRUE(transport_->prepareTransferTasks({&stale}, second).ok());
+    EXPECT_EQ(lease->inflight(), 0u);
+    ASSERT_TRUE(first().ok());
+    auto queued = WorkerPoolTestPeer::takeQueuedSlices(*pool);
+    ASSERT_EQ(queued.size(), 1u);
+    EXPECT_EQ(lease->inflight(), 1u);
+    WorkerPoolTestPeer::completeSuccessfully(*pool, queued.front());
+    EXPECT_EQ(batch.finished_task_count.load(), 1u);
+    EXPECT_EQ(lease->inflight(), 0u);
+
+    // A plan built before an unregister must never post its cached lkey.
+    ASSERT_EQ(lease->drain(0), 0);
+    EXPECT_FALSE(second().ok());
+    EXPECT_TRUE(WorkerPoolTestPeer::takeQueuedSlices(*pool).empty());
+    EXPECT_EQ(stale.failed_slice_count, 1u);
+    EXPECT_EQ(lease->inflight(), 0u);
 }
 
 TEST_F(SubmitTransferTaskTest,

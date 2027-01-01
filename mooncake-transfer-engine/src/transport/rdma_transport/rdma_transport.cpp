@@ -2006,6 +2006,17 @@ Status RdmaTransport::submitTransferTaskWithSeal(
 
 Status RdmaTransport::submitTransferTask(
     const std::vector<TransferTask *> &task_list) {
+    return buildTransferTasks<false>(task_list, nullptr);
+}
+
+Status RdmaTransport::prepareTransferTasks(
+    const std::vector<TransferTask *> &tasks, PreparedPost &post) {
+    return buildTransferTasks<true>(tasks, &post);
+}
+
+template <bool prepare_only>
+Status RdmaTransport::buildTransferTasks(
+    const std::vector<TransferTask *> &task_list, PreparedPost *post) {
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
     const auto congestion_control_mode =
         classic_congestion_control_mode_.load(std::memory_order_acquire);
@@ -2031,6 +2042,12 @@ Status RdmaTransport::submitTransferTask(
     }
 #endif
     std::vector<std::vector<Slice *>> slices_by_device(context_list_.size());
+    struct PreparedRegion {
+        Slice::mr_key_t lkey;
+        std::shared_ptr<RdmaRegistrationLease> lease;
+    };
+    std::vector<std::vector<PreparedRegion>> regions_by_device;
+    if constexpr (prepare_only) regions_by_device.resize(context_list_.size());
     std::unordered_map<SegmentID, std::shared_ptr<SegmentDesc>>
         target_segment_descs;
     auto local_segment_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
@@ -2100,6 +2117,7 @@ Status RdmaTransport::submitTransferTask(
     bool current_task_unsealed = false;
     auto fail_task_and_cleanup = [&](TransferTask &task, Slice *slice,
                                      size_t task_index) {
+        if constexpr (prepare_only) return;  // No work has been published.
         task.total_bytes += slice->length;
         __sync_fetch_and_add(&task.slice_count, 1);
         if (!current_task_unsealed) {
@@ -2364,8 +2382,13 @@ Status RdmaTransport::submitTransferTask(
                 const auto &local_buffer =
                     local_segment_desc->buffers[buffer_id];
                 slice->rdma.source_lkey = local_buffer.lkey[device_id];
-                if (!acquireSliceRegistrationLease(
-                        slice, local_buffer.rdma_lease.ptr.get())) {
+                if constexpr (prepare_only) {
+                    // Keep the registration identity, not an in-flight claim.
+                    // An idle handle must not block unregisterLocalMemory().
+                    regions_by_device[device_id].push_back(
+                        {slice->rdma.source_lkey, local_buffer.rdma_lease.ptr});
+                } else if (!acquireSliceRegistrationLease(
+                               slice, local_buffer.rdma_lease.ptr.get())) {
                     fail_task_and_cleanup(task, slice, current_task_index);
                     LOG(ERROR) << "unregisterLocalMemory in progress; refusing "
                                   "submit for buffer still draining addr="
@@ -2407,17 +2430,78 @@ Status RdmaTransport::submitTransferTask(
 
             // Flush prepared slices so TE worker post can overlap with slice
             // preparation
-            if (++pending_slice_count >= kSubmitWatermark) {
-                // Picking a peer HCA again at every flush would advance the
-                // peer's round-robin counter several times per submission.
-                if (local_segment_desc->topology.isRoundRobin())
-                    last_peer_devices.resize(context_list_.size());
-                flush_pending_slices();
+            if constexpr (!prepare_only) {
+                if (++pending_slice_count >= kSubmitWatermark) {
+                    // Picking a peer HCA again at every flush would advance the
+                    // peer's round-robin counter several times per submission.
+                    if (local_segment_desc->topology.isRoundRobin())
+                        last_peer_devices.resize(context_list_.size());
+                    flush_pending_slices();
+                }
             }
         }
     }
 
-    flush_pending_slices();
+    if constexpr (prepare_only) {
+        struct Route {
+            std::shared_ptr<RdmaContext> context;
+            std::vector<Slice *> slices;
+            std::vector<PreparedRegion> regions;
+        };
+        std::vector<Route> routes;
+        for (size_t dev = 0; dev < slices_by_device.size(); ++dev) {
+            auto &slices = slices_by_device[dev];
+            if (slices.empty()) continue;
+            routes.push_back({context_list_[dev], std::move(slices),
+                              std::move(regions_by_device[dev])});
+        }
+        *post = [routes = std::move(routes)] {
+            // Validate every local key before publishing any slice. A drained
+            // registration stays closed even if the address is reused.
+            bool registered = true;
+            for (const auto &route : routes) {
+                for (size_t i = 0; i < route.slices.size(); ++i) {
+                    auto *slice = route.slices[i];
+                    // Failover may have moved this slice to a different local
+                    // RNIC. Start each post with its prepared local MR and let
+                    // the worker resolve the current peer key and live rail.
+                    ThreadLocalSliceCache::releaseResources(slice);
+                    const auto dest_addr = slice->rdma.dest_addr;
+                    slice->rdma = {};
+                    slice->rdma.dest_addr = dest_addr;
+                    const auto &region = route.regions[i];
+                    slice->rdma.source_lkey = region.lkey;
+                    if (!acquireSliceRegistrationLease(slice,
+                                                       region.lease.get()))
+                        registered = false;
+                    slice->rdma.retry_cnt =
+                        slice->task->request->advise_retry_cnt;
+                    slice->rdma.max_retry_cnt = globalConfig().retry_cnt;
+                    slice->status = Slice::PENDING;
+                    slice->ts = 0;
+                }
+            }
+            if (!registered) {
+                // Terminal callbacks also release claims acquired earlier.
+                for (const auto &route : routes)
+                    for (auto *slice : route.slices) slice->markFailed();
+                return Status::BatchBusy(
+                    "Prepared local RDMA registration is draining");
+            }
+
+            Status result = Status::OK();
+            for (const auto &route : routes) {
+                if (!route.context->active() ||
+                    route.context->submitPostSend(route.slices) != 0) {
+                    for (auto *slice : route.slices) slice->markFailed();
+                    result = Status::Context("Prepared RDMA route unavailable");
+                }
+            }
+            return result;
+        };
+    } else {
+        flush_pending_slices();
+    }
     return Status::OK();
 }
 

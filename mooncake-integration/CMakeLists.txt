@@ -144,6 +144,28 @@ if(WITH_TE)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_batch_status_timeout_boundary.py)
     set_tests_properties(classic_python_batch_status_timeout_test
                          PROPERTIES TIMEOUT 60)
+
+    if(USE_TCP)
+      set(_prepared_test_env
+          MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 MC_FORCE_TCP=1
+          PYTHONPATH=$<TARGET_FILE_DIR:engine>
+          LD_LIBRARY_PATH=${_mc_py_test_ld_path})
+      add_test(
+        NAME classic_python_prepared_batch_test
+        COMMAND
+          ${CMAKE_COMMAND} -E env ${_prepared_test_env} MC_USE_TENT=0
+          ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prepared_batch.py)
+      if(USE_TENT)
+        add_test(
+          NAME tent_python_prepared_batch_test
+          COMMAND
+            ${CMAKE_COMMAND} -E env ${_prepared_test_env} MC_USE_TENT=1
+            "MC_TENT_CONF={\"transports\":{\"rdma\":{\"enable\":false},\"tcp\":{\"enable\":true},\"shm\":{\"enable\":false}}}"
+            ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prepared_batch.py)
+      endif()
+    endif()
   endif()
 
   if(BUILD_UNIT_TESTS AND USE_TENT)

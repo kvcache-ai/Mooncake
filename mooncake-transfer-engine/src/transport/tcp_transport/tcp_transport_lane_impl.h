@@ -1359,12 +1359,13 @@ void TcpTransport::startLaneSession(
                 auto session = std::make_shared<ClientSession>(
                     lane->socket, lane->current->use_v2,
                     [weak_group, weak_lane, epoch](TransferStatusEnum status,
-                                                   bool clean) noexcept {
+                                                   bool clean,
+                                                   bool unknown) noexcept {
                         auto callback_group = weak_group.lock();
                         auto callback_lane = weak_lane.lock();
                         if (!callback_group || !callback_lane) return;
                         handleLaneTerminal(callback_group, callback_lane, epoch,
-                                           status, clean);
+                                           status, clean, unknown);
                     });
                 lane->session = session;
                 session->initiate(lane->current->slice->source_addr,
@@ -1403,7 +1404,8 @@ void TcpTransport::startLaneSession(
 void TcpTransport::handleLaneTerminal(
     const std::shared_ptr<PeerConnectionGroup>& group,
     const std::shared_ptr<ConnectionLane>& lane, uint64_t epoch,
-    TransferStatusEnum status, bool connection_clean) noexcept {
+    TransferStatusEnum status, bool connection_clean,
+    bool write_outcome_unknown) noexcept {
     std::optional<TerminalAction> action;
     std::shared_ptr<asio::ip::tcp::socket> socket_to_close;
     bool stale = false;
@@ -1413,6 +1415,8 @@ void TcpTransport::handleLaneTerminal(
             !lane->current) {
             stale = true;
         } else {
+            if (write_outcome_unknown)
+                markWriteOutcomeUnknown(lane->current->slice);
             action.emplace(std::move(*lane->current), status, connection_clean);
             lane->current.reset();
             lane->session.reset();
