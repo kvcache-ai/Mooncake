@@ -51,6 +51,10 @@ class HighPerformanceTcpServer {
         return active_sessions_.load(std::memory_order_acquire);
     }
 
+    // Must be called before start() (or after stop()). The caller owns the
+    // counter and must keep it alive until stop() returns.
+    void setWriteBodyBytesCounterForTest(std::atomic<uint64_t>* counter);
+
    private:
     class Session;
 
@@ -75,6 +79,9 @@ class HighPerformanceTcpServer {
     std::atomic<bool> stopping_{false};
     std::atomic<size_t> next_worker_{0};
     std::atomic<size_t> active_sessions_{0};
+    // Optional non-owning test counter; written only while stopped, read-only
+    // on workers. nullptr in production avoids any hot-path atomic traffic.
+    std::atomic<uint64_t>* write_body_bytes_for_test_{nullptr};
 
     // Each set is touched only on the corresponding worker context.
     std::vector<std::unordered_set<std::shared_ptr<Session>>> sessions_;
