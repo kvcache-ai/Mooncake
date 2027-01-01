@@ -7,6 +7,9 @@ from mooncake.store import MooncakeDistributedStore
 class MooncakeDistributedStoreAsync(MooncakeDistributedStore):
     def __getattr__(self, name: str):
         if not name.startswith("async_"):
+            backend_getattr = getattr(super(), "__getattr__", None)
+            if backend_getattr is not None:
+                return backend_getattr(name)
             raise AttributeError(
                 f"'{type(self).__name__}' object has no attribute '{name}'"
             )

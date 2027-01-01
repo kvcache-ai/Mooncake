@@ -293,3 +293,57 @@ assert "mooncake._store_rs" not in sys.modules
 """,
         backend="rs",
     )
+
+
+def test_rs_async_store_delegates_native_methods_and_rejects_missing(
+    tmp_path: Path,
+) -> None:
+    _run_python(
+        tmp_path,
+        """
+import asyncio
+import sys
+import types
+
+class RsStore:
+    version = "1.0"
+
+    def health_check(self):
+        return 1
+
+    def echo(self, value, prefix="ok"):
+        return f"{prefix}:{value}"
+
+native = types.ModuleType("mooncake._store_rs")
+native.MooncakeDistributedStore = RsStore
+native.MooncakeHostMemAllocator = type("RsAllocator", (), {})
+native.BufferPool = type("RsBufferPool", (), {})
+native.ReplicateConfig = type("RsReplicateConfig", (), {})
+sys.modules["mooncake._store_rs"] = native
+
+from mooncake.async_store import MooncakeDistributedStoreAsync
+
+client = MooncakeDistributedStoreAsync()
+assert client.health_check() == 1
+assert asyncio.run(client.async_health_check()) == 1
+assert client.echo("ping", prefix="rs") == "rs:ping"
+assert asyncio.run(client.async_echo("pong", prefix="rs")) == "rs:pong"
+assert not hasattr(client, "version")
+assert not hasattr(client, "async_version")
+assert not hasattr(client, "missing")
+assert not hasattr(client, "async_missing")
+assert "async_missing" not in vars(client)
+assert not hasattr(client, "mro")
+assert not hasattr(client, "async_mro")
+assert "async_mro" not in vars(client)
+
+uninitialized = MooncakeDistributedStoreAsync.__new__(MooncakeDistributedStoreAsync)
+try:
+    _ = uninitialized.health_check
+except AttributeError as exc:
+    assert exc.args == ("health_check",)
+else:
+    raise AssertionError("expected AttributeError for uninitialized store")
+""",
+        backend="rs",
+    )
