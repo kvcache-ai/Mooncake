@@ -2,8 +2,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use std::cmp::Ordering;
+
 use mooncake_store_core::{
-    AllocationRouteReference, AllocationRouteReferenceState, ObjectKey, ObjectRoute, ReplicaRoute,
+    AllocationRouteReference, AllocationRouteReferenceState, ClientRuntimeId, ColdBackingRoute,
+    ColdBackingState, NofBackingRoute, ObjectKey, ObjectRoute, ObjectStoragePolicy, ReplicaRoute,
     ReplicaTier, RouteState, RouteVersion,
 };
 use tracing::warn;
@@ -128,19 +131,19 @@ fn prefer_candidate(
     if existing == candidate {
         return false;
     }
-    // Keep the pending deletion and its backing descriptors until cleanup completes.
-    let choose_candidate = match (
-        candidate.state == RouteState::Deleting,
-        existing.state == RouteState::Deleting,
-    ) {
-        (true, false) => true,
-        (false, true) => false,
-        _ => match (readable(candidate), readable(existing)) {
-            (true, false) => true,
-            (false, true) => false,
-            _ => canonical_route_key(candidate) < canonical_route_key(existing),
-        },
-    };
+    // Keep non-active deletion states and their backing descriptors until cleanup completes.
+    let choose_candidate =
+        match route_state_rank(candidate.state).cmp(&route_state_rank(existing.state)) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => match (readable(candidate), readable(existing)) {
+                (true, false) => true,
+                (false, true) => false,
+                (true, true) | (false, false) => {
+                    canonical_route_key(candidate) < canonical_route_key(existing)
+                }
+            },
+        };
     warn!(
         key = %key.0,
         authority,
@@ -339,52 +342,189 @@ fn replica_tier_rank(tier: ReplicaTier) -> u8 {
     }
 }
 
-fn canonical_route_key(route: &ObjectRoute) -> String {
-    let mut key = String::new();
+fn push_len_str(key: &mut String, value: &str) {
+    let _ = write!(key, "{}:{value}", value.len());
+}
+
+fn push_opt_str(key: &mut String, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            key.push_str("1:");
+            push_len_str(key, value);
+        }
+        None => key.push('0'),
+    }
+}
+
+fn push_opt_u64(key: &mut String, value: Option<u64>) {
+    match value {
+        Some(value) => {
+            let _ = write!(key, "1:{value:020}");
+        }
+        None => key.push('0'),
+    }
+}
+
+fn push_runtime_id(key: &mut String, runtime: &ClientRuntimeId) {
+    push_len_str(key, &runtime.stable_id.0);
+    let _ = write!(key, ":{:020}", runtime.epoch.0);
+}
+
+fn cold_backing_state_rank(state: ColdBackingState) -> u8 {
+    match state {
+        ColdBackingState::PendingOffload => 0,
+        ColdBackingState::Materialized => 1,
+        ColdBackingState::PendingDelete => 2,
+    }
+}
+
+fn append_storage_policy_key(key: &mut String, policy: Option<&ObjectStoragePolicy>) {
+    let Some(policy) = policy else {
+        key.push('0');
+        return;
+    };
     let _ = write!(
         key,
-        "{}|{}|{}|{}|{}|{}|{}|",
-        route.key.0,
+        "1:{}:{}:",
+        u8::from(policy.with_hard_pin),
+        policy.group_ids.len()
+    );
+    for group_id in &policy.group_ids {
+        push_len_str(key, group_id);
+    }
+    key.push(':');
+    push_len_str(key, &policy.data_type);
+}
+
+fn append_cold_backing_key(key: &mut String, cold: Option<&ColdBackingRoute>) {
+    let Some(cold) = cold else {
+        key.push('0');
+        return;
+    };
+    let _ = write!(key, "1:");
+    push_runtime_id(key, &cold.owner);
+    key.push(':');
+    push_len_str(key, &cold.cold_tier_id);
+    key.push(':');
+    push_len_str(key, &cold.object_locator);
+    let _ = write!(key, ":{:020}:", cold.length);
+    push_opt_u64(key, cold.checksum);
+    let _ = write!(
+        key,
+        ":{}:{}:",
+        cold_backing_state_rank(cold.state),
+        cold.replicas.len()
+    );
+    for replica in &cold.replicas {
+        push_runtime_id(key, &replica.owner);
+        key.push(':');
+        push_len_str(key, &replica.cold_tier_id);
+        key.push(':');
+        push_len_str(key, &replica.object_locator);
+    }
+}
+
+fn append_nof_backing_key(key: &mut String, nof: Option<&NofBackingRoute>) {
+    let Some(nof) = nof else {
+        key.push('0');
+        return;
+    };
+    let _ = write!(key, "1:");
+    push_runtime_id(key, &nof.owner);
+    key.push(':');
+    push_len_str(key, &nof.target_id);
+    key.push(':');
+    push_len_str(key, &nof.object_locator);
+    let _ = write!(key, ":{:020}:", nof.length);
+    push_opt_u64(key, nof.checksum);
+    let _ = write!(
+        key,
+        ":{}:{}:",
+        cold_backing_state_rank(nof.state),
+        nof.replicas.len()
+    );
+    for replica in &nof.replicas {
+        push_runtime_id(key, &replica.owner);
+        key.push(':');
+        push_len_str(key, &replica.target_id);
+        key.push(':');
+        push_len_str(key, &replica.object_locator);
+    }
+}
+
+fn canonical_route_key(route: &ObjectRoute) -> String {
+    let mut key = String::new();
+    push_len_str(&mut key, &route.key.0);
+    let _ = write!(
+        key,
+        "|{}|{}|{}|{}|{}|{}|{}:",
         route.version.0,
         route_state_rank(route.state),
         route.compatibility.store_api_version,
         route.compatibility.store_api_minor_version,
         route.compatibility.metadata_schema_version,
         route.compatibility.transport_api_version,
+        route.compatibility.capabilities.len(),
     );
     for capability in &route.compatibility.capabilities {
-        key.push_str(capability);
-        key.push(',');
+        push_len_str(&mut key, capability);
     }
-    key.push('|');
+    let _ = write!(key, "|{}:", route.replicas.len());
     for replica in &route.replicas {
         append_replica_key(&mut key, replica);
     }
+    key.push('|');
+    match &route.namespace {
+        Some(scope) => {
+            key.push_str("1:");
+            push_len_str(&mut key, &scope.tenant);
+            push_len_str(&mut key, &scope.domain);
+            push_len_str(&mut key, &scope.object_set);
+        }
+        None => key.push('0'),
+    }
+    key.push('|');
+    push_opt_str(&mut key, route.logical_key.as_deref());
+    key.push('|');
+    push_opt_str(&mut key, route.canonical_key.as_deref());
+    key.push('|');
+    push_opt_str(&mut key, route.sharing_scope.as_deref());
+    key.push('|');
+    push_opt_str(&mut key, route.qos_tier.as_deref());
+    key.push('|');
+    append_storage_policy_key(&mut key, route.storage_policy.as_deref());
+    key.push('|');
+    append_cold_backing_key(&mut key, route.cold_backing.as_ref());
+    key.push('|');
+    append_nof_backing_key(&mut key, route.nof_backing.as_ref());
     key
 }
 
 fn append_replica_key(key: &mut String, replica: &ReplicaRoute) {
-    let offset = replica
-        .offset
-        .map(|offset| offset.to_string())
-        .unwrap_or_else(|| "legacy".to_string());
-    let allocation_id = replica
-        .allocation_id
-        .filter(|allocation_id| *allocation_id != 0)
-        .map(|allocation_id| format!("0:{allocation_id:020}"))
-        .unwrap_or_else(|| "1:legacy".to_string());
+    push_runtime_id(key, &replica.owner);
+    key.push(':');
+    push_len_str(key, &replica.segment_name.0);
+    key.push(':');
+    match replica.allocation_id {
+        Some(0) => key.push_str("2:zero"),
+        Some(allocation_id) => {
+            let _ = write!(key, "0:{allocation_id:020}");
+        }
+        None => key.push_str("1:legacy"),
+    }
+    key.push(':');
+    push_opt_u64(key, replica.offset);
     let _ = write!(
         key,
-        "{}|{}|{}|{}|{}|{}|{}|{}|{};",
-        replica.owner,
-        replica.segment_name.0,
-        allocation_id,
-        offset,
-        replica.segment_offset,
-        replica.length,
-        replica.checksum.unwrap_or_default(),
+        ":{:020}:{:020}:",
+        replica.segment_offset, replica.length
+    );
+    push_opt_u64(key, replica.checksum);
+    let _ = write!(
+        key,
+        ":{}|{}",
         replica_tier_rank(replica.tier),
-        replica.priority,
+        replica.priority
     );
 }
 
@@ -707,6 +847,200 @@ mod tests {
             let mut current = Some(first);
             RouteAuthorityValue::merge_into(&mut current, second, "authority", &key, |_| true);
             assert_eq!(current, Some(deleting.clone()));
+        }
+    }
+
+    #[test]
+    fn tombstone_route_wins_equal_version_active_and_deleting_in_both_orders() {
+        let key = ObjectKey::new("key");
+        let active = test_route("key", 8);
+        let mut deleting = active.clone();
+        deleting.state = RouteState::Deleting;
+        let mut tombstone = active.clone();
+        tombstone.state = RouteState::Tombstone;
+        tombstone.replicas.clear();
+
+        for weaker in [active, deleting] {
+            let weaker_val = RouteAuthorityValue::Route(Box::new(weaker.clone()));
+            let tombstone_val = RouteAuthorityValue::Route(Box::new(tombstone.clone()));
+
+            for (first, second) in [
+                (weaker_val.clone(), tombstone_val.clone()),
+                (tombstone_val.clone(), weaker_val.clone()),
+            ] {
+                let mut current = Some(first);
+                RouteAuthorityValue::merge_into(&mut current, second, "authority", &key, |_| true);
+                assert_eq!(current, Some(tombstone_val.clone()));
+
+                let mut routes = BTreeMap::new();
+                RouteAuthorityValue::merge_listing(&mut routes, weaker.clone(), "auth-a", |_| true);
+                RouteAuthorityValue::merge_listing(
+                    &mut routes,
+                    tombstone.clone(),
+                    "auth-b",
+                    |_| true,
+                );
+                assert_eq!(routes.get("key"), Some(&tombstone));
+            }
+
+            assert!(RouteAuthorityObservation::repair_request(
+                &key,
+                &tombstone_val,
+                &RouteAuthorityObservation::Present(tombstone_val.clone()),
+            )
+            .is_none());
+            let repair = RouteAuthorityObservation::repair_request(
+                &key,
+                &tombstone_val,
+                &RouteAuthorityObservation::Present(weaker_val),
+            )
+            .expect("weaker route state should be repaired to equal-version tombstone");
+            assert_eq!(repair.expected, Some(RouteVersion(8)));
+            assert_eq!(repair.next, Some(tombstone.clone()));
+        }
+    }
+
+    #[test]
+    fn equal_version_routes_differing_in_cold_or_nof_backing_converge_in_both_orders() {
+        use mooncake_store_core::{ColdBackingRoute, ColdBackingState, NofBackingRoute};
+
+        let key = ObjectKey::new("key-backing");
+        let cold_a = {
+            let mut route = test_route("key-backing", 5);
+            route.replicas.clear();
+            route.cold_backing = Some(ColdBackingRoute {
+                owner: ClientRuntimeId::new("owner", ClientEpoch(1)),
+                cold_tier_id: "dev-1".to_string(),
+                object_locator: "loc-a".to_string(),
+                length: 100,
+                checksum: Some(1),
+                state: ColdBackingState::PendingOffload,
+                replicas: Vec::new(),
+            });
+            route
+        };
+        let cold_b = {
+            let mut route = cold_a.clone();
+            route.cold_backing.as_mut().unwrap().object_locator = "loc-b".to_string();
+            route
+        };
+
+        let nof_a = {
+            let mut route = test_route("key-backing", 5);
+            route.replicas.clear();
+            route.nof_backing = Some(NofBackingRoute {
+                target_id: "nof-1".to_string(),
+                owner: ClientRuntimeId::new("owner", ClientEpoch(1)),
+                object_locator: "nof-loc-a".to_string(),
+                length: 100,
+                checksum: Some(1),
+                state: ColdBackingState::PendingOffload,
+                replicas: Vec::new(),
+            });
+            route
+        };
+        let nof_b = {
+            let mut route = nof_a.clone();
+            route.nof_backing.as_mut().unwrap().object_locator = "nof-loc-b".to_string();
+            route
+        };
+
+        for (a, b) in [(cold_a, cold_b), (nof_a, nof_b)] {
+            let val_a = RouteAuthorityValue::Route(Box::new(a.clone()));
+            let val_b = RouteAuthorityValue::Route(Box::new(b.clone()));
+
+            let mut merged_a_then_b = Some(val_a.clone());
+            RouteAuthorityValue::merge_into(
+                &mut merged_a_then_b,
+                val_b.clone(),
+                "auth-b",
+                &key,
+                |_| false,
+            );
+            let mut merged_b_then_a = Some(val_b.clone());
+            RouteAuthorityValue::merge_into(
+                &mut merged_b_then_a,
+                val_a.clone(),
+                "auth-b",
+                &key,
+                |_| false,
+            );
+
+            assert_eq!(
+                merged_a_then_b, merged_b_then_a,
+                "equal-version merge must pick the same canonical route regardless of authority order"
+            );
+
+            let winner = merged_a_then_b.clone().unwrap();
+            let loser = if winner == val_a { &val_b } else { &val_a };
+            assert!(RouteAuthorityObservation::repair_request(
+                &key,
+                &winner,
+                &RouteAuthorityObservation::Present(winner.clone()),
+            )
+            .is_none());
+            assert!(
+                RouteAuthorityObservation::repair_request(
+                    &key,
+                    &winner,
+                    &RouteAuthorityObservation::Present(loser.clone()),
+                )
+                .is_some(),
+                "divergent backing authority must receive a read-repair CAS"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_version_routes_differing_in_storage_policy_or_checksum_converge_in_both_orders() {
+        use mooncake_store_core::ObjectStoragePolicy;
+
+        let key = ObjectKey::new("key-policy");
+        let policy_a = test_route("key-policy", 6);
+        let mut policy_b = policy_a.clone();
+        policy_b.storage_policy = Some(Box::new(ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["g1".to_string()],
+            data_type: "kv".to_string(),
+        }));
+
+        let checksum_none = test_route("key-policy", 6);
+        let mut checksum_zero = checksum_none.clone();
+        checksum_zero.replicas[0].checksum = Some(0);
+
+        for (a, b) in [(policy_a, policy_b), (checksum_none, checksum_zero)] {
+            let val_a = RouteAuthorityValue::Route(Box::new(a));
+            let val_b = RouteAuthorityValue::Route(Box::new(b));
+
+            let mut merged_a_then_b = Some(val_a.clone());
+            RouteAuthorityValue::merge_into(
+                &mut merged_a_then_b,
+                val_b.clone(),
+                "auth-b",
+                &key,
+                |_| true,
+            );
+            let mut merged_b_then_a = Some(val_b.clone());
+            RouteAuthorityValue::merge_into(
+                &mut merged_b_then_a,
+                val_a.clone(),
+                "auth-b",
+                &key,
+                |_| true,
+            );
+
+            assert_eq!(
+                merged_a_then_b, merged_b_then_a,
+                "equal-version merge must be total over storage_policy and replica checksum Option"
+            );
+            let winner = merged_a_then_b.clone().unwrap();
+            let loser = if winner == val_a { &val_b } else { &val_a };
+            assert!(RouteAuthorityObservation::repair_request(
+                &key,
+                &winner,
+                &RouteAuthorityObservation::Present(loser.clone()),
+            )
+            .is_some());
         }
     }
 }
