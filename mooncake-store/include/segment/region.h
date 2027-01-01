@@ -48,6 +48,7 @@ struct RegionResourceSpec {
     std::string transport_protocol;
     ClientSessionSharedPtr owner_session;
     std::optional<SegmentLocality> locality;
+    uint64_t mount_generation{0};
 };
 
 inline bool IsFabricEligible(const Segment& segment,

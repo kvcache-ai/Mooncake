@@ -10840,6 +10840,435 @@ TEST_F(MasterServiceHATest, ColdReattachCannotLeaveUnpublishedDurableLineage) {
     if (primary && replayed) EXPECT_EQ(*primary, *replayed);
 }
 
+TEST_F(MasterServiceHATest,
+       SegmentGenerationMonotonicAcrossMountUnmountRemountAndDescriptors) {
+    const std::string cluster_id = "seg_gen_monotonic_oplog";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer::PauseReplicaCleanup(service);
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    std::vector<OpLogEntry> entries;
+    auto read_next_entry = [&](uint64_t batch_id) {
+        OpLogBatchRecord batch;
+        ReadBatchEventually(storage, batch_id, batch);
+        ASSERT_EQ(batch.entries.size(), 1u);
+        entries.push_back(std::move(batch.entries[0]));
+    };
+
+    const std::string endpoint = "10.0.10.1:18001";
+    const Segment seg1 = MakeSegment(endpoint, kDefaultSegmentBase);
+    const UUID client1 = generate_uuid();
+    ASSERT_TRUE(service.MountSegment(seg1, client1).has_value());
+    ASSERT_NO_FATAL_FAILURE(read_next_entry(1));
+    PutObjectOnSegment(service, client1, "gen1_key", seg1.name);
+    ASSERT_NO_FATAL_FAILURE(read_next_entry(2));
+    ASSERT_TRUE(service.UnmountSegment(seg1.id, client1).has_value());
+    ASSERT_NO_FATAL_FAILURE(read_next_entry(3));
+
+    const Segment seg2 =
+        MakeSegment(endpoint, kDefaultSegmentBase + kDefaultSegmentSize);
+    const UUID client2 = generate_uuid();
+    ASSERT_TRUE(service.MountSegment(seg2, client2).has_value());
+    ASSERT_NO_FATAL_FAILURE(read_next_entry(4));
+    PutObjectOnSegment(service, client2, "gen2_key", seg2.name);
+    ASSERT_NO_FATAL_FAILURE(read_next_entry(5));
+
+    ASSERT_EQ(entries[0].op_type, OpType::SEGMENT_MOUNT);
+    SegmentMountOp mount1;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(mount1, entries[0].payload));
+    const uint64_t gen1 = mount1.segment_generation.value_or(0);
+    EXPECT_GT(gen1, 0u);
+
+    ASSERT_EQ(entries[1].op_type, OpType::PUT_END);
+    MetadataPayload put1;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(put1, entries[1].payload));
+    ASSERT_EQ(put1.replicas.size(), 1u);
+    EXPECT_EQ(
+        put1.replicas[0].get_memory_descriptor().segment_generation.value_or(0),
+        gen1);
+
+    ASSERT_EQ(entries[2].op_type, OpType::SEGMENT_UNMOUNT);
+    SegmentUnmountOp unmount1;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(unmount1, entries[2].payload));
+    EXPECT_EQ(unmount1.transport_endpoint, endpoint);
+    EXPECT_EQ(unmount1.segment_generation.value_or(0), gen1);
+
+    ASSERT_EQ(entries[3].op_type, OpType::SEGMENT_MOUNT);
+    SegmentMountOp mount2;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(mount2, entries[3].payload));
+    const uint64_t gen2 = mount2.segment_generation.value_or(0);
+    EXPECT_GT(gen2, gen1);
+
+    ASSERT_EQ(entries[4].op_type, OpType::PUT_END);
+    MetadataPayload put2;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(put2, entries[4].payload));
+    ASSERT_EQ(put2.replicas.size(), 1u);
+    EXPECT_EQ(
+        put2.replicas[0].get_memory_descriptor().segment_generation.value_or(0),
+        gen2);
+}
+
+TEST_F(MasterServiceHATest, ClientOffboardingUnmountRecordsSegmentGeneration) {
+    const std::string cluster_id = "seg_gen_offboarding_unmount";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+
+    const std::string endpoint = "10.0.10.2:18002";
+    const Segment segment = MakeSegment(endpoint, kDefaultSegmentBase);
+    const UUID client_id = generate_uuid();
+    ASSERT_TRUE(service.MountSegment(segment, client_id).has_value());
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord mount_batch;
+    ReadBatchEventually(storage, 1, mount_batch);
+    ASSERT_EQ(mount_batch.entries.size(), 1u);
+    ASSERT_EQ(mount_batch.entries[0].op_type, OpType::SEGMENT_MOUNT);
+    SegmentMountOp mount_op;
+    ASSERT_EQ(
+        struct_pack::errc::ok,
+        struct_pack::deserialize_to(mount_op, mount_batch.entries[0].payload));
+    const uint64_t expected_gen = mount_op.segment_generation.value_or(0);
+    ASSERT_GT(expected_gen, 0u);
+
+    const auto liveness = ClientRecordForTesting(service, client_id);
+    ASSERT_TRUE(liveness);
+    StopClientSessionsForTesting(service);
+    const auto now = ClientLivenessRecord::Clock::now();
+    ASSERT_EQ(liveness->Evaluate(now, std::chrono::seconds::zero(),
+                                 std::chrono::seconds::zero()),
+              ClientLivenessTransition::BECAME_SUSPECTED);
+    ASSERT_EQ(liveness->Evaluate(now, std::chrono::seconds::zero(),
+                                 std::chrono::seconds::zero()),
+              ClientLivenessTransition::BECAME_OFFLINE);
+
+    ClientOffboardingJob job;
+    job.client_id = client_id;
+    job.retired_session = liveness;
+    ASSERT_TRUE(ProcessClientOffboardingForTesting(service, job));
+
+    OpLogBatchRecord unmount_batch;
+    ReadBatchEventually(storage, 2, unmount_batch);
+    ASSERT_EQ(unmount_batch.entries.size(), 1u);
+    ASSERT_EQ(unmount_batch.entries[0].op_type, OpType::SEGMENT_UNMOUNT);
+    SegmentUnmountOp unmount_op;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(unmount_op,
+                                          unmount_batch.entries[0].payload));
+    EXPECT_EQ(unmount_op.transport_endpoint, endpoint);
+    EXPECT_EQ(unmount_op.segment_generation.value_or(0), expected_gen);
+}
+
+TEST_F(MasterServiceHATest,
+       ReMountPreservesSegmentGenerationForMountedAndOrphanSegments) {
+    // Part 1: ReMountSegment on a standby-restored orphan preserves its
+    // generation so restored replicas on Standby remain valid.
+    const std::string cluster_id = "seg_gen_remount_preserve";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+
+    const std::string endpoint = "10.0.10.3:18003";
+    auto orphan_seg = MakeStandbyMemorySegment(endpoint);
+    orphan_seg.segment_generation = 9;
+    auto restored_obj = MakeStandbyObject("orphan_key", endpoint);
+    restored_obj.metadata.replicas[0].id = 11;
+    restored_obj.metadata.replicas[0]
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    restored_obj.metadata.replicas[0]
+        .get_memory_descriptor()
+        .segment_generation = 9;
+
+    auto source = std::make_unique<StandbyMetadataStore>();
+    ASSERT_TRUE(source->PutMetadata(restored_obj.tenant_id, restored_obj.key,
+                                    restored_obj.metadata));
+    BatchOpLogPromotionHandoff handoff;
+    handoff.metadata_store = std::move(source);
+    handoff.segments = {orphan_seg};
+    handoff.applied_cursor = {.batch_id = 3, .last_seq = 3};
+    handoff.max_replica_id = 11;
+    ASSERT_TRUE(service.RestoreFromBatchOpLogPromotion(handoff, 1).has_value());
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    const Segment remounted = MakeSegment(endpoint, kDefaultSegmentBase);
+    const UUID client_id = generate_uuid();
+    ASSERT_TRUE(service.ReMountSegment({remounted}, client_id).has_value());
+
+    OpLogBatchRecord batch1;
+    ReadBatchEventually(storage, 1, batch1);
+    ASSERT_EQ(batch1.entries.size(), 1u);
+    ASSERT_EQ(batch1.entries[0].op_type, OpType::SEGMENT_MOUNT);
+    SegmentMountOp remount_op;
+    ASSERT_EQ(
+        struct_pack::errc::ok,
+        struct_pack::deserialize_to(remount_op, batch1.entries[0].payload));
+    EXPECT_EQ(remount_op.segment_generation.value_or(0), 9u);
+
+    // Newly written objects on the adopted segment must also carry gen=9.
+    PutObjectOnSegment(service, client_id, "post_remount_key", remounted.name);
+    OpLogBatchRecord batch2;
+    ReadBatchEventually(storage, 2, batch2);
+    ASSERT_EQ(batch2.entries.size(), 1u);
+    ASSERT_EQ(batch2.entries[0].op_type, OpType::PUT_END);
+    MetadataPayload post_put;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(post_put, batch2.entries[0].payload));
+    ASSERT_EQ(post_put.replicas.size(), 1u);
+    EXPECT_EQ(post_put.replicas[0]
+                  .get_memory_descriptor()
+                  .segment_generation.value_or(0),
+              9u);
+
+    // Duplicate ReMountSegment for the same already-remounted client is a
+    // clean idempotent no-op.
+    ASSERT_TRUE(service.ReMountSegment({remounted}, client_id).has_value());
+
+    // Part 2: Fast-path ReMountSegment on an already-mounted segment preserves
+    // its existing mount_generation instead of advancing it.
+    const std::string live_endpoint = "10.0.10.31:18031";
+    const Segment live_seg =
+        MakeSegment(live_endpoint, kDefaultSegmentBase + kDefaultSegmentSize);
+    const UUID live_client = generate_uuid();
+    ASSERT_TRUE(service.MountSegment(live_seg, live_client).has_value());
+    OpLogBatchRecord batch3;
+    ReadBatchEventually(storage, 3, batch3);
+    ASSERT_EQ(batch3.entries.size(), 1u);
+    ASSERT_EQ(batch3.entries[0].op_type, OpType::SEGMENT_MOUNT);
+    SegmentMountOp live_mount_op;
+    ASSERT_EQ(
+        struct_pack::errc::ok,
+        struct_pack::deserialize_to(live_mount_op, batch3.entries[0].payload));
+    const uint64_t live_gen = live_mount_op.segment_generation.value_or(0);
+    EXPECT_GT(live_gen, 9u);
+
+    ASSERT_TRUE(service.ReMountSegment({live_seg}, live_client).has_value());
+    OpLogBatchRecord batch4;
+    ReadBatchEventually(storage, 4, batch4);
+    ASSERT_EQ(batch4.entries.size(), 1u);
+    ASSERT_EQ(batch4.entries[0].op_type, OpType::SEGMENT_MOUNT);
+    SegmentMountOp live_remount_op;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(live_remount_op,
+                                          batch4.entries[0].payload));
+    EXPECT_EQ(live_remount_op.segment_generation.value_or(0), live_gen);
+}
+
+TEST_F(MasterServiceHATest,
+       RestoreFromBatchOpLogPromotionDropsStaleGenReplicasOnSameEndpoint) {
+    MasterService service(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+    const std::string ep_a = "10.0.10.4:18004";
+    const std::string ep_b = "10.0.10.5:18005";
+
+    auto seg_a_v2 = MakeStandbyMemorySegment(ep_a);
+    seg_a_v2.segment_generation = 2;
+    auto seg_b_v1 = MakeStandbyMemorySegment(ep_b);
+    seg_b_v1.segment_generation = 1;
+
+    // 1. Stale-only object from ep_a gen=1 at the SAME address as gen=2 object.
+    auto stale_only = MakeStandbyObject("aba_stale_only", ep_a);
+    stale_only.metadata.replicas[0].id = 61;
+    stale_only.metadata.replicas[0]
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    stale_only.metadata.replicas[0].get_memory_descriptor().segment_generation =
+        1;
+
+    // 2. Live object from ep_a gen=2 at the exact same buffer address.
+    auto live_gen2 = MakeStandbyObject("aba_live_gen2", ep_a);
+    live_gen2.metadata.replicas[0].id = 62;
+    live_gen2.metadata.replicas[0]
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    live_gen2.metadata.replicas[0].get_memory_descriptor().segment_generation =
+        2;
+
+    // 3. Mixed object: stale ep_a(gen=1) + live ep_b(gen=1).
+    auto mixed = MakeStandbyObject("aba_mixed", ep_a);
+    mixed.metadata.replicas[0].id = 63;
+    mixed.metadata.replicas[0]
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase + 4096;
+    mixed.metadata.replicas[0].get_memory_descriptor().segment_generation = 1;
+    auto peer = MakeStandbyMemoryReplica(ep_b);
+    peer.id = 64;
+    peer.get_memory_descriptor().buffer_descriptor.buffer_address_ =
+        kDefaultSegmentBase;
+    peer.get_memory_descriptor().segment_generation = 1;
+    mixed.metadata.replicas.push_back(std::move(peer));
+
+    auto source = std::make_unique<StandbyMetadataStore>();
+    ASSERT_TRUE(source->PutMetadata(stale_only.tenant_id, stale_only.key,
+                                    stale_only.metadata));
+    ASSERT_TRUE(source->PutMetadata(live_gen2.tenant_id, live_gen2.key,
+                                    live_gen2.metadata));
+    ASSERT_TRUE(
+        source->PutMetadata(mixed.tenant_id, mixed.key, mixed.metadata));
+
+    BatchOpLogPromotionHandoff handoff;
+    handoff.metadata_store = std::move(source);
+    handoff.segments = {seg_a_v2, seg_b_v1};
+    handoff.applied_cursor = {.batch_id = 10, .last_seq = 10};
+    handoff.max_replica_id = 64;
+
+    // Must succeed without overlapping-memory rejection despite identical addr.
+    ASSERT_TRUE(service.RestoreFromBatchOpLogPromotion(handoff, 1).has_value());
+
+    EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant, "aba_stale_only"),
+              0);
+    auto live_descs =
+        ReplicaDescriptorsForTesting(service, kDefaultTenant, "aba_live_gen2");
+    ASSERT_EQ(live_descs.size(), 1u);
+    EXPECT_EQ(live_descs[0].id, 62u);
+    EXPECT_EQ(
+        live_descs[0].get_memory_descriptor().segment_generation.value_or(0),
+        2u);
+
+    auto mixed_descs =
+        ReplicaDescriptorsForTesting(service, kDefaultTenant, "aba_mixed");
+    ASSERT_EQ(mixed_descs.size(), 1u);
+    EXPECT_EQ(mixed_descs[0].id, 64u);
+    EXPECT_EQ(mixed_descs[0]
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              ep_b);
+
+    // Subsequent ReMountSegment for ep_a must succeed cleanly.
+    ASSERT_TRUE(service
+                    .ReMountSegment({MakeSegment(ep_a, kDefaultSegmentBase)},
+                                    generate_uuid())
+                    .has_value());
+}
+
+TEST_F(MasterServiceHATest, RestoreFromStandbySnapshotLegacyDropsStaleGen) {
+    MasterService service(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+    const std::string ep_a = "10.0.10.6:18006";
+    const std::string ep_b = "10.0.10.7:18007";
+
+    auto seg_a_v2 = MakeStandbyMemorySegment(ep_a);
+    seg_a_v2.segment_generation = 2;
+    auto seg_b_v1 = MakeStandbyMemorySegment(ep_b);
+    seg_b_v1.segment_generation = 1;
+
+    auto stale_only = MakeStandbyObject("legacy_stale_only", ep_a);
+    stale_only.metadata.replicas[0].id = 71;
+    stale_only.metadata.replicas[0]
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    stale_only.metadata.replicas[0].get_memory_descriptor().segment_generation =
+        1;
+
+    auto live_gen2 = MakeStandbyObject("legacy_live_gen2", ep_a);
+    live_gen2.metadata.replicas[0].id = 72;
+    live_gen2.metadata.replicas[0]
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    live_gen2.metadata.replicas[0].get_memory_descriptor().segment_generation =
+        2;
+
+    auto mixed = MakeStandbyObject("legacy_mixed", ep_a);
+    mixed.metadata.replicas[0].id = 73;
+    mixed.metadata.replicas[0]
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase + 4096;
+    mixed.metadata.replicas[0].get_memory_descriptor().segment_generation = 1;
+    auto peer = MakeStandbyMemoryReplica(ep_b);
+    peer.id = 74;
+    peer.get_memory_descriptor().buffer_descriptor.buffer_address_ =
+        kDefaultSegmentBase;
+    peer.get_memory_descriptor().segment_generation = 1;
+    mixed.metadata.replicas.push_back(std::move(peer));
+
+    ASSERT_TRUE(service
+                    .RestoreFromStandbySnapshot({stale_only, live_gen2, mixed},
+                                                10, {seg_a_v2, seg_b_v1})
+                    .has_value());
+
+    EXPECT_EQ(
+        ReplicaCountForTesting(service, kDefaultTenant, "legacy_stale_only"),
+        0);
+    EXPECT_EQ(
+        ReplicaCountForTesting(service, kDefaultTenant, "legacy_live_gen2"), 1);
+    auto mixed_descs =
+        ReplicaDescriptorsForTesting(service, kDefaultTenant, "legacy_mixed");
+    ASSERT_EQ(mixed_descs.size(), 1u);
+    EXPECT_EQ(mixed_descs[0].id, 74u);
+}
+
+TEST_F(MasterServiceHATest,
+       SegmentGenerationMonotonicAcrossFailoverAfterUnmount) {
+    // Even if all segments were unmounted before failover (empty segments
+    // list), seeding next_mount_generation from initial_oplog_sequence_id
+    // guarantees the new Primary issues a strictly greater generation on
+    // remount.
+    const std::string cluster_id = "seg_gen_failover_after_unmount";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService promoted(config);
+    auto* writer = InstallGatedWriter(promoted, backend);
+    ASSERT_NE(nullptr, writer);
+
+    auto empty_store = std::make_unique<StandbyMetadataStore>();
+    BatchOpLogPromotionHandoff handoff;
+    handoff.metadata_store = std::move(empty_store);
+    handoff.segments = {};
+    handoff.applied_cursor = {.batch_id = 5, .last_seq = 5};
+    handoff.max_replica_id = 0;
+    ASSERT_TRUE(
+        promoted.RestoreFromBatchOpLogPromotion(handoff, 1).has_value());
+
+    const std::string endpoint = "10.0.10.8:18008";
+    ASSERT_TRUE(promoted
+                    .MountSegment(MakeSegment(endpoint, kDefaultSegmentBase),
+                                  generate_uuid())
+                    .has_value());
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+    ASSERT_EQ(batch.entries.size(), 1u);
+    ASSERT_EQ(batch.entries[0].op_type, OpType::SEGMENT_MOUNT);
+    SegmentMountOp mount_op;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(mount_op, batch.entries[0].payload));
+    EXPECT_GT(mount_op.segment_generation.value_or(0), 5u);
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

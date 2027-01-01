@@ -60,6 +60,8 @@ class RegionCatalog final {
                      const std::optional<SegmentLocality>& locality);
     bool SetOwnerSession(const UUID& segment_id,
                          ClientSessionSharedPtr session);
+    uint64_t AllocateMountGeneration();
+    void AdvanceMinMountGeneration(uint64_t min_next);
     void Clear();
 
     const MountedRegion* FindPreferredByName(
@@ -74,6 +76,7 @@ class RegionCatalog final {
     Records records_;
     // Never reset by Clear: outstanding transactions may outlive the records.
     uint64_t next_generation_{0};
+    uint64_t next_mount_generation_{1};
 };
 
 }  // namespace mooncake

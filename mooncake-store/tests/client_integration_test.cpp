@@ -170,6 +170,12 @@ struct LegacyMemoryDescriptor {
 };
 YLT_REFL(LegacyMemoryDescriptor, buffer_descriptor);
 
+struct LocalityOnlyMemoryDescriptor {
+    AllocatedBuffer::Descriptor buffer_descriptor;
+    struct_pack::compatible<SegmentLocality, 1> locality;
+};
+YLT_REFL(LocalityOnlyMemoryDescriptor, buffer_descriptor, locality);
+
 struct LegacyReplicaDescriptor {
     ReplicaID id{0};
     std::variant<LegacyMemoryDescriptor, NoFDescriptor, DiskDescriptor,
@@ -179,6 +185,16 @@ struct LegacyReplicaDescriptor {
     ReplicaStatus status;
 };
 YLT_REFL(LegacyReplicaDescriptor, id, descriptor_variant, status);
+
+struct LocalityOnlyReplicaDescriptor {
+    ReplicaID id{0};
+    std::variant<LocalityOnlyMemoryDescriptor, NoFDescriptor, DiskDescriptor,
+                 LocalDiskDescriptor, DistributedFSDescriptor,
+                 SharedKvDescriptor>
+        descriptor_variant;
+    ReplicaStatus status;
+};
+YLT_REFL(LocalityOnlyReplicaDescriptor, id, descriptor_variant, status);
 
 TEST(HcaAffinityTest, ReadLocalityIsCompatibleInsideReplicaVariant) {
     Replica::Descriptor replica;
@@ -201,6 +217,57 @@ TEST(HcaAffinityTest, ReadLocalityIsCompatibleInsideReplicaVariant) {
         struct_pack::serialize(*old_reader));
     ASSERT_TRUE(new_reader);
     EXPECT_FALSE(new_reader->get_memory_descriptor().locality);
+}
+
+TEST(HcaAffinityTest, SegmentGenerationIsCompatibleInsideReplicaVariant) {
+    EXPECT_EQ(struct_pack::get_type_code<MemoryDescriptor>(),
+              struct_pack::get_type_code<LegacyMemoryDescriptor>());
+    EXPECT_EQ(struct_pack::get_type_code<MemoryDescriptor>(),
+              struct_pack::get_type_code<LocalityOnlyMemoryDescriptor>());
+    EXPECT_EQ(struct_pack::get_type_code<Replica::Descriptor>(),
+              struct_pack::get_type_code<LegacyReplicaDescriptor>());
+    EXPECT_EQ(struct_pack::get_type_code<Replica::Descriptor>(),
+              struct_pack::get_type_code<LocalityOnlyReplicaDescriptor>());
+
+    Replica::Descriptor replica;
+    replica.id = 17;
+    replica.status = ReplicaStatus::COMPLETE;
+    MemoryDescriptor memory;
+    memory.buffer_descriptor = {4096, 0x400000000, "tcp", "10.0.0.1:18000"};
+    memory.locality = SegmentLocality{3, {"mlx5_1"}};
+    memory.segment_generation = 42;
+    replica.descriptor_variant = memory;
+
+    const auto bytes = struct_pack::serialize(replica);
+    auto current = struct_pack::deserialize<Replica::Descriptor>(bytes);
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->get_memory_descriptor().locality, memory.locality);
+    EXPECT_EQ(current->get_memory_descriptor().segment_generation.value_or(0),
+              42u);
+
+    auto v1_reader =
+        struct_pack::deserialize<LocalityOnlyReplicaDescriptor>(bytes);
+    ASSERT_TRUE(v1_reader);
+    const auto& v1_mem =
+        std::get<LocalityOnlyMemoryDescriptor>(v1_reader->descriptor_variant);
+    EXPECT_EQ(v1_mem.buffer_descriptor.transport_endpoint_, "10.0.0.1:18000");
+    EXPECT_EQ(v1_mem.locality, memory.locality);
+
+    auto upgraded = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(*v1_reader));
+    ASSERT_TRUE(upgraded);
+    EXPECT_EQ(upgraded->get_memory_descriptor().locality, memory.locality);
+    EXPECT_FALSE(upgraded->get_memory_descriptor().segment_generation);
+    EXPECT_EQ(upgraded->get_memory_descriptor().segment_generation.value_or(0),
+              0u);
+
+    auto legacy_reader =
+        struct_pack::deserialize<LegacyReplicaDescriptor>(bytes);
+    ASSERT_TRUE(legacy_reader);
+    EXPECT_EQ(
+        std::get<LegacyMemoryDescriptor>(legacy_reader->descriptor_variant)
+            .buffer_descriptor.transport_endpoint_,
+        "10.0.0.1:18000");
 }
 
 struct LegacySegment {

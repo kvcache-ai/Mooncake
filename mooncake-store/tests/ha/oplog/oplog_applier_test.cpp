@@ -20,6 +20,7 @@
 #include "ha/oplog/oplog_types.h"
 #include "ha/standby_metadata_store.h"
 #include "ha/snapshot/batch_oplog/codec.h"
+#include "ha_metric_manager.h"
 #include "types.h"
 #include "weight_management.h"
 #include "weight_metadata_store.h"
@@ -1395,20 +1396,28 @@ std::string MakeSegmentMountPayload(const std::string& segment_name,
                                     const std::string& transport_endpoint,
                                     uint64_t capacity = 1024,
                                     bool is_memory = true,
-                                    const std::string& file_path = "") {
+                                    const std::string& file_path = "",
+                                    uint64_t segment_generation = 0) {
     SegmentMountOp op;
     op.segment_name = segment_name;
     op.transport_endpoint = transport_endpoint;
     op.capacity = capacity;
     op.is_memory_segment = is_memory;
     op.file_path = file_path;
+    if (segment_generation != 0) {
+        op.segment_generation = segment_generation;
+    }
     auto result = struct_pack::serialize(op);
     return std::string(result.begin(), result.end());
 }
 
-std::string MakeSegmentUnmountPayload(const std::string& transport_endpoint) {
+std::string MakeSegmentUnmountPayload(const std::string& transport_endpoint,
+                                      uint64_t segment_generation = 0) {
     SegmentUnmountOp op;
     op.transport_endpoint = transport_endpoint;
+    if (segment_generation != 0) {
+        op.segment_generation = segment_generation;
+    }
     auto result = struct_pack::serialize(op);
     return std::string(result.begin(), result.end());
 }
@@ -1417,15 +1426,45 @@ std::string MakeSegmentUpdatePayload(const std::string& segment_name,
                                      const std::string& transport_endpoint,
                                      uint64_t capacity = 2048,
                                      bool is_memory = true,
-                                     const std::string& file_path = "") {
+                                     const std::string& file_path = "",
+                                     uint64_t segment_generation = 0) {
     SegmentUpdateOp op;
     op.segment_name = segment_name;
     op.transport_endpoint = transport_endpoint;
     op.capacity = capacity;
     op.is_memory_segment = is_memory;
     op.file_path = file_path;
+    if (segment_generation != 0) {
+        op.segment_generation = segment_generation;
+    }
     auto result = struct_pack::serialize(op);
     return std::string(result.begin(), result.end());
+}
+
+Replica::Descriptor MakeMemoryReplicaDescriptor(ReplicaID id,
+                                                const std::string& endpoint,
+                                                uintptr_t addr, uint64_t size,
+                                                uint64_t segment_generation) {
+    Replica::Descriptor desc;
+    desc.id = id;
+    desc.status = ReplicaStatus::COMPLETE;
+    MemoryDescriptor mem;
+    mem.buffer_descriptor = {size, addr, "tcp", endpoint};
+    if (segment_generation != 0) {
+        mem.segment_generation = segment_generation;
+    }
+    desc.descriptor_variant = std::move(mem);
+    return desc;
+}
+
+std::string MakeMemoryPutEndPayload(std::vector<Replica::Descriptor> replicas,
+                                    uint64_t size = 1024) {
+    MetadataPayload payload;
+    payload.client_id = {1, 2};
+    payload.size = size;
+    payload.replicas = std::move(replicas);
+    auto bytes = struct_pack::serialize(payload);
+    return std::string(bytes.begin(), bytes.end());
 }
 
 TEST_F(OpLogApplierTest, TestApplySegmentMount) {
@@ -1549,6 +1588,168 @@ TEST_F(OpLogApplierTest, TestApplySegmentOperations_Mixed) {
     auto info3 = registry.GetSegment("192.168.1.3:12345");
     ASSERT_TRUE(info3.has_value());
     EXPECT_EQ(8192u, info3->capacity);
+}
+
+TEST_F(OpLogApplierTest, PutEndAfterSegmentUnmountDropsStaleReplica) {
+    const std::string ep = "10.0.0.1:12001";
+    const auto dropped_before =
+        HAMetricManager::instance().get_oplog_dropped_put_end_total();
+
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        1, OpType::SEGMENT_MOUNT, ep,
+        MakeSegmentMountPayload("seg1", ep, 4096, true, "", /*gen=*/1))));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(2, OpType::SEGMENT_UNMOUNT, ep,
+                  MakeSegmentUnmountPayload(ep, /*gen=*/1))));
+
+    // Reordered PUT_END referencing the already-unmounted generation 1.
+    const std::string late_payload = MakeMemoryPutEndPayload(
+        {MakeMemoryReplicaDescriptor(101, ep, 0x100000000, 1024, /*gen=*/1)});
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(3, OpType::PUT_END, "stale_key", late_payload)));
+
+    EXPECT_FALSE(mock_metadata_store_->Exists("default", "stale_key"));
+    EXPECT_EQ(HAMetricManager::instance().get_oplog_dropped_put_end_total(),
+              dropped_before + 1);
+}
+
+TEST_F(OpLogApplierTest, PutEndAfterSegmentUnmountPreservesLivePeerReplica) {
+    const std::string ep_a = "10.0.0.1:12002";
+    const std::string ep_b = "10.0.0.2:12002";
+
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        1, OpType::SEGMENT_MOUNT, ep_a,
+        MakeSegmentMountPayload("seg_a", ep_a, 4096, true, "", /*gen=*/1))));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        2, OpType::SEGMENT_MOUNT, ep_b,
+        MakeSegmentMountPayload("seg_b", ep_b, 4096, true, "", /*gen=*/2))));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(3, OpType::SEGMENT_UNMOUNT, ep_a,
+                  MakeSegmentUnmountPayload(ep_a, /*gen=*/1))));
+
+    // Reordered multi-replica PUT_END: ep_a(gen=1) is stale, ep_b(gen=2) live.
+    const std::string mixed_payload = MakeMemoryPutEndPayload({
+        MakeMemoryReplicaDescriptor(201, ep_a, 0x100000000, 1024, /*gen=*/1),
+        MakeMemoryReplicaDescriptor(202, ep_b, 0x200000000, 1024, /*gen=*/2),
+    });
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(4, OpType::PUT_END, "mixed_key", mixed_payload)));
+
+    auto stored = mock_metadata_store_->GetMetadata("default", "mixed_key");
+    ASSERT_TRUE(stored.has_value());
+    ASSERT_EQ(1u, stored->replicas.size());
+    EXPECT_EQ(202u, stored->replicas[0].id);
+    EXPECT_EQ(ep_b, stored->replicas[0]
+                        .get_memory_descriptor()
+                        .buffer_descriptor.transport_endpoint_);
+    EXPECT_EQ(
+        2u,
+        stored->replicas[0].get_memory_descriptor().segment_generation.value_or(
+            0));
+}
+
+TEST_F(OpLogApplierTest,
+       PutEndReorderedAfterUnmountRemountDropsOldGenKeepsNewGen) {
+    const std::string ep = "10.0.0.1:12003";
+
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        1, OpType::SEGMENT_MOUNT, ep,
+        MakeSegmentMountPayload("seg_ep", ep, 4096, true, "", /*gen=*/1))));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(2, OpType::SEGMENT_UNMOUNT, ep,
+                  MakeSegmentUnmountPayload(ep, /*gen=*/1))));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        3, OpType::SEGMENT_MOUNT, ep,
+        MakeSegmentMountPayload("seg_ep", ep, 4096, true, "", /*gen=*/2))));
+
+    // Late PUT_END from generation 1 must be dropped despite ep being mounted.
+    const std::string old_payload = MakeMemoryPutEndPayload(
+        {MakeMemoryReplicaDescriptor(301, ep, 0x100000000, 1024, /*gen=*/1)});
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(4, OpType::PUT_END, "old_gen_key", old_payload)));
+    EXPECT_FALSE(mock_metadata_store_->Exists("default", "old_gen_key"));
+
+    // Valid PUT_END from generation 2 must be retained.
+    const std::string new_payload = MakeMemoryPutEndPayload(
+        {MakeMemoryReplicaDescriptor(302, ep, 0x100000000, 1024, /*gen=*/2)});
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(5, OpType::PUT_END, "new_gen_key", new_payload)));
+    auto stored = mock_metadata_store_->GetMetadata("default", "new_gen_key");
+    ASSERT_TRUE(stored.has_value());
+    ASSERT_EQ(1u, stored->replicas.size());
+    EXPECT_EQ(302u, stored->replicas[0].id);
+    EXPECT_EQ(
+        2u,
+        stored->replicas[0].get_memory_descriptor().segment_generation.value_or(
+            0));
+}
+
+TEST_F(OpLogApplierTest, PutEndBeforeSegmentMountSameGenIsNotDropped) {
+    const std::string ep = "10.0.0.1:12004";
+
+    // PUT_END(gen=1) legitimately races ahead of SEGMENT_MOUNT(gen=1).
+    const std::string early_payload = MakeMemoryPutEndPayload(
+        {MakeMemoryReplicaDescriptor(401, ep, 0x100000000, 1024, /*gen=*/1)});
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(1, OpType::PUT_END, "early_key", early_payload)));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        2, OpType::SEGMENT_MOUNT, ep,
+        MakeSegmentMountPayload("seg_early", ep, 4096, true, "", /*gen=*/1))));
+
+    auto stored = mock_metadata_store_->GetMetadata("default", "early_key");
+    ASSERT_TRUE(stored.has_value());
+    ASSERT_EQ(1u, stored->replicas.size());
+    EXPECT_EQ(401u, stored->replicas[0].id);
+}
+
+TEST_F(OpLogApplierTest,
+       SegmentMountUnmountOutOfOrderDoesNotResurrectOrEraseNewerGen) {
+    const std::string ep = "10.0.0.1:12005";
+
+    // UNMOUNT(gen=1) before delayed MOUNT(gen=1): must not resurrect gen=1.
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(1, OpType::SEGMENT_UNMOUNT, ep,
+                  MakeSegmentUnmountPayload(ep, /*gen=*/1))));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        2, OpType::SEGMENT_MOUNT, ep,
+        MakeSegmentMountPayload("seg1", ep, 4096, true, "", /*gen=*/1))));
+    EXPECT_FALSE(applier_->GetSegmentRegistry().HasSegment(ep));
+
+    // MOUNT(gen=2) before delayed UNMOUNT(gen=1): must not erase gen=2.
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        3, OpType::SEGMENT_MOUNT, ep,
+        MakeSegmentMountPayload("seg2", ep, 8192, true, "", /*gen=*/2))));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(4, OpType::SEGMENT_UNMOUNT, ep,
+                  MakeSegmentUnmountPayload(ep, /*gen=*/1))));
+
+    auto active = applier_->GetSegmentRegistry().GetSegment(ep);
+    ASSERT_TRUE(active.has_value());
+    EXPECT_EQ(2u, active->segment_generation.value_or(0));
+    EXPECT_EQ(8192u, active->capacity);
+}
+
+TEST_F(OpLogApplierTest, LegacyZeroGenerationRemainsCompatible) {
+    const std::string ep = "10.0.0.1:12006";
+
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        1, OpType::SEGMENT_MOUNT, ep,
+        MakeSegmentMountPayload("legacy_seg", ep, 4096, true, "", /*gen=*/0))));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(2, OpType::SEGMENT_UNMOUNT, ep,
+                  MakeSegmentUnmountPayload(ep, /*gen=*/0))));
+
+    // Legacy PUT_END with segment_generation == 0 is not rejected by generation
+    // checks (keeps pre-change behavior for old OpLog records).
+    const std::string legacy_payload = MakeMemoryPutEndPayload(
+        {MakeMemoryReplicaDescriptor(501, ep, 0x100000000, 1024, /*gen=*/0)});
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(3, OpType::PUT_END, "legacy_key", legacy_payload)));
+
+    auto stored = mock_metadata_store_->GetMetadata("default", "legacy_key");
+    ASSERT_TRUE(stored.has_value());
+    ASSERT_EQ(1u, stored->replicas.size());
+    EXPECT_EQ(501u, stored->replicas[0].id);
 }
 
 WeightLineageMetadata MakeWeightLineage() {

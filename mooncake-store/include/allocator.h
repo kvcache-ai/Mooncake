@@ -77,11 +77,13 @@ struct AllocatedBufferTestPeer;
 class SegmentLifetime {
    public:
     SegmentLifetime() noexcept = default;
-    explicit SegmentLifetime(ClientSessionSharedPtr session);
+    explicit SegmentLifetime(ClientSessionSharedPtr session,
+                             uint64_t segment_generation = 0);
     // A segment incarnation with no owning session yet, such as a
     // standby-restored segment awaiting remount. Replicas bound to it stay
     // valid until replaced or released, and serve reads only while `serving`.
-    static SegmentLifetime Standby(bool serving);
+    static SegmentLifetime Standby(bool serving,
+                                   uint64_t segment_generation = 0);
 
     void SetServing(bool serving) noexcept;
 
@@ -89,6 +91,7 @@ class SegmentLifetime {
     // SUSPECTED sessions retain valid resources for recovery.
     [[nodiscard]] bool isValid() const noexcept;
     [[nodiscard]] bool isServing() const noexcept;
+    [[nodiscard]] uint64_t segment_generation() const noexcept;
 
    private:
     friend class AllocatedBuffer;
@@ -159,6 +162,10 @@ class AllocatedBuffer {
         std::optional<SegmentLocality>* locality = nullptr) const;
 
     [[nodiscard]] std::string getSegmentName() const noexcept;
+
+    [[nodiscard]] uint64_t getSegmentGeneration() const noexcept {
+        return segment_lifetime_.segment_generation();
+    }
 
     // The endpoint a reader transfers from, as get_descriptor() reports it.
     [[nodiscard]] std::string getTransportEndpoint(

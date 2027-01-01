@@ -2553,6 +2553,7 @@ class MasterService {
         Segment segment;
         std::shared_ptr<BufferAllocatorBase> old_allocator;
         bool expects_orphan = false;
+        uint64_t inherited_mount_generation{0};
         std::vector<ReplicaTarget> targets;
         std::vector<AllocatedBuffer::Descriptor> descriptors;
         // Declared before `buffers` so unwinding destroys buffers (returning
@@ -2574,14 +2575,16 @@ class MasterService {
     tl::expected<RemountPrepareStatus, ErrorCode> PrepareRemountPlans(
         const std::vector<Segment>& segments, const UUID& client_id,
         ClientSessionRegistry::Registration& remount,
-        std::vector<RemountSegmentPlan>& plans);
+        std::vector<RemountSegmentPlan>& plans,
+        std::vector<uint64_t>* mounted_generations = nullptr);
     // Phase 3 of ReMountSegment under exclusive master_state_mutex_: returns
     // true once committed, or false if concurrent state changes require a
     // retry from Phase 1.
     tl::expected<bool, ErrorCode> CommitRemountPlans(
         const std::vector<Segment>& segments,
         ClientSessionRegistry::Registration& remount,
-        std::vector<RemountSegmentPlan>& plans);
+        std::vector<RemountSegmentPlan>& plans,
+        std::vector<uint64_t>* mounted_generations = nullptr);
 
     bool TryGetReadableReplicaDescriptor(const Replica& replica,
                                          Replica::Descriptor& descriptor) const;

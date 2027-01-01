@@ -1,5 +1,8 @@
 #include "segment/catalog.h"
 
+#include <algorithm>
+#include <limits>
+
 namespace mooncake {
 
 const MountedRegion* RegionCatalog::Find(const UUID& segment_id) const {
@@ -44,6 +47,21 @@ bool RegionCatalog::SetOwnerSession(const UUID& segment_id,
     return records_.modify(it, [&session](MountedRegion& r) noexcept {
         r.owner_session = std::move(session);
     });
+}
+
+uint64_t RegionCatalog::AllocateMountGeneration() {
+    const uint64_t generation = next_mount_generation_;
+    if (next_mount_generation_ < std::numeric_limits<uint64_t>::max()) {
+        ++next_mount_generation_;
+    }
+    return generation == 0 ? 1 : generation;
+}
+
+void RegionCatalog::AdvanceMinMountGeneration(uint64_t min_next) {
+    next_mount_generation_ = std::max(next_mount_generation_, min_next);
+    if (next_mount_generation_ == 0) {
+        next_mount_generation_ = 1;
+    }
 }
 
 void RegionCatalog::Clear() { records_.clear(); }

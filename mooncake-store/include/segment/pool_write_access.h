@@ -25,6 +25,7 @@ class SegmentPool::WriteAccess final {
         const Segment* segment = nullptr;
         std::shared_ptr<BufferAllocatorBase> prebuilt_allocator;
         std::vector<std::unique_ptr<AllocatedBuffer>>* buffers = nullptr;
+        uint64_t inherited_mount_generation{0};
     };
 
     WriteAccess(AccessKey, SegmentPool& segment_pool);
@@ -40,6 +41,9 @@ class SegmentPool::WriteAccess final {
     ErrorCode ApplyRemountSegments(const std::vector<RemountSegmentSpec>& specs,
                                    const ClientSessionSharedPtr& owner_session);
     void BindClientSession(const ClientSessionSharedPtr& owner_session);
+    void AdvanceMinMountGeneration(uint64_t min_next) {
+        catalog_.AdvanceMinMountGeneration(min_next);
+    }
 
     ErrorCode MountNoFSegment(const NoFSegment& segment, const UUID& client_id);
     ErrorCode ReMountNoFSegments(const std::vector<NoFSegment>& segments,

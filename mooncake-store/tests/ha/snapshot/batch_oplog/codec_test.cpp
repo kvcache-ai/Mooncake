@@ -36,6 +36,16 @@ struct LegacyBatchOpLogSnapshotObjectChunk {
     YLT_REFL(LegacyBatchOpLogSnapshotObjectChunk, chunk_index, objects);
 };
 
+struct LegacyStandbySegmentInfo {
+    std::string segment_name;
+    std::string transport_endpoint;
+    uint64_t capacity{0};
+    bool is_memory_segment{false};
+    std::string file_path;
+    YLT_REFL(LegacyStandbySegmentInfo, segment_name, transport_endpoint,
+             capacity, is_memory_segment, file_path);
+};
+
 }  // namespace
 
 TEST(BatchOpLogSnapshotCodecTest, SegmentsRoundTrip) {
@@ -56,6 +66,38 @@ TEST(BatchOpLogSnapshotCodecTest, SegmentsRoundTrip) {
     EXPECT_EQ("127.0.0.1:12345", decoded->front().transport_endpoint);
     EXPECT_EQ(4096u, decoded->front().capacity);
     EXPECT_TRUE(decoded->front().is_memory_segment);
+    EXPECT_EQ(0u, decoded->front().segment_generation.value_or(0));
+}
+
+TEST(BatchOpLogSnapshotCodecTest, SegmentsPreserveGenerationAndDecodeLegacy) {
+    StandbySegmentInfo seg;
+    seg.segment_name = "segment-gen";
+    seg.transport_endpoint = "127.0.0.1:19999";
+    seg.capacity = 8192;
+    seg.is_memory_segment = true;
+    seg.segment_generation = 7;
+
+    auto decoded = DecodeBatchOpLogSnapshotSegments(
+        EncodeBatchOpLogSnapshotSegments({seg}));
+    ASSERT_TRUE(decoded) << decoded.error();
+    ASSERT_EQ(1u, decoded->size());
+    EXPECT_EQ(7u, decoded->front().segment_generation.value_or(0));
+
+    std::vector<LegacyStandbySegmentInfo> legacy{{
+        .segment_name = "legacy-seg",
+        .transport_endpoint = "127.0.0.1:18888",
+        .capacity = 4096,
+        .is_memory_segment = true,
+        .file_path = "",
+    }};
+    auto legacy_raw = struct_pack::serialize<std::vector<uint8_t>>(legacy);
+    auto decoded_legacy = DecodeBatchOpLogSnapshotSegments(legacy_raw);
+    ASSERT_TRUE(decoded_legacy) << decoded_legacy.error();
+    ASSERT_EQ(1u, decoded_legacy->size());
+    EXPECT_EQ("legacy-seg", decoded_legacy->front().segment_name);
+    EXPECT_EQ("127.0.0.1:18888", decoded_legacy->front().transport_endpoint);
+    EXPECT_FALSE(decoded_legacy->front().segment_generation.has_value());
+    EXPECT_EQ(0u, decoded_legacy->front().segment_generation.value_or(0));
 }
 
 TEST(BatchOpLogSnapshotCodecTest, ObjectChunkRoundTripsAndChecksEnvelope) {

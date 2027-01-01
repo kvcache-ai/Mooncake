@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <ylt/struct_pack/compatible.hpp>
+
 #include "replica.h"
 #include "types.h"
 #include "weight_metadata_store.h"
@@ -65,9 +67,10 @@ struct StandbySegmentInfo {
     uint64_t capacity{0};
     bool is_memory_segment{false};
     std::string file_path;  // empty for memory segments
+    struct_pack::compatible<uint64_t, 1> segment_generation;
 
     YLT_REFL(StandbySegmentInfo, segment_name, transport_endpoint, capacity,
-             is_memory_segment, file_path);
+             is_memory_segment, file_path, segment_generation);
 };
 
 /**
@@ -151,7 +154,8 @@ class StandbySegmentRegistry {
 
     // Segment lifecycle events
     void OnSegmentMount(const StandbySegmentInfo& info);
-    void OnSegmentUnmount(const std::string& transport_endpoint);
+    void OnSegmentUnmount(const std::string& transport_endpoint,
+                          uint64_t segment_generation = 0);
     void OnSegmentUpdate(const StandbySegmentInfo& info);
 
     // Queries
@@ -159,11 +163,15 @@ class StandbySegmentRegistry {
     std::optional<StandbySegmentInfo> GetSegment(
         const std::string& transport_endpoint) const;
     std::vector<StandbySegmentInfo> GetAllSegments() const;
+    bool IsReplicaGenerationStale(const std::string& endpoint_or_name,
+                                  uint64_t replica_generation) const;
     void Clear();
 
    private:
     mutable std::shared_mutex mutex_;
     std::unordered_map<std::string, StandbySegmentInfo> segments_by_endpoint_;
+    std::unordered_map<std::string, uint64_t> unmounted_generation_by_endpoint_;
+    std::unordered_map<std::string, std::string> endpoint_by_segment_name_;
 };
 
 /**

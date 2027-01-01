@@ -1,6 +1,7 @@
 #include "segment/pool_write_access.h"
 
 #include <algorithm>
+#include <limits>
 
 #include "master_metric_manager.h"
 #include "segment/pool.h"
@@ -19,7 +20,8 @@ RegionKind ClassifyRegion(const Segment& segment) {
 }
 
 RegionResourceSpec MakeResourceSpec(
-    const Segment& segment, ClientSessionSharedPtr owner_session = nullptr) {
+    const Segment& segment, ClientSessionSharedPtr owner_session = nullptr,
+    uint64_t mount_generation = 0) {
     return RegionResourceSpec{segment.id,
                               segment.name,
                               segment.base,
@@ -27,7 +29,8 @@ RegionResourceSpec MakeResourceSpec(
                               segment.te_endpoint,
                               segment.protocol,
                               std::move(owner_session),
-                              segment.locality};
+                              segment.locality,
+                              mount_generation};
 }
 
 bool LocalityConflict(const std::optional<SegmentLocality>& existing,
@@ -164,8 +167,17 @@ ErrorCode SegmentPool::WriteAccess::AdoptSegment(
             return err;
         }
     }
+    if (mounted.mount_generation == 0) {
+        mounted.mount_generation = catalog_.AllocateMountGeneration();
+    } else {
+        catalog_.AdvanceMinMountGeneration(
+            mounted.mount_generation < std::numeric_limits<uint64_t>::max()
+                ? mounted.mount_generation + 1
+                : std::numeric_limits<uint64_t>::max());
+    }
     auto resource =
-        driver->Adopt(MakeResourceSpec(mounted.segment, mounted.owner_session),
+        driver->Adopt(MakeResourceSpec(mounted.segment, mounted.owner_session,
+                                       mounted.mount_generation),
                       std::move(allocator));
     if (!resource) {
         return resource.error();
@@ -244,13 +256,15 @@ ErrorCode SegmentPool::WriteAccess::MountSegment(
     if (err != ErrorCode::OK) {
         return err;
     }
-    auto resource = driver->Open(MakeResourceSpec(segment, owner_session));
+    const uint64_t mount_generation = catalog_.AllocateMountGeneration();
+    auto resource = driver->Open(
+        MakeResourceSpec(segment, owner_session, mount_generation));
     if (!resource) {
         return resource.error();
     }
     MountedRegion mounted{
         segment, owner_session->ClientId(), SegmentStatus::OK, kind,
-        0,       std::move(owner_session)};
+        0,       std::move(owner_session),  mount_generation};
     return PublishNewRegion(mounted, **resource,
                             /*account_capacity_metrics=*/true);
 }
@@ -319,6 +333,7 @@ ErrorCode SegmentPool::WriteAccess::ApplyRemountSegments(
                                   ClassifyRegion(segment),
                                   0,
                                   owner_session};
+            mounted.mount_generation = spec.inherited_mount_generation;
             err =
                 AdoptSegment(std::move(mounted), spec.prebuilt_allocator, true);
         } else {

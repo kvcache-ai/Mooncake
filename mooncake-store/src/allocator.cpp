@@ -34,24 +34,31 @@ struct SegmentLifetime::State {
     static constexpr uint8_t kValid = 1u << 0;
     static constexpr uint8_t kServing = 1u << 1;
 
-    explicit State(ClientSessionSharedPtr owner, bool initially_serving = true)
+    explicit State(ClientSessionSharedPtr owner, bool initially_serving,
+                   uint64_t segment_generation)
         : flags(static_cast<uint8_t>(kValid |
                                      (initially_serving ? kServing : 0u))),
-          session(std::move(owner)) {}
+          session(std::move(owner)),
+          segment_generation(segment_generation) {}
 
     std::atomic<uint8_t> flags;
     // Retained directly by State and immutable from construction, so serving
     // and affiliation checks need neither an atomic shared_ptr load nor a
     // reference-count increment.
     const ClientSessionSharedPtr session;
+    const uint64_t segment_generation;
 };
 
-SegmentLifetime::SegmentLifetime(ClientSessionSharedPtr session)
-    : state_(std::make_shared<State>(std::move(session))) {}
+SegmentLifetime::SegmentLifetime(ClientSessionSharedPtr session,
+                                 uint64_t segment_generation)
+    : state_(std::make_shared<State>(std::move(session), true,
+                                     segment_generation)) {}
 
-SegmentLifetime SegmentLifetime::Standby(bool serving) {
+SegmentLifetime SegmentLifetime::Standby(bool serving,
+                                         uint64_t segment_generation) {
     SegmentLifetime lifetime;
-    lifetime.state_ = std::make_shared<State>(nullptr, serving);
+    lifetime.state_ =
+        std::make_shared<State>(nullptr, serving, segment_generation);
     return lifetime;
 }
 
@@ -80,6 +87,10 @@ bool SegmentLifetime::isServing() const noexcept {
     return (state_->flags.load(std::memory_order_acquire) & kValidAndServing) ==
                kValidAndServing &&
            (!state_->session || state_->session->IsServing());
+}
+
+uint64_t SegmentLifetime::segment_generation() const noexcept {
+    return state_ ? state_->segment_generation : 0;
 }
 
 const ClientSessionSharedPtr& SegmentLifetime::getClientSession()

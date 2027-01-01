@@ -64,12 +64,16 @@ namespace mooncake {
 namespace {
 
 tl::expected<OpLogEntry, ErrorCode> BuildSegmentMountOpLogEntry(
-    const Segment& segment, const std::string& key) {
+    const Segment& segment, const std::string& key,
+    uint64_t segment_generation = 0) {
     SegmentMountOp op;
     op.segment_name = segment.name;
     op.transport_endpoint = segment.te_endpoint;
     op.capacity = segment.size;
     op.is_memory_segment = true;
+    if (segment_generation != 0) {
+        op.segment_generation = segment_generation;
+    }
     auto bytes = struct_pack::serialize(op);
     OpLogEntry entry;
     entry.op_type = OpType::SEGMENT_MOUNT;
@@ -1644,19 +1648,19 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
     // Reject writer backpressure before installing a segment. Otherwise the
     // primary can report success for a mount that standby replay never sees.
     std::optional<HaJournal::Reservation> reservation;
-    std::optional<OpLogEntry> entry;
     if (ha_journal_.IsActive()) {
         // A reservation guarantees capacity, not entry validity. Validate the
-        // exact record before installing state that an idempotent retry skips.
+        // exact record shape (including the fixed-width non-zero generation)
+        // before installing state that an idempotent retry skips.
         auto prepared =
-            BuildSegmentMountOpLogEntry(segment, segment.te_endpoint);
+            BuildSegmentMountOpLogEntry(segment, segment.te_endpoint, 1);
         if (!prepared) return tl::make_unexpected(prepared.error());
-        entry.emplace(std::move(*prepared));
         auto reserved = ReserveBatchOpLogSlot();
         if (!reserved) return tl::make_unexpected(reserved.error());
         reservation.emplace(std::move(reserved.value()));
     }
     ErrorCode mount_result = ErrorCode::INTERNAL_ERROR;
+    uint64_t mounted_generation = 0;
     {
         auto registration = client_sessions_.BeginRegistration(client_id);
         if (!registration) {
@@ -1672,6 +1676,12 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
                       << segment.name;
             mount_result =
                 segment_access.MountSegment(segment, registration->Session());
+            if (mount_result == ErrorCode::OK) {
+                if (const auto* mounted =
+                        segment_access.Catalog().Find(segment.id)) {
+                    mounted_generation = mounted->mount_generation;
+                }
+            }
         }
         if (mount_result != ErrorCode::OK &&
             mount_result != ErrorCode::SEGMENT_ALREADY_EXISTS) {
@@ -1684,8 +1694,11 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
     }
 
     if (mount_result == ErrorCode::OK && reservation) {
-        auto persisted = PersistSegmentOpForHA("MountSegment",
-                                               std::move(*reservation), *entry);
+        auto prepared = BuildSegmentMountOpLogEntry(
+            segment, segment.te_endpoint, mounted_generation);
+        if (!prepared) return tl::make_unexpected(prepared.error());
+        auto persisted = PersistSegmentOpForHA(
+            "MountSegment", std::move(*reservation), *prepared);
         if (!persisted) return persisted;
     }
     if (mount_result == ErrorCode::OK) {
@@ -1756,7 +1769,8 @@ tl::expected<MasterService::RemountPrepareStatus, ErrorCode>
 MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
                                    const UUID& client_id,
                                    ClientSessionRegistry::Registration& remount,
-                                   std::vector<RemountSegmentPlan>& plans) {
+                                   std::vector<RemountSegmentPlan>& plans,
+                                   std::vector<uint64_t>* mounted_generations) {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     std::unordered_map<const OrphanedSegment*, std::vector<size_t>>
         orphan_groups;
@@ -1802,6 +1816,8 @@ MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
                         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
                 }
                 plan.expects_orphan = true;
+                plan.inherited_mount_generation =
+                    orphan->info.segment_generation.value_or(0);
                 orphan_groups[orphan].push_back(i);
             }
             plans.push_back(std::move(plan));
@@ -1813,12 +1829,21 @@ MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
             std::vector<SegmentPool::WriteAccess::RemountSegmentSpec> specs;
             specs.reserve(segments.size());
             for (const auto& segment : segments) {
-                specs.push_back({&segment, nullptr, nullptr});
+                specs.push_back({&segment, nullptr, nullptr, 0});
             }
             auto err =
                 segment_access.ApplyRemountSegments(specs, remount.Session());
             if (err != ErrorCode::OK) {
                 return tl::make_unexpected(err);
+            }
+            if (mounted_generations != nullptr) {
+                mounted_generations->assign(segments.size(), 0);
+                for (size_t i = 0; i < segments.size(); ++i) {
+                    if (const auto* mounted =
+                            segment_access.Catalog().Find(segments[i].id)) {
+                        (*mounted_generations)[i] = mounted->mount_generation;
+                    }
+                }
             }
             remount.Commit();
             return RemountPrepareStatus::kCommittedFastPath;
@@ -1886,7 +1911,8 @@ MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
 tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
     const std::vector<Segment>& segments,
     ClientSessionRegistry::Registration& remount,
-    std::vector<RemountSegmentPlan>& plans) {
+    std::vector<RemountSegmentPlan>& plans,
+    std::vector<uint64_t>* mounted_generations) {
     std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     // BeginRemount holds a shared lifecycle lock (excluding Restore/Reset) and
     // an exclusive client operation lock, so orphans can only be removed via
@@ -1907,13 +1933,23 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
                 plans[i].old_allocator) {
                 return false;  // segment mounted/unmounted concurrently; retry
             }
-            specs.push_back(
-                {&segments[i], plans[i].restored_allocator, &plans[i].buffers});
+            specs.push_back({&segments[i], plans[i].restored_allocator,
+                             &plans[i].buffers,
+                             plans[i].inherited_mount_generation});
         }
         auto err =
             segment_access.ApplyRemountSegments(specs, remount.Session());
         if (err != ErrorCode::OK) {
             return tl::make_unexpected(err);
+        }
+        if (mounted_generations != nullptr) {
+            mounted_generations->assign(segments.size(), 0);
+            for (size_t i = 0; i < segments.size(); ++i) {
+                if (const auto* mounted =
+                        segment_access.Catalog().Find(segments[i].id)) {
+                    (*mounted_generations)[i] = mounted->mount_generation;
+                }
+            }
         }
     }
 
@@ -1961,7 +1997,8 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     if (ha_journal_.IsActive() && !segments.empty()) {
         entries.reserve(segments.size());
         for (const auto& segment : segments) {
-            auto prepared = BuildSegmentMountOpLogEntry(segment, segment.name);
+            auto prepared =
+                BuildSegmentMountOpLogEntry(segment, segment.name, 1);
             if (!prepared) return tl::make_unexpected(prepared.error());
             entries.push_back(std::move(*prepared));
         }
@@ -1970,6 +2007,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         reservation.emplace(std::move(reserved.value()));
     }
 
+    std::vector<uint64_t> mounted_generations;
     {
         auto remount = client_sessions_.BeginRemount(client_id);
         if (!remount) {
@@ -1984,8 +2022,8 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         }
         for (;;) {
             std::vector<RemountSegmentPlan> plans;
-            auto status =
-                PrepareRemountPlans(segments, client_id, *remount, plans);
+            auto status = PrepareRemountPlans(segments, client_id, *remount,
+                                              plans, &mounted_generations);
             if (!status) {
                 return tl::make_unexpected(status.error());
             }
@@ -2002,7 +2040,8 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                     return tl::make_unexpected(err);
                 }
             }
-            auto committed = CommitRemountPlans(segments, *remount, plans);
+            auto committed = CommitRemountPlans(segments, *remount, plans,
+                                                &mounted_generations);
             if (!committed) {
                 return tl::make_unexpected(committed.error());
             }
@@ -2013,6 +2052,16 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     }
 
     if (reservation) {
+        entries.clear();
+        entries.reserve(segments.size());
+        for (size_t i = 0; i < segments.size(); ++i) {
+            const uint64_t gen =
+                i < mounted_generations.size() ? mounted_generations[i] : 0;
+            auto prepared =
+                BuildSegmentMountOpLogEntry(segments[i], segments[i].name, gen);
+            if (!prepared) return tl::make_unexpected(prepared.error());
+            entries.push_back(std::move(*prepared));
+        }
         auto persisted = reservation->Commit(std::move(entries), nullptr);
         if (!persisted) return tl::make_unexpected(persisted.error());
     }
@@ -3211,10 +3260,12 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                 auto txn = segment_access.PrepareUnmount(
                     segment.id, job.client_id, RegionMedia::MEMORY);
                 if (txn.has_value()) {
+                    const uint64_t mount_generation = txn->mount_generation();
                     job.prepared_segments.push_back(
                         {.segment_id = segment.id,
                          .segment_name = segment.name,
                          .transport_endpoint = segment.te_endpoint,
+                         .segment_generation = mount_generation,
                          .unmount_txn = std::move(*txn)});
                     prepared_segment_ids.insert(segment.id);
                     continue;
@@ -3305,7 +3356,11 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
             it->unmount_txn.reset();
 
             if (ha_journal_.IsActive() && !it->transport_endpoint.empty()) {
-                SegmentUnmountOp op{it->transport_endpoint};
+                SegmentUnmountOp op;
+                op.transport_endpoint = it->transport_endpoint;
+                if (it->segment_generation != 0) {
+                    op.segment_generation = it->segment_generation;
+                }
                 auto bytes = struct_pack::serialize(op);
                 auto persist_result = AppendOpLogVisibleBeforeDurable(
                     OpType::SEGMENT_UNMOUNT, TenantId::Default().value(),
@@ -3420,7 +3475,11 @@ auto MasterService::UnmountSegmentImpl(
             return {};  // Stale graceful-unmount timer.
         }
         if (reservation && !mounted->segment.te_endpoint.empty()) {
-            SegmentUnmountOp op{mounted->segment.te_endpoint};
+            SegmentUnmountOp op;
+            op.transport_endpoint = mounted->segment.te_endpoint;
+            if (mounted->mount_generation != 0) {
+                op.segment_generation = mounted->mount_generation;
+            }
             auto bytes = struct_pack::serialize(op);
             entry.emplace();
             entry->op_type = OpType::SEGMENT_UNMOUNT;
@@ -3927,19 +3986,37 @@ tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
         std::vector<
             std::tuple<const StandbySegmentInfo*, uintptr_t, uint64_t, size_t>>
             object_ranges;
+        std::vector<size_t> stale_desc_indices;
         for (size_t desc_idx = 0; desc_idx < entry.metadata.replicas.size();
              ++desc_idx) {
             const auto& desc = entry.metadata.replicas[desc_idx];
             if (!desc.is_memory_replica()) {
                 continue;
             }
-            const auto& buffer = desc.get_memory_descriptor().buffer_descriptor;
+            const auto& memory_desc = desc.get_memory_descriptor();
+            const auto& buffer = memory_desc.buffer_descriptor;
             auto orphan_it =
                 ctx.orphan_by_alias.find(buffer.transport_endpoint_);
             if (orphan_it == ctx.orphan_by_alias.end()) {
                 NoteLegacyStandbyRejection(ctx, entry, "unknown_endpoint");
                 valid = false;
                 break;
+            }
+            const uint64_t replica_gen =
+                memory_desc.segment_generation.value_or(0);
+            const uint64_t segment_gen =
+                orphan_it->second->info.segment_generation.value_or(0);
+            if (replica_gen != 0 && segment_gen != 0 &&
+                replica_gen != segment_gen) {
+                LOG(WARNING)
+                    << "RestoreFromStandbySnapshot: discarding stale "
+                    << "generation replica id=" << desc.id
+                    << ", replica_generation=" << replica_gen
+                    << ", segment_generation=" << segment_gen
+                    << ", endpoint=" << buffer.transport_endpoint_
+                    << ", tenant=" << tenant_id.value() << ", key=" << user_key;
+                stale_desc_indices.push_back(desc_idx);
+                continue;
             }
             if (buffer.size_ != entry.metadata.size || buffer.size_ == 0 ||
                 buffer.buffer_address_ >
@@ -3962,6 +4039,9 @@ tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
         const size_t owner = ctx.accepted.size();
         ctx.accepted.push_back(
             {&entry, std::move(tenant_id), std::move(user_key)});
+        for (const size_t stale_idx : stale_desc_indices) {
+            ctx.discarded_replicas[owner].insert(stale_idx);
+        }
         for (const auto& [segment, addr, size, desc_idx] : object_ranges) {
             ctx.pending_ranges[segment].emplace_back(addr, size, owner,
                                                      desc_idx);
@@ -4391,6 +4471,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     const auto& resolve_standby_object = ResolveStandbyObject;
 
     ReplicaID max_live_id = 0;
+    uint64_t max_seen_segment_generation = initial_oplog_sequence_id;
     if (metadata_store) {
         if (!expected_max_replica_id ||
             !metadata_store->ValidateReplicaIds(max_live_id) ||
@@ -4411,6 +4492,12 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         << ", tenant=" << tenant_id.value()
                         << ", key=" << user_key;
                     return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                }
+                if (desc.is_memory_replica()) {
+                    max_seen_segment_generation =
+                        std::max(max_seen_segment_generation,
+                                 desc.get_memory_descriptor()
+                                     .segment_generation.value_or(0));
                 }
                 max_live_id = std::max(max_live_id, desc.id);
             }
@@ -4456,13 +4543,18 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         // endpoint is a different physical segment: reusing its allocator
         // would make the replica report the stale endpoint and look readable
         // before the new endpoint remounts.
+        const uint64_t segment_gen = seg.segment_generation.value_or(0);
+        max_seen_segment_generation =
+            std::max(max_seen_segment_generation, segment_gen);
         const bool already_mounted =
             segment_pool_.AcquireReadAccess().HasSegmentByEndpoint(
                 seg.transport_endpoint);
         OrphanedSegment orphan;
         orphan.info = seg;
         if (const auto* previous =
-                orphaned_segments_.FindAtEndpoint(seg.transport_endpoint)) {
+                orphaned_segments_.FindAtEndpoint(seg.transport_endpoint);
+            previous != nullptr &&
+            previous->info.segment_generation.value_or(0) == segment_gen) {
             orphan.keepalive = previous->keepalive;
             orphan.lifetime = previous->lifetime;
             orphan.charged_bytes = previous->charged_bytes;
@@ -4470,7 +4562,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         } else {
             orphan.keepalive = std::make_shared<DummyBufferAllocator>(
                 seg.segment_name, seg.transport_endpoint);
-            orphan.lifetime = SegmentLifetime::Standby(already_mounted);
+            orphan.lifetime =
+                SegmentLifetime::Standby(already_mounted, segment_gen);
         }
         orphans.push_back(std::move(orphan));
         orphan_readable.push_back(already_mounted);
@@ -4536,8 +4629,12 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
 
             for (const auto& desc : standby_meta.replicas) {
                 if (desc.is_memory_replica()) {
-                    const auto& buffer =
-                        desc.get_memory_descriptor().buffer_descriptor;
+                    const auto& memory_desc = desc.get_memory_descriptor();
+                    const auto& buffer = memory_desc.buffer_descriptor;
+                    const uint64_t replica_gen =
+                        memory_desc.segment_generation.value_or(0);
+                    max_seen_segment_generation =
+                        std::max(max_seen_segment_generation, replica_gen);
                     auto orphan_it =
                         orphan_by_alias.find(buffer.transport_endpoint_);
                     if (orphan_it == orphan_by_alias.end()) {
@@ -4549,6 +4646,23 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                             << "RestoreFromStandbySnapshot: dropping replica "
                             << "id=" << desc.id << " on unknown memory "
                             << "endpoint=" << buffer.transport_endpoint_
+                            << ", tenant=" << tenant_id.value()
+                            << ", key=" << user_key;
+                        ++dropped_stale_replica_count;
+                        dropped_stale_replica = true;
+                        continue;
+                    }
+                    const uint64_t segment_gen =
+                        orphan_it->second->info.segment_generation.value_or(0);
+                    if (replica_gen != 0 && segment_gen != 0 &&
+                        replica_gen != segment_gen) {
+                        LOG(WARNING)
+                            << "RestoreFromStandbySnapshot: dropping replica "
+                            << "id=" << desc.id
+                            << " with mismatched segment_generation="
+                            << replica_gen
+                            << " (segment generation=" << segment_gen
+                            << ") on endpoint=" << buffer.transport_endpoint_
                             << ", tenant=" << tenant_id.value()
                             << ", key=" << user_key;
                         ++dropped_stale_replica_count;
@@ -4764,6 +4878,14 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                !Replica::next_id_.compare_exchange_weak(current_next_id,
                                                         desired_next_id)) {
         }
+    }
+    {
+        const uint64_t min_next_mount_generation =
+            max_seen_segment_generation < std::numeric_limits<uint64_t>::max()
+                ? max_seen_segment_generation + 1
+                : std::numeric_limits<uint64_t>::max();
+        segment_pool_.AcquireWriteAccess().AdvanceMinMountGeneration(
+            min_next_mount_generation);
     }
 
     NotifyPolicyRestored();
