@@ -30,6 +30,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -61,6 +62,8 @@ class SegmentManager {
     Status openRemote(SegmentID &handle, const std::string &segment_name);
 
     Status closeRemote(SegmentID handle);
+
+    Status refreshRemote(const std::string &segment_name);
 
     // Use `withCachedSegment()` when you want automatic
     // cache invalidation and retry on stale segment cache.
@@ -335,6 +338,7 @@ class SegmentManager {
     };
     struct RemoteFetchState {
         bool inflight = false;
+        uint64_t generation = 0;
         uint64_t failed_at = 0;
         Status error;
     };
@@ -342,9 +346,10 @@ class SegmentManager {
     std::mutex shared_mu_;
     std::unordered_map<SegmentID, SharedRemoteEntry> shared_remote_;
     std::unordered_map<SegmentID, RemoteFetchState> remote_fetches_;
-    std::deque<SegmentID> fetch_queue_;
+    std::deque<std::pair<SegmentID, uint64_t>> fetch_queue_;
     std::condition_variable fetch_cv_;
     std::vector<std::thread> fetch_threads_;
+    uint64_t next_fetch_gen_ = 0;
     size_t fetch_idle_ = 0;
     bool fetch_stop_ = false;
 

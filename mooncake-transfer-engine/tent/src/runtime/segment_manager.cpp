@@ -76,13 +76,53 @@ Status SegmentManager::closeRemote(SegmentID handle) {
         auto segment_name = id_to_name_map_[handle];
         name_to_id_map_.erase(segment_name);
         id_to_name_map_.erase(handle);
-        version_.fetch_add(1, std::memory_order_relaxed);
+        version_.fetch_add(1, std::memory_order_release);
     }
     // Not under lock_: a spinlock holder must not wait on a mutex. A fetch
     // still in flight finds its state gone and records nothing.
     std::lock_guard<std::mutex> shared_guard(shared_mu_);
     shared_remote_.erase(handle);
     remote_fetches_.erase(handle);
+    return Status::OK();
+}
+
+Status SegmentManager::refreshRemote(const std::string &segment_name) {
+    if (segment_name.empty()) {
+        return Status::InvalidArgument("Empty segment name" LOC_MARK);
+    }
+    SegmentID handle = 0;
+    {
+        RWSpinlock::ReadGuard guard(lock_);
+        auto it = name_to_id_map_.find(segment_name);
+        if (it == name_to_id_map_.end()) {
+            return Status::InvalidArgument("Segment not opened" LOC_MARK);
+        }
+        handle = it->second;
+    }
+    SegmentDescRef desc;
+    CHECK_STATUS(getRemote(desc, handle));
+    if (!desc) {
+        return Status::InternalError(
+            "Fetched null segment descriptor" LOC_MARK);
+    }
+    {
+        RWSpinlock::ReadGuard guard(lock_);
+        auto it = name_to_id_map_.find(segment_name);
+        if (it == name_to_id_map_.end() || it->second != handle) {
+            return Status::InvalidArgument(
+                "Segment closed during refresh" LOC_MARK);
+        }
+    }
+    // Advance version_ under shared_mu_ so concurrent publishRemote() calls
+    // carrying older versions cannot repopulate shared_remote_, and drop any
+    // cached entry or background fetch state for this handle. Stale in-flight
+    // fetches carry an older generation and will be ignored when they complete.
+    {
+        std::lock_guard<std::mutex> shared_guard(shared_mu_);
+        version_.fetch_add(1, std::memory_order_release);
+        shared_remote_.erase(handle);
+        remote_fetches_.erase(handle);
+    }
     return Status::OK();
 }
 
@@ -130,7 +170,7 @@ Status SegmentManager::getRemoteCached(SegmentDesc *&desc, SegmentID handle) {
 
 uint64_t SegmentManager::refreshThreadCache(RemoteSegmentCache &cache) {
     auto current_ts = getCurrentTimeInNano();
-    auto current_version = version_.load(std::memory_order_relaxed);
+    auto current_version = version_.load(std::memory_order_acquire);
     if (current_ts - cache.last_refresh >
             static_cast<uint64_t>(TENT_SEGMENT_DESC_TTL_MS) * 1000000 ||
         cache.version != current_version) {
@@ -249,7 +289,8 @@ void SegmentManager::startFetchLocked(SegmentID handle) {
     auto &fetch = remote_fetches_[handle];
     if (fetch.inflight || fetch_stop_) return;
     fetch.inflight = true;
-    fetch_queue_.push_back(handle);
+    fetch.generation = ++next_fetch_gen_;
+    fetch_queue_.emplace_back(handle, fetch.generation);
     // Grow while every thread is busy, so fetches stuck on unresponsive
     // peers do not hold up the others.
     if (fetch_queue_.size() > fetch_idle_ &&
@@ -266,19 +307,28 @@ void SegmentManager::fetchLoop() {
                        [this] { return fetch_stop_ || !fetch_queue_.empty(); });
         --fetch_idle_;
         if (fetch_stop_) return;
-        const SegmentID handle = fetch_queue_.front();
+        const auto [handle, gen] = fetch_queue_.front();
         fetch_queue_.pop_front();
-        guard.unlock();
-        const auto version = version_.load(std::memory_order_relaxed);
+        auto pre_it = remote_fetches_.find(handle);
+        if (pre_it == remote_fetches_.end() ||
+            pre_it->second.generation != gen) {
+            continue;
+        }
+        // Sample version_ and started under shared_mu_ together with the
+        // generation check so a concurrent refreshRemote() cannot advance
+        // version_ between validation and sampling.
+        const auto version = version_.load(std::memory_order_acquire);
         const auto started = getCurrentTimeInNano();
+        guard.unlock();
         SegmentDescRef desc;
         Status status = getRemote(desc, handle);
         if (status.ok()) publishRemote(handle, desc, version, started);
         guard.lock();
-        // Only a failure is remembered, for the hold; closeRemote() may have
-        // removed the state meanwhile.
+        // Only a failure is remembered, for the hold; closeRemote() or
+        // refreshRemote() may have removed or superseded the state meanwhile.
         auto it = remote_fetches_.find(handle);
-        if (it == remote_fetches_.end()) continue;
+        if (it == remote_fetches_.end() || it->second.generation != gen)
+            continue;
         if (status.ok()) {
             remote_fetches_.erase(it);
         } else {
@@ -303,6 +353,10 @@ Status SegmentManager::getRemote(SegmentDescRef &desc, SegmentID handle) {
     if (segment_name.starts_with(kLocalFileSegmentPrefix)) {
         CHECK_STATUS(makeFileRemote(desc, segment_name));
     } else {
+        if (!registry_) {
+            return Status::InternalError(
+                "Segment registry is not initialized" LOC_MARK);
+        }
         CHECK_STATUS(registry_->getSegmentDesc(desc, segment_name));
     }
     return Status::OK();
@@ -340,7 +394,7 @@ Status SegmentManager::invalidateAllCacheForRemote(
     // introduce additional complexity and might slightly degrade the
     // fast-path performance of `getRemoteCached`.
     (void)segment_name;
-    version_.fetch_add(1, std::memory_order_relaxed);
+    version_.fetch_add(1, std::memory_order_release);
     return Status::OK();
 }
 
