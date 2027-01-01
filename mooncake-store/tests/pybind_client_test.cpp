@@ -2846,6 +2846,555 @@ TEST_F(RealClientTest, TestBatchMultiBuffersGroupedByTarget) {
     ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
 }
 
+TEST_F(RealClientTest, TestBatchMultiBuffersChunkedPutUpsertGet) {
+    ScopedEnvVar chunk_budget("MC_STORE_MULTI_BUFFER_MAX_SLICES", "4");
+    py_client_ = RealClient::create();
+    StartMasterAndSetupClient();
+
+    constexpr size_t kKeyCount = 6;
+    constexpr size_t kSlicesPerKey = 2;
+    constexpr size_t kSliceSize = 16;
+    constexpr size_t kKeyBytes = kSlicesPerKey * kSliceSize;
+    std::string put_data(kKeyCount * kKeyBytes, '\0');
+    std::string upsert_data(kKeyCount * kKeyBytes, '\0');
+    std::string dst_data(kKeyCount * kKeyBytes, '\0');
+    for (size_t i = 0; i < put_data.size(); ++i) {
+        put_data[i] = static_cast<char>('a' + (i % 26));
+        upsert_data[i] = static_cast<char>('A' + ((i * 7 + 3) % 26));
+    }
+
+    ASSERT_EQ(py_client_->register_buffer(put_data.data(), put_data.size()), 0);
+    ASSERT_EQ(
+        py_client_->register_buffer(upsert_data.data(), upsert_data.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst_data.data(), dst_data.size()), 0);
+
+    std::vector<std::string> keys;
+    std::vector<std::vector<void*>> put_ptrs;
+    std::vector<std::vector<void*>> upsert_ptrs;
+    std::vector<std::vector<void*>> dst_ptrs;
+    std::vector<std::vector<size_t>> sizes;
+    std::vector<std::string> group_ids;
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        keys.emplace_back("chunked_key_" + std::to_string(i));
+        group_ids.emplace_back("group_" + std::to_string(i % 2));
+        put_ptrs.emplace_back();
+        upsert_ptrs.emplace_back();
+        dst_ptrs.emplace_back();
+        sizes.emplace_back();
+        for (size_t j = 0; j < kSlicesPerKey; ++j) {
+            const size_t offset = i * kKeyBytes + j * kSliceSize;
+            put_ptrs.back().push_back(put_data.data() + offset);
+            upsert_ptrs.back().push_back(upsert_data.data() + offset);
+            dst_ptrs.back().push_back(dst_data.data() + offset);
+            sizes.back().push_back(kSliceSize);
+        }
+    }
+
+    ReplicateConfig config;
+    config.prefer_alloc_in_same_node = false;
+    config.group_ids = group_ids;
+    auto put_results =
+        py_client_->batch_put_from_multi_buffers(keys, put_ptrs, sizes, config);
+    ASSERT_EQ(put_results.size(), kKeyCount);
+    for (auto result : put_results) {
+        EXPECT_EQ(result, 0) << "Chunked put should succeed";
+    }
+
+    auto get_results =
+        py_client_->batch_get_into_multi_buffers(keys, dst_ptrs, sizes, false);
+    ASSERT_EQ(get_results.size(), kKeyCount);
+    for (auto result : get_results) {
+        EXPECT_EQ(result, static_cast<int>(kKeyBytes))
+            << "Chunked get should succeed";
+    }
+    EXPECT_EQ(dst_data, put_data);
+
+    auto upsert_results = py_client_->batch_upsert_from_multi_buffers(
+        keys, upsert_ptrs, sizes, config);
+    ASSERT_EQ(upsert_results.size(), kKeyCount);
+    for (auto result : upsert_results) {
+        EXPECT_EQ(result, 0) << "Chunked upsert should succeed";
+    }
+
+    std::fill(dst_data.begin(), dst_data.end(), '\0');
+    get_results =
+        py_client_->batch_get_into_multi_buffers(keys, dst_ptrs, sizes, false);
+    ASSERT_EQ(get_results.size(), kKeyCount);
+    for (auto result : get_results) {
+        EXPECT_EQ(result, static_cast<int>(kKeyBytes))
+            << "Chunked get after upsert should succeed";
+    }
+    EXPECT_EQ(dst_data, upsert_data);
+
+    ASSERT_EQ(py_client_->unregister_buffer(put_data.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(upsert_data.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
+}
+
+TEST_F(RealClientTest, TestBatchMultiBuffersChunkedDuplicateWriteKeysFallback) {
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
+        << "Failed to start in-proc master";
+    master_address_ = master_.master_address();
+    const std::string rdma_devices = (FLAGS_protocol == std::string("rdma"))
+                                         ? FLAGS_device_name
+                                         : std::string("");
+
+    struct DuplicateRunOutcome {
+        std::vector<int> put_results;
+        std::string after_put;
+        std::vector<int> upsert_results;
+        std::string after_upsert;
+    };
+
+    auto run_duplicate_workload = [&](const char* budget_value,
+                                      const std::string& local_hostname,
+                                      const std::string& prefix) {
+        ScopedEnvVar chunk_budget("MC_STORE_MULTI_BUFFER_MAX_SLICES",
+                                  budget_value);
+        auto client = RealClient::create();
+        EXPECT_EQ(
+            client->setup_real(local_hostname, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                               16 * 1024 * 1024, FLAGS_protocol, rdma_devices,
+                               master_address_),
+            0);
+
+        constexpr size_t kEntryCount = 6;
+        constexpr size_t kSlicesPerKey = 2;
+        constexpr size_t kSliceSize = 16;
+        constexpr size_t kKeyBytes = kSlicesPerKey * kSliceSize;
+        // Duplicate key at index 0 and index 4 spans chunk boundaries for
+        // budget=4 (12 slices total).
+        const std::vector<std::string> write_keys = {
+            prefix + "dup", prefix + "k1",  prefix + "k2",
+            prefix + "k3",  prefix + "dup", prefix + "k4",
+        };
+        const std::vector<std::string> unique_keys = {
+            prefix + "dup", prefix + "k1", prefix + "k2",
+            prefix + "k3",  prefix + "k4",
+        };
+
+        std::string put_data(kEntryCount * kKeyBytes, '\0');
+        std::string upsert_data(kEntryCount * kKeyBytes, '\0');
+        std::string dst_data(unique_keys.size() * kKeyBytes, '\0');
+        for (size_t i = 0; i < kEntryCount; ++i) {
+            std::fill_n(put_data.data() + i * kKeyBytes, kKeyBytes,
+                        static_cast<char>('a' + i));
+            std::fill_n(upsert_data.data() + i * kKeyBytes, kKeyBytes,
+                        static_cast<char>('A' + i));
+        }
+        EXPECT_EQ(client->register_buffer(put_data.data(), put_data.size()), 0);
+        EXPECT_EQ(
+            client->register_buffer(upsert_data.data(), upsert_data.size()), 0);
+        EXPECT_EQ(client->register_buffer(dst_data.data(), dst_data.size()), 0);
+
+        std::vector<std::vector<void*>> put_ptrs;
+        std::vector<std::vector<void*>> upsert_ptrs;
+        std::vector<std::vector<size_t>> write_sizes;
+        for (size_t i = 0; i < kEntryCount; ++i) {
+            put_ptrs.emplace_back();
+            upsert_ptrs.emplace_back();
+            write_sizes.emplace_back();
+            for (size_t j = 0; j < kSlicesPerKey; ++j) {
+                const size_t offset = i * kKeyBytes + j * kSliceSize;
+                put_ptrs.back().push_back(put_data.data() + offset);
+                upsert_ptrs.back().push_back(upsert_data.data() + offset);
+                write_sizes.back().push_back(kSliceSize);
+            }
+        }
+        std::vector<std::vector<void*>> dst_ptrs;
+        std::vector<std::vector<size_t>> read_sizes;
+        for (size_t i = 0; i < unique_keys.size(); ++i) {
+            dst_ptrs.emplace_back();
+            read_sizes.emplace_back();
+            for (size_t j = 0; j < kSlicesPerKey; ++j) {
+                const size_t offset = i * kKeyBytes + j * kSliceSize;
+                dst_ptrs.back().push_back(dst_data.data() + offset);
+                read_sizes.back().push_back(kSliceSize);
+            }
+        }
+
+        DuplicateRunOutcome outcome;
+        ReplicateConfig config;
+        config.prefer_alloc_in_same_node = false;
+        outcome.put_results = client->batch_put_from_multi_buffers(
+            write_keys, put_ptrs, write_sizes, config);
+        auto get_after_put = client->batch_get_into_multi_buffers(
+            unique_keys, dst_ptrs, read_sizes, false);
+        for (auto res : get_after_put) {
+            EXPECT_EQ(res, static_cast<int>(kKeyBytes));
+        }
+        outcome.after_put = dst_data;
+
+        outcome.upsert_results = client->batch_upsert_from_multi_buffers(
+            write_keys, upsert_ptrs, write_sizes, config);
+        std::fill(dst_data.begin(), dst_data.end(), '\0');
+        auto get_after_upsert = client->batch_get_into_multi_buffers(
+            unique_keys, dst_ptrs, read_sizes, false);
+        for (auto res : get_after_upsert) {
+            EXPECT_EQ(res, static_cast<int>(kKeyBytes));
+        }
+        outcome.after_upsert = dst_data;
+
+        EXPECT_EQ(client->unregister_buffer(put_data.data()), 0);
+        EXPECT_EQ(client->unregister_buffer(upsert_data.data()), 0);
+        EXPECT_EQ(client->unregister_buffer(dst_data.data()), 0);
+        client->tearDownAll();
+        return outcome;
+    };
+
+    const auto unchunked =
+        run_duplicate_workload("0", "localhost:17813", "unchunked_");
+    const auto chunked_fallback =
+        run_duplicate_workload("4", "localhost:17814", "chunked_");
+
+    EXPECT_EQ(chunked_fallback.put_results, unchunked.put_results);
+    EXPECT_EQ(chunked_fallback.after_put, unchunked.after_put);
+    EXPECT_EQ(chunked_fallback.upsert_results, unchunked.upsert_results);
+    EXPECT_EQ(chunked_fallback.after_upsert, unchunked.after_upsert);
+}
+
+TEST_F(RealClientTest,
+       TestBatchMultiBuffersPreferSameNodePreservesUnchunkedWrite) {
+    ScopedEnvVar chunk_budget("MC_STORE_MULTI_BUFFER_MAX_SLICES", "4");
+    py_client_ = RealClient::create();
+    StartMasterAndSetupClient();
+
+    constexpr size_t kKeyCount = 6;
+    constexpr size_t kSlicesPerKey = 2;
+    constexpr size_t kSliceSize = 16;
+    constexpr size_t kKeyBytes = kSlicesPerKey * kSliceSize;
+    std::string put_data(kKeyCount * kKeyBytes, '\0');
+    std::string upsert_data(kKeyCount * kKeyBytes, '\0');
+    std::string dst_data(kKeyCount * kKeyBytes, '\0');
+    for (size_t i = 0; i < put_data.size(); ++i) {
+        put_data[i] = static_cast<char>('a' + (i % 26));
+        upsert_data[i] = static_cast<char>('0' + (i % 10));
+    }
+
+    ASSERT_EQ(py_client_->register_buffer(put_data.data(), put_data.size()), 0);
+    ASSERT_EQ(
+        py_client_->register_buffer(upsert_data.data(), upsert_data.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst_data.data(), dst_data.size()), 0);
+
+    std::vector<std::string> keys;
+    std::vector<std::vector<void*>> put_ptrs;
+    std::vector<std::vector<void*>> upsert_ptrs;
+    std::vector<std::vector<void*>> dst_ptrs;
+    std::vector<std::vector<size_t>> sizes;
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        keys.emplace_back("same_node_key_" + std::to_string(i));
+        put_ptrs.emplace_back();
+        upsert_ptrs.emplace_back();
+        dst_ptrs.emplace_back();
+        sizes.emplace_back();
+        for (size_t j = 0; j < kSlicesPerKey; ++j) {
+            const size_t offset = i * kKeyBytes + j * kSliceSize;
+            put_ptrs.back().push_back(put_data.data() + offset);
+            upsert_ptrs.back().push_back(upsert_data.data() + offset);
+            dst_ptrs.back().push_back(dst_data.data() + offset);
+            sizes.back().push_back(kSliceSize);
+        }
+    }
+
+    ReplicateConfig config;
+    config.prefer_alloc_in_same_node = true;
+    auto put_results =
+        py_client_->batch_put_from_multi_buffers(keys, put_ptrs, sizes, config);
+    ASSERT_EQ(put_results.size(), kKeyCount);
+    for (auto result : put_results) {
+        EXPECT_EQ(result, 0);
+    }
+
+    auto get_results =
+        py_client_->batch_get_into_multi_buffers(keys, dst_ptrs, sizes, true);
+    ASSERT_EQ(get_results.size(), kKeyCount);
+    for (auto result : get_results) {
+        EXPECT_EQ(result, static_cast<int>(kKeyBytes));
+    }
+    EXPECT_EQ(dst_data, put_data);
+
+    auto upsert_results = py_client_->batch_upsert_from_multi_buffers(
+        keys, upsert_ptrs, sizes, config);
+    ASSERT_EQ(upsert_results.size(), kKeyCount);
+    for (auto result : upsert_results) {
+        EXPECT_EQ(result, 0);
+    }
+
+    std::fill(dst_data.begin(), dst_data.end(), '\0');
+    get_results =
+        py_client_->batch_get_into_multi_buffers(keys, dst_ptrs, sizes, true);
+    ASSERT_EQ(get_results.size(), kKeyCount);
+    for (auto result : get_results) {
+        EXPECT_EQ(result, static_cast<int>(kKeyBytes));
+    }
+    EXPECT_EQ(dst_data, upsert_data);
+
+    ASSERT_EQ(py_client_->unregister_buffer(put_data.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(upsert_data.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
+}
+
+TEST_F(RealClientTest,
+       TestBatchMultiBuffersChunkedRejectsMalformedHintsAtomically) {
+    ScopedEnvVar chunk_budget("MC_STORE_MULTI_BUFFER_MAX_SLICES", "4");
+    py_client_ = RealClient::create();
+    StartMasterAndSetupClient();
+
+    constexpr size_t kKeyCount = 6;
+    constexpr size_t kSlicesPerKey = 2;
+    constexpr size_t kSliceSize = 16;
+    constexpr size_t kKeyBytes = kSlicesPerKey * kSliceSize;
+    std::string put_data(kKeyCount * kKeyBytes, 'p');
+    std::string upsert_data(kKeyCount * kKeyBytes, 'u');
+    std::string dst_data(kKeyCount * kKeyBytes, '\0');
+
+    ASSERT_EQ(py_client_->register_buffer(put_data.data(), put_data.size()), 0);
+    ASSERT_EQ(
+        py_client_->register_buffer(upsert_data.data(), upsert_data.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst_data.data(), dst_data.size()), 0);
+
+    std::vector<std::string> keys;
+    std::vector<std::vector<void*>> put_ptrs;
+    std::vector<std::vector<void*>> upsert_ptrs;
+    std::vector<std::vector<void*>> dst_ptrs;
+    std::vector<std::vector<size_t>> sizes;
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        keys.emplace_back("malformed_hint_key_" + std::to_string(i));
+        put_ptrs.emplace_back();
+        upsert_ptrs.emplace_back();
+        dst_ptrs.emplace_back();
+        sizes.emplace_back();
+        for (size_t j = 0; j < kSlicesPerKey; ++j) {
+            const size_t offset = i * kKeyBytes + j * kSliceSize;
+            put_ptrs.back().push_back(put_data.data() + offset);
+            upsert_ptrs.back().push_back(upsert_data.data() + offset);
+            dst_ptrs.back().push_back(dst_data.data() + offset);
+            sizes.back().push_back(kSliceSize);
+        }
+    }
+
+    // Mismatched group_ids length (1 != 6) must fail every key before any
+    // chunk writes.
+    ReplicateConfig bad_config;
+    bad_config.prefer_alloc_in_same_node = false;
+    bad_config.group_ids = std::vector<std::string>{"only_one"};
+    auto bad_put_results = py_client_->batch_put_from_multi_buffers(
+        keys, put_ptrs, sizes, bad_config);
+    ASSERT_EQ(bad_put_results.size(), kKeyCount);
+    for (auto result : bad_put_results) {
+        EXPECT_EQ(result, static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
+    }
+    const auto exist_after_bad_put = py_client_->batchIsExist(keys);
+    ASSERT_EQ(exist_after_bad_put.size(), kKeyCount);
+    for (auto exists : exist_after_bad_put) {
+        EXPECT_EQ(exists, 0) << "Malformed hints must not leave partial writes";
+    }
+
+    // Populate keys validly, then verify a malformed upsert leaves all keys
+    // untouched.
+    ReplicateConfig valid_config;
+    valid_config.prefer_alloc_in_same_node = false;
+    auto valid_put_results = py_client_->batch_put_from_multi_buffers(
+        keys, put_ptrs, sizes, valid_config);
+    for (auto result : valid_put_results) {
+        ASSERT_EQ(result, 0);
+    }
+
+    auto bad_upsert_results = py_client_->batch_upsert_from_multi_buffers(
+        keys, upsert_ptrs, sizes, bad_config);
+    ASSERT_EQ(bad_upsert_results.size(), kKeyCount);
+    for (auto result : bad_upsert_results) {
+        EXPECT_EQ(result, static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
+    }
+
+    auto get_results =
+        py_client_->batch_get_into_multi_buffers(keys, dst_ptrs, sizes, false);
+    ASSERT_EQ(get_results.size(), kKeyCount);
+    for (auto result : get_results) {
+        EXPECT_EQ(result, static_cast<int>(kKeyBytes));
+    }
+    EXPECT_EQ(dst_data, put_data);
+
+    ASSERT_EQ(py_client_->unregister_buffer(put_data.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(upsert_data.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
+}
+
+TEST_F(RealClientTest,
+       TestBatchMultiBuffersChunkedGetErrorsAndCrossChunkDuplicates) {
+    ScopedEnvVar chunk_budget("MC_STORE_MULTI_BUFFER_MAX_SLICES", "4");
+    py_client_ = RealClient::create();
+    StartMasterAndSetupClient();
+
+    constexpr size_t kStoredKeys = 4;
+    constexpr size_t kSliceSize = 8;
+    constexpr size_t kKeyBytes = 2 * kSliceSize;  // 16 bytes per stored key
+    std::string src_data(kStoredKeys * kKeyBytes, '\0');
+    for (size_t i = 0; i < kStoredKeys; ++i) {
+        for (size_t b = 0; b < kKeyBytes; ++b) {
+            src_data[i * kKeyBytes + b] =
+                static_cast<char>('a' + ((i * 5 + b) % 26));
+        }
+    }
+    ASSERT_EQ(py_client_->register_buffer(src_data.data(), src_data.size()), 0);
+
+    std::vector<std::string> put_keys;
+    std::vector<std::vector<void*>> put_ptrs;
+    std::vector<std::vector<size_t>> put_sizes;
+    for (size_t i = 0; i < kStoredKeys; ++i) {
+        put_keys.emplace_back("cg_" + std::to_string(i));
+        put_ptrs.push_back({src_data.data() + i * kKeyBytes,
+                            src_data.data() + i * kKeyBytes + kSliceSize});
+        put_sizes.push_back({kSliceSize, kSliceSize});
+    }
+    ReplicateConfig config;
+    config.prefer_alloc_in_same_node = false;
+    auto put_results = py_client_->batch_put_from_multi_buffers(
+        put_keys, put_ptrs, put_sizes, config);
+    for (auto result : put_results) {
+        ASSERT_EQ(result, 0);
+    }
+
+    // 8 GET entries with budget=4 across 2 primary chunks:
+    //   Chunk 0 primaries: cg_0 (1 slice, ok) + cg_1 (3 slices, oversized fail)
+    //   Chunk 1 primaries: cg_2 (1 slice, ok) + cg_3 (3 slices, oversized fail)
+    // Plus missing keys before & after, and duplicates of both cg_0 (ok) and
+    // cg_1 (failing) after chunk 0.
+    constexpr size_t kSlotBytes = 3 * kSliceSize;  // 24 bytes per slot
+    constexpr size_t kGetEntries = 8;
+    std::string dst_data(kGetEntries * kSlotBytes, '\0');
+    ASSERT_EQ(py_client_->register_buffer(dst_data.data(), dst_data.size()), 0);
+
+    auto slot_ptr = [&](size_t idx, size_t offset) -> void* {
+        return dst_data.data() + idx * kSlotBytes + offset;
+    };
+    const std::vector<std::string> get_keys = {
+        "missing_early", "cg_0", "cg_1", "cg_2",
+        "cg_0",          "cg_1", "cg_3", "missing_late",
+    };
+    const std::vector<std::vector<void*>> get_ptrs = {
+        {slot_ptr(0, 0), slot_ptr(0, kSliceSize)},
+        {slot_ptr(1, 0)},
+        {slot_ptr(2, 0), slot_ptr(2, kSliceSize), slot_ptr(2, 2 * kSliceSize)},
+        {slot_ptr(3, 0)},
+        {slot_ptr(4, 0), slot_ptr(4, kSliceSize)},
+        {slot_ptr(5, 0), slot_ptr(5, kSliceSize)},
+        {slot_ptr(6, 0), slot_ptr(6, kSliceSize), slot_ptr(6, 2 * kSliceSize)},
+        {slot_ptr(7, 0), slot_ptr(7, kSliceSize)},
+    };
+    const std::vector<std::vector<size_t>> get_sizes = {
+        {kSliceSize, kSliceSize},
+        {kKeyBytes},
+        {kSliceSize, kSliceSize, kSliceSize},
+        {kKeyBytes},
+        {kSliceSize, kSliceSize},
+        {kSliceSize, kSliceSize},
+        {kSliceSize, kSliceSize, kSliceSize},
+        {kSliceSize, kSliceSize},
+    };
+
+    auto get_results = py_client_->batch_get_into_multi_buffers(
+        get_keys, get_ptrs, get_sizes, false);
+    ASSERT_EQ(get_results.size(), kGetEntries);
+    EXPECT_LT(get_results[0], 0) << "Early missing key should fail";
+    EXPECT_EQ(get_results[1], static_cast<int>(kKeyBytes));
+    EXPECT_LT(get_results[2], 0) << "Early chunk failing key should fail";
+    EXPECT_EQ(get_results[3], static_cast<int>(kKeyBytes));
+    EXPECT_EQ(get_results[4], static_cast<int>(kKeyBytes))
+        << "Cross-chunk duplicate of succeeding primary should succeed";
+    EXPECT_LT(get_results[5], 0)
+        << "Cross-chunk duplicate of failing primary should fail";
+    EXPECT_LT(get_results[6], 0) << "Later chunk failing key should fail";
+    EXPECT_LT(get_results[7], 0) << "Later missing key should fail";
+
+    auto slot_prefix = [&](size_t idx) {
+        return dst_data.substr(idx * kSlotBytes, kKeyBytes);
+    };
+    EXPECT_EQ(slot_prefix(1), src_data.substr(0 * kKeyBytes, kKeyBytes));
+    EXPECT_EQ(slot_prefix(3), src_data.substr(2 * kKeyBytes, kKeyBytes));
+    EXPECT_EQ(slot_prefix(4), src_data.substr(0 * kKeyBytes, kKeyBytes));
+    EXPECT_EQ(slot_prefix(5), std::string(kKeyBytes, '\0'));
+
+    ASSERT_EQ(py_client_->unregister_buffer(src_data.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
+}
+
+TEST_F(RealClientTest, TestBatchMultiBuffersChunkingDisabledZeroBudget) {
+    ScopedEnvVar chunk_budget("MC_STORE_MULTI_BUFFER_MAX_SLICES", "0");
+    py_client_ = RealClient::create();
+    StartMasterAndSetupClient();
+
+    constexpr size_t kKeyCount = 6;
+    constexpr size_t kSlicesPerKey = 2;
+    constexpr size_t kSliceSize = 16;
+    constexpr size_t kKeyBytes = kSlicesPerKey * kSliceSize;
+    std::string put_data(kKeyCount * kKeyBytes, '\0');
+    std::string upsert_data(kKeyCount * kKeyBytes, '\0');
+    std::string dst_data(kKeyCount * kKeyBytes, '\0');
+    for (size_t i = 0; i < put_data.size(); ++i) {
+        put_data[i] = static_cast<char>('a' + (i % 26));
+        upsert_data[i] = static_cast<char>('Z' - (i % 26));
+    }
+
+    ASSERT_EQ(py_client_->register_buffer(put_data.data(), put_data.size()), 0);
+    ASSERT_EQ(
+        py_client_->register_buffer(upsert_data.data(), upsert_data.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst_data.data(), dst_data.size()), 0);
+
+    std::vector<std::string> keys;
+    std::vector<std::vector<void*>> put_ptrs;
+    std::vector<std::vector<void*>> upsert_ptrs;
+    std::vector<std::vector<void*>> dst_ptrs;
+    std::vector<std::vector<size_t>> sizes;
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        keys.emplace_back("disabled_chunk_key_" + std::to_string(i));
+        put_ptrs.emplace_back();
+        upsert_ptrs.emplace_back();
+        dst_ptrs.emplace_back();
+        sizes.emplace_back();
+        for (size_t j = 0; j < kSlicesPerKey; ++j) {
+            const size_t offset = i * kKeyBytes + j * kSliceSize;
+            put_ptrs.back().push_back(put_data.data() + offset);
+            upsert_ptrs.back().push_back(upsert_data.data() + offset);
+            dst_ptrs.back().push_back(dst_data.data() + offset);
+            sizes.back().push_back(kSliceSize);
+        }
+    }
+
+    ReplicateConfig config;
+    config.prefer_alloc_in_same_node = false;
+    auto put_results =
+        py_client_->batch_put_from_multi_buffers(keys, put_ptrs, sizes, config);
+    for (auto result : put_results) {
+        EXPECT_EQ(result, 0);
+    }
+
+    auto get_results =
+        py_client_->batch_get_into_multi_buffers(keys, dst_ptrs, sizes, false);
+    for (auto result : get_results) {
+        EXPECT_EQ(result, static_cast<int>(kKeyBytes));
+    }
+    EXPECT_EQ(dst_data, put_data);
+
+    auto upsert_results = py_client_->batch_upsert_from_multi_buffers(
+        keys, upsert_ptrs, sizes, config);
+    for (auto result : upsert_results) {
+        EXPECT_EQ(result, 0);
+    }
+
+    std::fill(dst_data.begin(), dst_data.end(), '\0');
+    get_results =
+        py_client_->batch_get_into_multi_buffers(keys, dst_ptrs, sizes, false);
+    for (auto result : get_results) {
+        EXPECT_EQ(result, static_cast<int>(kKeyBytes));
+    }
+    EXPECT_EQ(dst_data, upsert_data);
+
+    ASSERT_EQ(py_client_->unregister_buffer(put_data.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(upsert_data.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
+}
+
 TEST_F(RealClientTest, TestPutGetSessionRanges) {
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
         << "Failed to start in-proc master";
