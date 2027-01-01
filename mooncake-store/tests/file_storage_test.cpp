@@ -2806,6 +2806,49 @@ class FileStorageTest : public ::testing::Test {
         join_rescan();
         EXPECT_EQ(backend->scan_calls.load(), 1);
     }
+
+    void RunInitDefersRescanWhenMasterUnreachable() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = *created;
+
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/init_master_unreachable";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        {
+            BucketStorageBackend backend(config, BucketBackendConfig{});
+            ASSERT_TRUE(backend.Init());
+            std::string value = "persisted";
+            ASSERT_TRUE(backend.BatchOffload(
+                {{"key", {{value.data(), value.size()}}}}, nullptr));
+        }
+
+        FileStorage storage(config, client, endpoint);
+        // The master goes away after the disk tier is mounted and before the
+        // startup scan registers the persisted keys. A call on a pooled
+        // connection still fails as RPC_FAIL, so use those up first.
+        ErrorCode error = ErrorCode::OK;
+        auto init = storage.Init([&] {
+            master.Stop();
+            for (int i = 0;
+                 i < 10 && error != ErrorCode::OFFLOAD_NOT_DISPATCHED; ++i) {
+                auto result = client->NotifyOffloadSuccess(
+                    std::vector<OffloadTaskItem>{}, {});
+                if (!result) error = result.error();
+            }
+        });
+        ASSERT_EQ(error, ErrorCode::OFFLOAD_NOT_DISPATCHED);
+        EXPECT_TRUE(init) << toString(init.error());
+        EXPECT_TRUE(storage.metadata_resync_pending_.load());
+    }
 };
 
 TEST_F(FileStorageTest, SkippedOffloadAllDuplicatesReleaseSourceTasks) {
@@ -5372,6 +5415,10 @@ TEST_F(FileStorageTest,
 
 TEST_F(FileStorageTest, FailedMetadataRescanRetriesOnlyOnMaintenanceTicks) {
     RunFailedMetadataRescanRetryGate();
+}
+
+TEST_F(FileStorageTest, InitDefersRescanWhenMasterUnreachable) {
+    RunInitDefersRescanWhenMasterUnreachable();
 }
 
 TEST(FileStorageHeartbeatScheduleTest, BusyPollingPreservesRegularMaintenance) {

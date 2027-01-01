@@ -527,6 +527,7 @@ tl::expected<void, ErrorCode> FileStorage::Init(
         if (scan_meta_result.error() ==
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
             scan_meta_result.error() == ErrorCode::RPC_FAIL ||
+            scan_meta_result.error() == ErrorCode::OFFLOAD_NOT_DISPATCHED ||
             scan_meta_result.error() == ErrorCode::INTERNAL_ERROR) {
             // A restarted owner may mount before the old incarnation expires.
             // Reuse the existing heartbeat rescan retry after that fence opens.
