@@ -589,6 +589,22 @@ class PyClient {
         const BeginWeightImportRequest &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    virtual WeightRpcResult<WeightRevisionMetadata> begin_weight_upsert(
+        const BeginWeightUpsertRequest &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual WeightRpcResult<WeightLineageMetadata> commit_weight_upsert(
+        const CommitWeightUpsertRequest &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual WeightRpcResult<WeightLineageMetadata> abort_weight_upsert(
+        const AbortWeightUpsertRequest &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual WeightRpcResult<WeightLineageMetadata> get_weight_lineage(
+        const GetWeightLineageRequest &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     virtual WeightRpcResult<WeightRevisionMetadata> commit_weight_import(
         const CommitWeightImportRequest &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -603,6 +619,10 @@ class PyClient {
     }
     virtual WeightRpcResult<ListWeightRevisionsResponse> list_weight_revisions(
         const ListWeightRevisionsRequest &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual WeightRpcResult<WeightRevisionMetadata> update_weight_policy(
+        const UpdateWeightPolicyRequest &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     virtual WeightRpcResult<WeightRevisionLease> acquire_weight_revision_lease(
