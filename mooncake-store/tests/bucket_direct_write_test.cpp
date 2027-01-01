@@ -437,5 +437,143 @@ TEST_P(BucketDirectWriteTest, ConcurrentWritersKeepSeparateBuffers) {
 INSTANTIATE_TEST_SUITE_P(WriteModes, BucketDirectWriteTest,
                          ::testing::ValuesIn(WriteModes()));
 
+TEST(BucketDirectReadTest, TryBatchLoadDirectAlignmentAndFallback) {
+    const auto root =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_bucket_direct_read_" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() { std::filesystem::remove_all(dir); }
+    } cleanup{root};
+    std::filesystem::create_directories(root);
+
+    auto make_aligned_buf = [](size_t size) {
+        void* raw = nullptr;
+        EXPECT_EQ(posix_memalign(&raw, 4096, size), 0);
+        return std::unique_ptr<char, decltype(&std::free)>(
+            static_cast<char*>(raw), &std::free);
+    };
+
+    // 1. Aligned direct write + io_uring: aligned 4KiB reads succeed directly,
+    //    while unaligned buffer pointers or unaligned value sizes fall back.
+    {
+        const auto dir = root / "aligned_uring";
+        std::filesystem::create_directories(dir);
+        FileStorageConfig file_cfg;
+        file_cfg.storage_filepath = dir.string();
+        file_cfg.storage_paths = {dir.string()};
+        file_cfg.use_uring = true;
+        BucketBackendConfig bucket_cfg;
+        bucket_cfg.aligned_direct_write = true;
+
+        BucketStorageBackend backend(file_cfg, bucket_cfg);
+        ASSERT_TRUE(backend.Init());
+
+        std::string aligned_val(8192, 'A');
+        std::string odd_val(5000, 'B');
+        std::unordered_map<std::string, std::vector<Slice>> batch{
+            {"k_aligned", {Slice{aligned_val.data(), aligned_val.size()}}},
+            {"k_odd", {Slice{odd_val.data(), odd_val.size()}}},
+        };
+        ASSERT_TRUE(backend.BatchOffload(
+            batch, [](const auto&, auto&) { return ErrorCode::OK; }));
+
+        // Aligned buffer + aligned size -> direct read succeeds.
+        auto dst = make_aligned_buf(8192);
+        std::memset(dst.get(), 0, 8192);
+        std::unordered_map<std::string, Slice> direct_req{
+            {"k_aligned", Slice{dst.get(), 8192}},
+        };
+        auto res = backend.TryBatchLoadDirect(direct_req);
+#ifdef USE_URING
+        ASSERT_TRUE(res.has_value());
+        ASSERT_TRUE(res->has_value());
+        EXPECT_EQ(std::string_view(dst.get(), 8192), aligned_val);
+#else
+        EXPECT_FALSE(res.has_value());
+#endif
+
+        // Unaligned destination pointer -> must decline (std::nullopt) when
+        // USE_URING is enabled so O_DIRECT cannot overrun caller memory.
+        auto oversz = make_aligned_buf(12288);
+        std::memset(oversz.get(), 0x55, 12288);
+        std::unordered_map<std::string, Slice> unaligned_ptr_req{
+            {"k_aligned", Slice{oversz.get() + 17, 8192}},
+        };
+        auto res_unaligned_ptr = backend.TryBatchLoadDirect(unaligned_ptr_req);
+        EXPECT_FALSE(res_unaligned_ptr.has_value());
+
+        // Unaligned value size -> must decline under USE_URING.
+        auto dst_odd = make_aligned_buf(8192);
+        std::unordered_map<std::string, Slice> unaligned_sz_req{
+            {"k_odd", Slice{dst_odd.get(), odd_val.size()}},
+        };
+        auto res_unaligned_sz = backend.TryBatchLoadDirect(unaligned_sz_req);
+        EXPECT_FALSE(res_unaligned_sz.has_value());
+    }
+
+    // 2. Packed (non-aligned) bucket + io_uring: on-disk offset is not 4KiB
+    //    aligned, so TryBatchLoadDirect must decline and fall back to staging.
+    {
+        const auto dir = root / "packed_uring";
+        std::filesystem::create_directories(dir);
+        FileStorageConfig file_cfg;
+        file_cfg.storage_filepath = dir.string();
+        file_cfg.storage_paths = {dir.string()};
+        file_cfg.use_uring = true;
+        BucketBackendConfig bucket_cfg;
+        bucket_cfg.aligned_direct_write = false;
+
+        BucketStorageBackend backend(file_cfg, bucket_cfg);
+        ASSERT_TRUE(backend.Init());
+
+        std::string val(8192, 'P');
+        std::unordered_map<std::string, std::vector<Slice>> batch{
+            {"k_packed", {Slice{val.data(), val.size()}}},
+        };
+        ASSERT_TRUE(backend.BatchOffload(
+            batch, [](const auto&, auto&) { return ErrorCode::OK; }));
+
+        auto dst = make_aligned_buf(8192);
+        std::unordered_map<std::string, Slice> req{
+            {"k_packed", Slice{dst.get(), 8192}},
+        };
+        auto res = backend.TryBatchLoadDirect(req);
+        EXPECT_FALSE(res.has_value());
+    }
+
+    // 3. Buffered POSIX mode (use_uring=false): decline direct read so callers
+    //    preserve PackedRead coalescing in staging.
+    {
+        const auto dir = root / "buffered_posix";
+        std::filesystem::create_directories(dir);
+        FileStorageConfig file_cfg;
+        file_cfg.storage_filepath = dir.string();
+        file_cfg.storage_paths = {dir.string()};
+        file_cfg.use_uring = false;
+        BucketBackendConfig bucket_cfg;
+        bucket_cfg.aligned_direct_write = true;
+
+        BucketStorageBackend backend(file_cfg, bucket_cfg);
+        ASSERT_TRUE(backend.Init());
+
+        std::string val(8192, 'B');
+        std::unordered_map<std::string, std::vector<Slice>> batch{
+            {"k_posix", {Slice{val.data(), val.size()}}},
+        };
+        ASSERT_TRUE(backend.BatchOffload(
+            batch, [](const auto&, auto&) { return ErrorCode::OK; }));
+
+        auto dst = make_aligned_buf(8192);
+        std::unordered_map<std::string, Slice> req{
+            {"k_posix", Slice{dst.get(), 8192}},
+        };
+        auto res = backend.TryBatchLoadDirect(req);
+        EXPECT_FALSE(res.has_value());
+    }
+}
+
 }  // namespace
 }  // namespace mooncake::test
