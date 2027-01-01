@@ -13,6 +13,10 @@ namespace mooncake {
 
 TransferSubmitterConfig TransferSubmitterConfig::FromEnvironment() {
     TransferSubmitterConfig config;
+    config.batch_get_inflight_bytes =
+        Environ::ReadOr(TransferSubmitterEnvironmentVariables::
+                            MC_STORE_BATCH_GET_INFLIGHT_BYTES,
+                        config.batch_get_inflight_bytes);
     auto value =
         Environ::Read(TransferSubmitterEnvironmentVariables::MC_STORE_MEMCPY);
     if (!value.has_value()) {
