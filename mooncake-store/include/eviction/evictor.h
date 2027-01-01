@@ -41,6 +41,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 #include <memory>
 #include <mutex>
@@ -105,6 +106,13 @@ class Evictor {
     // during the run join the next one.
     Report Run(const Scope& scope, const ObjectGoal& goal);
     Report Run(const TenantId& tenant_id, const ByteGoal& goal);
+
+    // For pool allocation pressure, try one object among at most max_entries
+    // of the oldest due rank. Never takes a group or enters the fallback.
+    // The predicate runs under the key lock, before the normal policy.
+    Report TryReclaimOne(
+        const TenantId& tenant_id, size_t max_entries,
+        const std::function<bool(const ObjectMetadata&)>& matches);
 
    private:
     struct Aim;
