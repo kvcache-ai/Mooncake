@@ -1,7 +1,6 @@
 use super::super::{
-    refresh_cold_tier_device_cache, ClockEntryId, DebugEvictAllResult, ObjectRoute,
-    OperationTracker, PendingOffloadPrepareOutcome, RestorePromotionQueue, Result,
-    StorageOwnerState,
+    ClockEntryId, DebugEvictAllResult, ObjectRoute, OperationTracker, PendingOffloadPrepareOutcome,
+    RestorePromotionQueue, Result, StorageOwnerState,
 };
 use super::{payload_checksum, pin_local_hot_replica_payload};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,8 +30,8 @@ impl StorageOwnerState {
                 break;
             }
             match self.evict_one_blocking_with_outcome(None) {
-                Ok(outcome) if outcome.made_progress => {
-                    result.evicted = result.evicted.saturating_add(1);
+                Ok(outcome) if outcome.made_progress() => {
+                    result.evicted = result.evicted.saturating_add(usize::from(outcome.evicted));
                     if outcome.dropped_without_cold {
                         result.dropped_without_cold = result.dropped_without_cold.saturating_add(1);
                     }
@@ -98,8 +97,7 @@ impl StorageOwnerState {
         let pending_delete_ids = self
             .pending_deletes
             .lock()
-            .entries
-            .values()
+            .tokens()
             .map(|entry| ClockEntryId {
                 route_key: entry.route_key.clone(),
                 segment_name: entry.identity.segment_name.clone(),
@@ -197,10 +195,9 @@ impl StorageOwnerState {
         &self,
         route: &ObjectRoute,
     ) -> Result<Option<ObjectRoute>> {
-        if route.cold_backing.is_none()
-            && !self.cold_tier_devices.nof_targets.is_empty()
-            && !self.cold_tier_devices.nof_targets.is_managed()
-        {
+        // Object targets keep placement inside the provider. A physical target has to
+        // publish cold_backing before its hot replica is dropped, or the object disappears.
+        if route.cold_backing.is_none() && self.cold_tier_devices.nof_targets.is_object() {
             return self.ensure_request_local_nof_copy(route);
         }
         let cold_state = route
@@ -284,11 +281,10 @@ impl StorageOwnerState {
         let tracker = OperationTracker::new("storage_owner_eviction_forced_offload");
         let result = (|| {
             let devices = if self.cold_tier_devices.has_any_local_backend() {
-                let devices = match self.cold_tier_devices.devices.lock().snapshot() {
+                let cached = self.cold_tier_devices.devices.lock().snapshot();
+                let devices = match cached {
                     Some(devices) => devices,
-                    None => refresh_cold_tier_device_cache(
-                        self.metadata.as_ref(),
-                        &self.cold_tier_devices.devices,
+                    None => self.cold_tier_devices.refresh_device_cache(
                         "cold_tier_device_snapshot_eviction_offload_prepare",
                     )?,
                 };

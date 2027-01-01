@@ -28,6 +28,7 @@ constexpr int64_t kMillisToNano = 1000000;
 constexpr size_t kAsyncTaskLimit = 100;
 constexpr int32_t kDefaultDisconnectTime = 1000;
 constexpr int64_t kQueryPollIntervalMicros = 1;
+constexpr int64_t kQuerySpinWindowNs = 20'000'000;  // 20 ms
 }  // namespace
 
 AsyncTransferExecutor::AsyncTransferExecutor(const InitParams& params)
@@ -71,24 +72,21 @@ void AsyncTransferExecutor::finalize() {
 
 TransferExecutorBase::ExecuteResult AsyncTransferExecutor::execute(
     size_t local_engine_idx, const std::string& target_adxl_engine_name,
-    adxl::TransferOp operation,
-    const std::vector<Transport::Slice*>& slice_list) {
+    hixl::TransferOp operation, std::vector<Transport::Slice*>& slice_list,
+    const std::shared_ptr<TransferMetadata::SegmentDesc>& target_segment_desc) {
     if (local_engine_idx >= adxl_engines_.size()) {
         LOG(ERROR) << "Invalid local_engine_idx: " << local_engine_idx;
-        return {.ret = -1, .status = adxl::FAILED, .retryable = false};
+        return {.ret = -1, .status = hixl::FAILED, .retryable = false};
     }
 
     if (!params_.auto_connect) {
         int ret = checkAndConnect(local_engine_idx, target_adxl_engine_name);
         if (ret != 0) {
-            return {.ret = -1, .status = adxl::FAILED, .retryable = true};
+            return {.ret = -1, .status = hixl::FAILED, .retryable = true};
         }
     }
 
-    auto start_time = getCurrentTimeInNano();
-    for (auto* slice : slice_list) {
-        slice->ascend_direct.start_time = start_time;
-    }
+    const auto start_time = getCurrentTimeInNano();
 
     {
         std::unique_lock<std::mutex> lock(async_task_mutex_);
@@ -96,41 +94,35 @@ TransferExecutorBase::ExecuteResult AsyncTransferExecutor::execute(
             return !running_ || active_async_tasks_ < kAsyncTaskLimit;
         });
         if (!running_) {
-            return {.ret = -1, .status = adxl::FAILED, .retryable = false};
+            return {.ret = -1, .status = hixl::FAILED, .retryable = false};
         }
         active_async_tasks_++;
     }
 
-    std::vector<adxl::TransferOpDesc> op_descs;
-    op_descs.reserve(slice_list.size());
-    for (const auto* slice : slice_list) {
-        adxl::TransferOpDesc op_desc{};
-        op_desc.local_addr = reinterpret_cast<uintptr_t>(slice->source_addr);
-        op_desc.remote_addr =
-            reinterpret_cast<uintptr_t>(slice->ascend_direct.dest_addr);
-        op_desc.len = slice->length;
-        op_descs.emplace_back(op_desc);
-    }
+    auto op_descs = buildMergedOpDescs(slice_list, target_segment_desc);
 
-    adxl::TransferReq req_handle;
+    hixl::TransferReq req_handle = nullptr;
     auto status = adxl_engines_[local_engine_idx]->TransferAsync(
         target_adxl_engine_name.c_str(), operation, op_descs,
-        adxl::TransferArgs(), req_handle);
+        hixl::TransferArgs(), req_handle);
 
-    if (status == adxl::SUCCESS) {
+    if (status == hixl::SUCCESS) {
         recordConnectedSegment(local_engine_idx, target_adxl_engine_name);
+        if (!slice_list.empty()) {
+            slice_list[0]->ascend_direct.start_time = start_time;
+            slice_list[0]->ascend_direct.handle = req_handle;
+        }
         QueryBatch batch;
-        batch.slices = slice_list;
+        batch.slices = std::move(slice_list);
         batch.engine_idx = local_engine_idx;
         batch.target_adxl_engine_name = target_adxl_engine_name;
-
-        for (auto* slice : slice_list) {
-            slice->ascend_direct.handle = req_handle;
-        }
+        batch.req_handle = req_handle;
+        batch.start_time = start_time;
 
         {
             std::unique_lock<std::mutex> lock(query_mutex_);
             query_slice_queue_.push(std::move(batch));
+            query_queue_non_empty_.store(true, std::memory_order_release);
         }
         query_cv_.notify_one();
         return {.ret = 0, .status = status, .retryable = false};
@@ -158,12 +150,16 @@ void AsyncTransferExecutor::drainInFlightTransfers() {
 void AsyncTransferExecutor::queryThreadLoop() {
     std::vector<QueryBatch> pending_batches;
     pending_batches.reserve(64);
+    int64_t last_progress_ns = 0;
 
     while (running_) {
+        const size_t before_fetch = pending_batches.size();
         fetchPendingBatches(pending_batches);
         if (pending_batches.empty()) {
+            last_progress_ns = 0;
             continue;
         }
+        bool made_progress = pending_batches.size() != before_fetch;
 
         size_t i = 0;
         while (i < pending_batches.size()) {
@@ -174,6 +170,7 @@ void AsyncTransferExecutor::queryThreadLoop() {
                 ++i;
                 continue;
             }
+            made_progress = true;
 
             if (poll_result.fail_entire_route) {
                 const std::string& reason =
@@ -196,8 +193,18 @@ void AsyncTransferExecutor::queryThreadLoop() {
         }
 
         if (!pending_batches.empty()) {
-            std::this_thread::sleep_for(
-                std::chrono::microseconds(kQueryPollIntervalMicros));
+            const int64_t now_ns = getCurrentTimeInNano();
+            if (made_progress || last_progress_ns == 0) {
+                last_progress_ns = now_ns;
+            }
+            // Avoid Linux clock_nanosleep timer-slack (~50-100 us) on active
+            // transfers while still sleeping during long stalls/timeouts.
+            if (now_ns - last_progress_ns < kQuerySpinWindowNs) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(
+                    std::chrono::microseconds(kQueryPollIntervalMicros));
+            }
         }
     }
     abandonInFlightBatches(pending_batches);
@@ -211,6 +218,7 @@ void AsyncTransferExecutor::abandonInFlightBatches(
             pending.emplace_back(std::move(query_slice_queue_.front()));
             query_slice_queue_.pop();
         }
+        query_queue_non_empty_.store(false, std::memory_order_release);
     }
     for (auto& batch : pending) {
         markBatchFailed(batch, "Async executor stopped", false);
@@ -220,6 +228,10 @@ void AsyncTransferExecutor::abandonInFlightBatches(
 
 void AsyncTransferExecutor::fetchPendingBatches(
     std::vector<QueryBatch>& out_batches) {
+    if (!out_batches.empty() &&
+        !query_queue_non_empty_.load(std::memory_order_acquire)) {
+        return;
+    }
     std::unique_lock<std::mutex> lock(query_mutex_);
     if (out_batches.empty()) {
         query_cv_.wait(
@@ -232,6 +244,7 @@ void AsyncTransferExecutor::fetchPendingBatches(
         out_batches.emplace_back(std::move(query_slice_queue_.front()));
         query_slice_queue_.pop();
     }
+    query_queue_non_empty_.store(false, std::memory_order_release);
 }
 
 void AsyncTransferExecutor::markBatchFailed(QueryBatch& batch,
@@ -247,9 +260,8 @@ void AsyncTransferExecutor::markBatchFailed(QueryBatch& batch,
 }
 
 void AsyncTransferExecutor::failAllPendingOnRoute(
-    size_t engine_idx, const std::string& target,
-    std::vector<QueryBatch>& pending, const std::string& reason,
-    bool adxl_already_disconnected) {
+    size_t engine_idx, std::string target, std::vector<QueryBatch>& pending,
+    const std::string& reason, bool adxl_already_disconnected) {
     LOG(ERROR) << reason;
     bool cleaned_up = false;
     for (size_t j = 0; j < pending.size();) {
@@ -309,14 +321,13 @@ void AsyncTransferExecutor::processOneBatch(QueryBatch& batch,
         last_context_engine_idx_ = batch.engine_idx;
     }
 
-    auto handle =
-        static_cast<adxl::TransferReq>(batch.slices[0]->ascend_direct.handle);
+    auto handle = batch.req_handle;
 
-    adxl::TransferStatus task_status;
+    hixl::TransferStatus task_status;
     auto ret =
         adxl_engines_[batch.engine_idx]->GetTransferStatus(handle, task_status);
 
-    if (ret != adxl::SUCCESS || task_status == adxl::TransferStatus::FAILED) {
+    if (ret != hixl::SUCCESS || task_status == hixl::TransferStatus::FAILED) {
         result.done = true;
         result.fail_entire_route = true;
         result.adxl_already_disconnected = true;
@@ -328,10 +339,8 @@ void AsyncTransferExecutor::processOneBatch(QueryBatch& batch,
         return;
     }
 
-    if (task_status == adxl::TransferStatus::COMPLETED) {
-        for (auto* slice : batch.slices) {
-            slice->markSuccess();
-        }
+    if (task_status == hixl::TransferStatus::COMPLETED) {
+        Transport::Slice::markSuccessBatch(batch.slices);
         if (params_.use_short_connection) {
             disconnect(batch.engine_idx, batch.target_adxl_engine_name,
                        params_.connect_timeout);
@@ -342,8 +351,7 @@ void AsyncTransferExecutor::processOneBatch(QueryBatch& batch,
     }
 
     auto now = getCurrentTimeInNano();
-    if (now - batch.slices[0]->ascend_direct.start_time >
-        transfer_timeout_in_nano_) {
+    if (now - batch.start_time > transfer_timeout_in_nano_) {
         result.done = true;
         result.fail_entire_route = true;
         result.fail_reason =

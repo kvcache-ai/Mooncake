@@ -50,6 +50,9 @@ class MooncakeWorkTracker final {
     // Captured CUDA work stays retained while graph capture is active because
     // querying its event is illegal on a capturing CUDA context.
     void notifyCapture(bool capturing) noexcept;
+    bool hasActiveCapture() const noexcept {
+        return capture_depth_.load(std::memory_order_relaxed) > 0;
+    }
 
    private:
     friend class MooncakeWorkCpu;
@@ -93,9 +96,12 @@ class MooncakeWorkCpu : public ::c10d::Work {
     std::shared_ptr<::mooncakePgCompletion> completion_;
     FailedRanksHint failed_ranks_hint_;
     std::shared_ptr<MooncakeWorkTracker> tracker_;
+    std::mutex mutex_;
     std::vector<at::Tensor> keep_alive_;
     // Idempotent wrapper around the optional callback.
     std::function<void()> post_completion_;
+    std::atomic<bool> released_{false};
+    void releaseCompleted();
 };
 
 class MooncakeWorkCuda : public ::c10d::Work {
@@ -121,7 +127,9 @@ class MooncakeWorkCuda : public ::c10d::Work {
     bool is_captured_ = false;
     FailedRanksHint failed_ranks_hint_;
     std::shared_ptr<MooncakeWorkTracker> tracker_;
+    std::mutex mutex_;
     std::vector<at::Tensor> keep_alive_;
+    std::atomic<bool> keep_alive_released_{false};
 };
 
 class MooncakeBarrierWorkCuda : public MooncakeWorkCuda {
@@ -150,9 +158,12 @@ class MooncakeP2PWork : public ::c10d::Work {
     std::shared_ptr<::mooncakePgCompletion> completion_;
     FailedRanksHint failed_ranks_hint_;
     std::shared_ptr<MooncakeWorkTracker> tracker_;
+    std::mutex mutex_;
     std::vector<at::Tensor> keep_alive_;
     // Idempotent wrapper around the optional callback.
     std::function<void()> post_completion_;
+    std::atomic<bool> released_{false};
+    void releaseCompleted();
 };
 
 }  // namespace mooncake

@@ -124,6 +124,11 @@ class MnnvlTransport : public Transport {
     virtual Status getTransferStatus(SubBatchRef batch, int task_id,
                                      TransferStatus &status);
 
+    Status validateSubBatchStreamWait(SubBatchRef batch,
+                                      void *stream) const override;
+
+    Status waitSubBatchOnStream(SubBatchRef batch, void *stream) override;
+
     virtual Status addMemoryBuffer(BufferDesc &desc,
                                    const MemoryOptions &options);
 
@@ -136,13 +141,6 @@ class MnnvlTransport : public Transport {
     Status unmapRemoteMemory(SegmentID peer, void *address) override;
 
     virtual bool supportsProducerEvent() const { return true; }
-
-    bool strictFabricEgm() const {
-        return installed_ && egm_enabled_ && egm_strict_ &&
-               handle_type_ == CU_MEM_HANDLE_TYPE_FABRIC;
-    }
-    Status getEgmNumaNodes(std::vector<int> &nodes, bool nearest);
-    Status getEgmGranularity(int node, size_t &granularity);
 
     virtual Status allocateLocalMemory(void **addr, size_t size,
                                        MemoryOptions &options);

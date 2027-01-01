@@ -33,18 +33,22 @@
 #include <json/json.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -52,6 +56,7 @@
 #include <vector>
 
 #include "common.h"
+#include "config.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
 
@@ -598,7 +603,9 @@ static_assert(sizeof(TestSessionHeader) == 24,
 // SegmentDesc returned by getSegmentDescByID().
 class LocalHttpMetadataServer {
    public:
-    LocalHttpMetadataServer() {
+    // on_put runs on the server thread before a PUT is stored and answered.
+    explicit LocalHttpMetadataServer(std::function<void()> on_put = {})
+        : on_put_(std::move(on_put)) {
         listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
         if (listen_fd_ < 0) return;
         int one = 1;
@@ -790,6 +797,7 @@ class LocalHttpMetadataServer {
         std::string body = "{}";
         int status = 200;
         if (method == "PUT") {
+            if (on_put_) on_put_();
             const size_t header_end = request.find("\r\n\r\n");
             const std::string value = request.substr(header_end + 4);
             std::lock_guard<std::mutex> lock(values_mutex_);
@@ -834,6 +842,7 @@ class LocalHttpMetadataServer {
     std::atomic<bool> stopped_{false};
     std::mutex values_mutex_;
     std::unordered_map<std::string, std::string> values_;
+    std::function<void()> on_put_;
 };
 
 // Minimal legacy-server behavior for a flagged WRITE: v1 does not recognize
@@ -4636,3 +4645,178 @@ TEST(TcpWriteVisibilityTest, RpcMetadataRefreshInvalidatesCachedHost) {
 }
 
 #endif
+
+namespace {
+// Forks children that keep a copy of every descriptor the process has open at
+// the time of the fork. They exit when this object is destroyed.
+class ScopedDescriptorHoldingChildren {
+   public:
+    ScopedDescriptorHoldingChildren() { ok_ = pipe(pipe_) == 0; }
+    ~ScopedDescriptorHoldingChildren() {
+        close(pipe_[1]);
+        for (pid_t child : children_) (void)waitpid(child, nullptr, 0);
+        close(pipe_[0]);
+    }
+    bool ok() const { return ok_; }
+
+    void forkChild() {
+        const pid_t child = fork();
+        if (child == 0) {
+            // Block until the parent closes the write end of the pipe.
+            close(pipe_[1]);
+            char byte;
+            while (read(pipe_[0], &byte, 1) < 0 && errno == EINTR) {
+            }
+            _exit(0);
+        }
+        if (child > 0) children_.push_back(child);
+    }
+
+   private:
+    int pipe_[2] = {-1, -1};
+    bool ok_ = false;
+    std::vector<pid_t> children_;
+};
+
+// Narrows the engine's port range to `count` consecutive ports and holds each
+// of them with a socket that is bound with SO_REUSEADDR and does not listen.
+class ScopedBusyPortRange {
+   public:
+    explicit ScopedBusyPortRange(uint16_t count)
+        : saved_min_(globalConfig().rpc_min_port),
+          saved_max_(globalConfig().rpc_max_port) {
+        // Stay clear of the default range, which other test processes use.
+        for (uint16_t first = 20000; first < 30000; first += count) {
+            if (!holdAll(first, count)) continue;
+            first_ = first;
+            globalConfig().rpc_min_port = first;
+            globalConfig().rpc_max_port = first + count - 1;
+            return;
+        }
+    }
+    ~ScopedBusyPortRange() {
+        closeAll();
+        globalConfig().rpc_min_port = saved_min_;
+        globalConfig().rpc_max_port = saved_max_;
+    }
+    bool ok() const { return !fds_.empty(); }
+
+    // Frees one port of the range and returns it.
+    uint16_t release(size_t index) {
+        close(fds_[index]);
+        fds_[index] = -1;
+        return first_ + index;
+    }
+
+    // Moves every port to an IPv6-only socket, which leaves 0.0.0.0:port
+    // free. Returns false on a host without IPv6.
+    bool holdOverIPv6Only() {
+        for (size_t i = 0; i < fds_.size(); ++i) {
+            sockaddr_in6 addr{};
+            addr.sin6_family = AF_INET6;
+            addr.sin6_port = htons(first_ + i);
+            const int one = 1;
+            const int fd = socket(AF_INET6, SOCK_STREAM, 0);
+            if (fd < 0) return false;
+            close(fds_[i]);
+            fds_[i] = fd;
+            if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) ||
+                bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)))
+                return false;
+        }
+        return true;
+    }
+
+   private:
+    bool holdAll(uint16_t first, uint16_t count) {
+        for (uint16_t i = 0; i < count; ++i) {
+            // A bind with SO_REUSEADDR also succeeds on a port that the
+            // engine cannot bind, so check the port without the option first.
+            const int probe = bindPort(first + i, false);
+            if (probe >= 0) close(probe);
+            const int fd = probe >= 0 ? bindPort(first + i, true) : -1;
+            if (fd < 0) {
+                closeAll();
+                return false;
+            }
+            fds_.push_back(fd);
+        }
+        return true;
+    }
+
+    static int bindPort(uint16_t port, bool reuse_address) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(port);
+        const int one = reuse_address ? 1 : 0;
+        const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0 &&
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0 &&
+            bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0)
+            return fd;
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+
+    void closeAll() {
+        for (int fd : fds_)
+            if (fd >= 0) close(fd);
+        fds_.clear();
+    }
+
+    const uint16_t saved_min_;
+    const uint16_t saved_max_;
+    uint16_t first_ = 0;
+    std::vector<int> fds_;
+};
+}  // namespace
+
+TEST(TcpWriteVisibilityTest, InstallSurvivesForkWhilePublishingSegment) {
+    // install() publishes the segment with a PUT. A child forked during that
+    // PUT keeps every descriptor the engine has open at that point, including
+    // any socket that holds the data port.
+    ScopedDescriptorHoldingChildren children;
+    ASSERT_TRUE(children.ok());
+    LocalHttpMetadataServer metadata_server([&] { children.forkChild(); });
+    ASSERT_TRUE(metadata_server.ok());
+
+    EngineHandle h;
+    h.init(metadata_server.uri(), "127.0.0.2:18062", 64 * 1024);
+    ASSERT_TRUE(h.ok);
+    EXPECT_EQ(runOne(h.engine.get(), makeWriteRequest(h, 1)),
+              TransferStatusEnum::COMPLETED);
+}
+
+TEST(TcpWriteVisibilityTest, InstallListensOnAFreePortAmongBusyOnes) {
+    ScopedBusyPortRange range(32);
+    ASSERT_TRUE(range.ok());
+    // One port for the RPC listener and one for the data listener.
+    const std::set<uint16_t> free_ports = {range.release(5), range.release(20)};
+
+    EngineHandle h;
+    h.init(P2PHANDSHAKE, "127.0.0.1:0", 64 * 1024);
+    ASSERT_TRUE(h.ok);
+    auto desc = h.engine->getMetadata()->getSegmentDescByID(h.segment_id);
+    ASSERT_NE(desc, nullptr);
+    EXPECT_EQ(free_ports.count(desc->tcp_data_port), 1u);
+    EXPECT_EQ(runOne(h.engine.get(), makeWriteRequest(h, 1)),
+              TransferStatusEnum::COMPLETED);
+}
+
+TEST(TcpWriteVisibilityTest, InstallFailsWhenEveryPortInRangeIsBusy) {
+    auto engine = std::make_unique<TransferEngine>(false);
+    ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1:0", "127.0.0.1", 0), 0);
+    ScopedBusyPortRange range(4);
+    ASSERT_TRUE(range.ok());
+    EXPECT_EQ(engine->installTransport("tcp", nullptr), nullptr);
+}
+
+TEST(TcpWriteVisibilityTest, InstallFailsWhenEveryPortIsBusyOverIPv6) {
+    auto engine = std::make_unique<TransferEngine>(false);
+    ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1:0", "127.0.0.1", 0), 0);
+    ScopedBusyPortRange range(4);
+    ASSERT_TRUE(range.ok());
+    if (!range.holdOverIPv6Only()) GTEST_SKIP() << "cannot bind IPv6 sockets";
+    EXPECT_EQ(engine->installTransport("tcp", nullptr), nullptr);
+}

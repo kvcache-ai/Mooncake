@@ -30,7 +30,10 @@ precedence over missing timestamps; ties (including two missing timestamps)
 select the larger slice index. Untouched slices have no retained evidence.
 Each slice retains only its latest recorded evidence, so this is not an event
 history. `resolved` means that the selected slice has returned to normal.
-The supported RDMA task has one logical attempt, reported as attempt ID 1.
+The supported RDMA task has one logical attempt; `attempt_id` (`observed=true`,
+value `1`) is populated once a congestion observation is allocated on an
+abnormal event. On the fast path for a healthy `NORMAL` RDMA task with no
+anomalies, `attempt_id.observed` remains `false`.
 Fields with `observed=false` in C++, or without their `TASK_CONGESTION_HAS_*`
 bit in C, have no observed value. A zero is not a substitute for missing data.
 

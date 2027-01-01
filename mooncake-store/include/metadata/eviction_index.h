@@ -2,8 +2,9 @@
 
 // EvictionIndex: the order in which eviction visits one namespace's objects.
 // The namespace owns one and tells it about every key the route hands out: a
-// read as its read guard is released, a write as its write guard is. Eviction
-// reads it through a cursor.
+// read as its read guard is released, a write as its write guard is. Only the
+// namespace does: eviction reads it through a cursor and changes nothing in
+// it.
 //
 // An entry is what eviction takes together: one key, or the members of a
 // group, whose shared lease makes them due together. The index files a group
@@ -11,12 +12,17 @@
 //
 // An index may rank keys however it likes (by lease deadline, by access
 // frequency, by size) as long as it keeps one rule: the rank a key is filed at
-// is never later than the rank it really has. A read may raise a key's real
-// rank without telling the index, which then catches up when the cursor's
-// StillAt is asked about the key under its write lock: that release files the
-// key again at its real rank. So an index only has to watch reads when a read
-// can lower a rank, and says so at construction; the route skips the read hook
-// for every other index.
+// is never later than the rank it really has, unless that rank is already due
+// by the time the real one falls below it. A read may raise a key's real rank
+// without telling the index, which then catches up when the cursor's StillAt
+// is asked about the key under its write lock: that release files the key
+// again at its real rank. So an index only has to watch reads when a read can
+// lower a key's real rank below a filed rank that is not due yet, and says so
+// at construction; the route skips the read hook for every other index.
+// (LeaseEvictionIndex, deferring soft pins, has the exception: a soft pin
+// that ran out is cleared under a read lock, which leaves the key filed at
+// the soft pin's rank, later than its lease's, but only once that rank is
+// due.)
 //
 // Lock order: whatever lock an index takes is a leaf under a key lock, and
 // nothing takes a key lock while holding it.
@@ -34,6 +40,8 @@
 
 namespace mooncake {
 namespace metadata {
+
+class Namespace;
 
 class EvictionIndex {
    public:
@@ -93,15 +101,6 @@ class EvictionIndex {
     EvictionIndex& operator=(const EvictionIndex&) = delete;
     virtual ~EvictionIndex() = default;
 
-    // Called as a read guard on the key is released, with the key's lock held
-    // shared, possibly by several readers at once; only when the index
-    // observes reads. It must not touch the slot's owner state, which the
-    // shared lock does not guard.
-    virtual void OnRead(const route::ReadGuard& guard) = 0;
-    // Called as a write guard on the key is released, with the key's lock
-    // held exclusively: files, refiles or drops the key to match the object
-    // it holds now.
-    virtual void OnWrite(const route::WriteGuard& guard) = 0;
     // A walk over the keys that may be due by `now`.
     [[nodiscard]] virtual std::unique_ptr<Cursor> Scan(
         Clock::time_point now) const = 0;
@@ -124,6 +123,19 @@ class EvictionIndex {
     [[nodiscard]] bool observes_reads() const { return observes_reads_; }
 
    private:
+    // The namespace that owns the index, as the route releases a guard.
+    friend class Namespace;
+
+    // Called as a read guard on the key is released, with the key's lock held
+    // shared, possibly by several readers at once; only when the index
+    // observes reads. It must not touch the slot's owner state, which the
+    // shared lock does not guard.
+    virtual void OnRead(const route::ReadGuard& guard) = 0;
+    // Called as a write guard on the key is released, with the key's lock
+    // held exclusively: files, refiles or drops the key to match the object
+    // it holds now.
+    virtual void OnWrite(const route::WriteGuard& guard) = 0;
+
     const bool observes_reads_;
 };
 

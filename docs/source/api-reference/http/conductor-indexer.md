@@ -60,7 +60,7 @@ publisher's hashing:
 
 | `strategy` | `algorithm` | `index_projection` | `python_hash_seed` |
 |---|---|---|---|
-| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | Required. The publisher's `PYTHONHASHSEED` as decimal text in `0..4294967295`, or `"random"`. |
+| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | Required. The publisher's `PYTHONHASHSEED` as decimal text in `0..4294967295`, `"random"`, or `"vllm-none-hash"` when `PYTHONHASHSEED` is unset. |
 | `sglang` or `sglang_bigram` | `sha256_raw` | `first64_be` | Optional and ignored. |
 
 `vllm_v1` hashes complete blocks only. `sglang` also hashes the final partial
@@ -70,6 +70,17 @@ profile; it appears in read responses but is not accepted as input.
 
 All services registered for the same `(tenant_id, model_name, lora_name,
 block_size)` context must use the same hash profile.
+
+For vLLM 0.31.0rc3 and later, Conductor matches `cache_salt` hashes only when it
+detected the version of an engine in that context at startup. A service
+registered through `POST /register` uses its context's encoding, or the vLLM
+0.29 encoding in a new context. See the
+[architecture](../../design/conductor/conductor-architecture-design.md#hash-profiles).
+
+With an EAGLE, EAGLE-3 or MTP drafter, vLLM 0.33 and later hashes each block
+together with the tokens that follow it. A block then matches only if the prompt
+also contains those tokens, so a prompt that ends at or just after a block
+boundary cannot match its last complete block on such an instance.
 
 ## HTTP APIs
 
@@ -338,7 +349,8 @@ the key itself, using the convention selected by the registered hash profile:
 
 - `vllm_v1`: the hex block hash in a vLLM or vLLM-Ascend Mooncake connector key
   (fields separated by `@`), or `connector_block_hash` when present, projected to
-  its low 64 bits;
+  its low 64 bits. For vLLM-Ascend, Conductor accepts `pcpN@dcpN`,
+  `pcp:N@dcp:N`, and `dcp:N`. Model names may contain `@`.
 - `sglang` / `sglang_bigram`: the 64-hex-character hash in an SGLang HiCache key,
   projected to its first 64 bits. Several component keys of one block, such as
   separate K and V objects, count as one block until the last is removed.

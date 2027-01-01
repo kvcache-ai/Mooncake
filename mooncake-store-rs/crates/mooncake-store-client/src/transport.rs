@@ -685,28 +685,6 @@ impl ClassicTeTransport {
         let allocations = self.allocations.lock();
         classic_buffer_location(&allocations, base, length)
     }
-
-    fn rebuild_engine_for_metadata_recovery(&self) -> Result<()> {
-        let allocations = self
-            .allocations
-            .lock()
-            .iter()
-            .map(|(addr, record)| (*addr, record.clone()))
-            .collect::<Vec<_>>();
-        let replacement = ClassicTransferEngine::new(&self.config, &self.segment_name)?;
-        for (addr, record) in &allocations {
-            self.register_memory_with_engine(
-                &replacement,
-                *addr as *mut c_void,
-                record.size,
-                &record.location,
-            )?;
-        }
-        let mut engine = self.engine.write();
-        let previous = std::mem::replace(&mut *engine, replacement);
-        drop(previous);
-        engine.republish_local_metadata()
-    }
 }
 
 fn classic_te_local_server_name(config: &ClassicEngineConfig, segment_name: &str) -> String {
@@ -1021,6 +999,13 @@ impl StoreTransport for HttpStoreTransport {
 }
 
 impl StoreTransport for ClassicTeTransport {
+    fn uses_auto_gid(&self) -> bool {
+        matches!(
+            self.config.transport_protocol(),
+            mooncake_store_rs_transport::ClassicTransportProtocol::Rdma
+        ) && self.config.gid_index_value().is_none()
+    }
+
     fn segment_name(&self) -> Result<String> {
         Ok(self.segment_name.clone())
     }
@@ -1063,7 +1048,14 @@ impl StoreTransport for ClassicTeTransport {
     }
 
     fn republish_local_metadata(&self) -> Result<()> {
-        self.rebuild_engine_for_metadata_recovery()
+        // Recovery must preserve registered memory, cached segment handles and
+        // outstanding batches. Replacing the engine invalidates all three.
+        if self.config.uses_p2p_handshake_metadata() {
+            // P2P metadata lives in the engine; there is no external copy to
+            // restore, and the existing handshake listener must stay alive.
+            return Ok(());
+        }
+        self.engine.write().republish_local_metadata()
     }
 
     fn local_segment_descriptor(&self) -> Result<Option<String>> {
@@ -1969,6 +1961,7 @@ pub(crate) fn wait_for_batch_completion_detailed(
     let started = Instant::now();
     let mut last_progress_at = started;
     let mut last_transferred_bytes = 0u64;
+    let mut poll_interval = INITIAL_BATCH_POLL_INTERVAL;
     loop {
         let progress = transport
             .overall_status(batch_id)
@@ -1999,21 +1992,44 @@ pub(crate) fn wait_for_batch_completion_detailed(
                 last_transferred_bytes,
             ));
         }
-        if now.duration_since(last_progress_at) >= stall_timeout {
+        let stalled_for = now.duration_since(last_progress_at);
+        if stalled_for >= stall_timeout {
             return Err(BatchWaitError::stall_timeout(
                 batch_id,
                 stall_timeout,
                 last_transferred_bytes,
             ));
         }
-        thread::sleep(Duration::from_millis(2));
+        let (delay, next_interval) = next_batch_poll(
+            poll_interval,
+            request_deadline - now,
+            stall_timeout - stalled_for,
+        );
+        thread::sleep(delay);
+        poll_interval = next_interval;
     }
 }
 
+const INITIAL_BATCH_POLL_INTERVAL: Duration = Duration::from_micros(10);
+
+fn next_batch_poll(
+    interval: Duration,
+    request_remaining: Duration,
+    stall_remaining: Duration,
+) -> (Duration, Duration) {
+    // A short stall budget can clip this sleep, but progress may renew it on the next poll.
+    let delay = interval.min(request_remaining).min(stall_remaining);
+    let next_interval = (interval * 2).min(Duration::from_millis(2));
+    (delay, next_interval)
+}
+
 #[cfg(test)]
-mod tests {
-    use std::collections::{BTreeMap, VecDeque};
+pub(crate) mod tests {
+    use std::collections::BTreeMap;
     use std::ffi::c_void;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -2027,25 +2043,29 @@ mod tests {
 
     use super::{
         classic_buffer_location, classic_te_local_server_name, classic_te_published_segment_name,
-        format_host_port, parse_rpc_server_address, registration_chunks, system_page_size,
-        wait_for_batch_completion, wait_for_batch_completion_detailed, BatchWaitFailureKind,
-        ClassicAllocationOwner, ClassicAllocationRecord, HttpStoreTransport,
-        HttpTransportServerHandle, StoreTransport,
+        format_host_port, next_batch_poll, parse_rpc_server_address, registration_chunks,
+        system_page_size, wait_for_batch_completion, wait_for_batch_completion_detailed,
+        BatchWaitFailureKind, ClassicAllocationOwner, ClassicAllocationRecord, ClassicTeTransport,
+        HttpStoreTransport, HttpTransportServerHandle, StoreTransport, INITIAL_BATCH_POLL_INTERVAL,
     };
 
-    struct ScriptedTransport {
-        statuses: Arc<Mutex<VecDeque<TransferProgress>>>,
+    pub(crate) struct ScriptedTransport<I> {
+        statuses: Mutex<I>,
     }
 
-    impl ScriptedTransport {
-        fn new(statuses: impl IntoIterator<Item = TransferProgress>) -> Self {
+    impl<I: Iterator<Item = TransferProgress>> ScriptedTransport<I> {
+        pub(crate) fn new(statuses: impl IntoIterator<IntoIter = I>) -> Self {
             Self {
-                statuses: Arc::new(Mutex::new(statuses.into_iter().collect())),
+                statuses: Mutex::new(statuses.into_iter()),
             }
         }
     }
 
-    impl StoreTransport for ScriptedTransport {
+    impl<I: Iterator<Item = TransferProgress> + Send> StoreTransport for ScriptedTransport<I> {
+        fn uses_auto_gid(&self) -> bool {
+            true
+        }
+
         fn segment_name(&self) -> Result<String> {
             Err(StoreError::Unsupported("unused in test".to_string()))
         }
@@ -2108,15 +2128,11 @@ mod tests {
         }
 
         fn overall_status(&self, _batch_id: u64) -> Result<TransferProgress> {
-            let progress = self
+            Ok(self
                 .statuses
                 .lock()
-                .pop_front()
-                .unwrap_or(TransferProgress {
-                    status: TransferStatus::Completed,
-                    transferred_bytes: 0,
-                });
-            Ok(progress)
+                .next()
+                .expect("unexpected extra status poll"))
         }
     }
 
@@ -2157,60 +2173,62 @@ mod tests {
         assert!(error.to_string().contains("failed"));
     }
 
-    #[test]
-    fn wait_for_batch_completion_times_out_when_progress_never_completes() {
-        let transport = ScriptedTransport::new([
-            TransferProgress {
-                status: TransferStatus::Waiting,
-                transferred_bytes: 0,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 0,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 0,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 0,
-            },
-        ]);
+    fn assert_batch_wait_schedule(budget_us: u64, expected_us: &[u64]) {
+        let mut remaining = Duration::from_micros(budget_us);
+        let mut interval = INITIAL_BATCH_POLL_INTERVAL;
+        for &expected in expected_us {
+            let (delay, next) = next_batch_poll(interval, remaining, Duration::MAX);
+            assert_eq!(delay, Duration::from_micros(expected));
+            assert_eq!(
+                next_batch_poll(interval, Duration::MAX, remaining),
+                (delay, next)
+            );
+            remaining -= delay;
+            interval = next;
+        }
+        assert!(remaining.is_zero());
+    }
 
-        let error = wait_for_batch_completion(&transport, 11, Duration::from_millis(3))
-            .expect_err("stuck batch should time out");
-        assert!(matches!(error, StoreError::Transport(_)));
-        assert!(
-            error.to_string().contains("stalled")
-                || error.to_string().contains("request deadline exceeded")
+    #[test]
+    fn wait_for_batch_completion_bounds_backoff_by_remaining_time() {
+        assert_batch_wait_schedule(750, &[10, 20, 40, 80, 160, 320, 120]);
+    }
+
+    #[test]
+    fn wait_for_batch_completion_caps_backoff_at_two_milliseconds() {
+        assert_batch_wait_schedule(
+            7_000,
+            &[10, 20, 40, 80, 160, 320, 640, 1_280, 2_000, 2_000, 450],
         );
     }
 
     #[test]
+    fn wait_for_batch_completion_times_out_when_progress_never_completes() {
+        let transport = ScriptedTransport::new(std::iter::repeat(TransferProgress {
+            status: TransferStatus::Pending,
+            transferred_bytes: 0,
+        }));
+
+        let error = wait_for_batch_completion_detailed(
+            &transport,
+            11,
+            Duration::from_millis(3),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect_err("stuck batch should time out");
+        assert_eq!(error.kind(), BatchWaitFailureKind::StallTimeout);
+        assert!(error.marks_runtime_suspect());
+        let error = StoreError::from(error);
+        assert!(matches!(error, StoreError::Transport(_)));
+        assert!(error.to_string().contains("stalled"));
+    }
+
+    #[test]
     fn wait_for_batch_completion_uses_request_deadline_when_progress_keeps_advancing() {
-        let transport = ScriptedTransport::new([
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 1,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 2,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 3,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 4,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 5,
-            },
-        ]);
+        let transport = ScriptedTransport::new((1..).map(|transferred_bytes| TransferProgress {
+            status: TransferStatus::Pending,
+            transferred_bytes,
+        }));
 
         let error = wait_for_batch_completion_detailed(
             &transport,
@@ -2227,34 +2245,22 @@ mod tests {
 
     #[test]
     fn wait_for_batch_completion_allows_steady_progress_past_stall_timeout() {
-        let transport = ScriptedTransport::new([
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 1,
+        let stall_timeout = Duration::from_millis(3);
+        let complete_at = Instant::now() + stall_timeout * 2;
+        let transport = ScriptedTransport::new((1..).map(|transferred_bytes| TransferProgress {
+            status: if Instant::now() < complete_at {
+                TransferStatus::Pending
+            } else {
+                TransferStatus::Completed
             },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 2,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 3,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 4,
-            },
-            TransferProgress {
-                status: TransferStatus::Completed,
-                transferred_bytes: 4,
-            },
-        ]);
+            transferred_bytes,
+        }));
 
         wait_for_batch_completion_detailed(
             &transport,
             17,
-            Duration::from_millis(3),
-            Instant::now() + Duration::from_millis(16),
+            stall_timeout,
+            Instant::now() + Duration::from_secs(1),
         )
         .expect("steady progress should keep the stall watchdog from firing");
     }
@@ -2410,6 +2416,273 @@ mod tests {
     }
 
     #[test]
+    fn classic_te_p2p_recovery_preserves_endpoint_and_cached_segments() {
+        let transport = ClassicTeTransport::new(
+            ClassicEngineConfig::new("P2PHANDSHAKE", "127.0.0.1"),
+            "recovery-local",
+        )
+        .expect("classic P2P transport should start");
+        let address = transport.rpc_server_address().unwrap();
+        let segment = transport.segment_name().unwrap();
+        let descriptor = r#"{"name":"ignored","protocol":"tcp","tcp_data_port":0,"buffers":[{"name":"b0","addr":4096,"length":1024}]}"#;
+        transport
+            .cache_remote_segment_descriptor("127.0.0.1:65530", descriptor)
+            .unwrap();
+        let handle = transport.open_segment("127.0.0.1:65530").unwrap();
+        let info = transport.get_segment_info(handle).unwrap();
+
+        for _ in 0..3 {
+            transport.republish_local_metadata().unwrap();
+            assert_eq!(transport.rpc_server_address().unwrap(), address);
+            assert_eq!(transport.segment_name().unwrap(), segment);
+            assert_eq!(transport.get_segment_info(handle).unwrap(), info);
+            assert_eq!(transport.open_segment("127.0.0.1:65530").unwrap(), handle);
+        }
+        transport.close_segment(handle).unwrap();
+    }
+
+    #[test]
+    fn classic_te_p2p_recovery_does_not_reregister_unregistered_memory() {
+        let mut buffer = vec![0u8; 4096];
+        let transport = ClassicTeTransport::new(
+            ClassicEngineConfig::new("P2PHANDSHAKE", "127.0.0.1"),
+            "recovery-unregistered",
+        )
+        .unwrap();
+        let addr = buffer.as_mut_ptr().cast();
+        transport.register_memory(addr, buffer.len()).unwrap();
+        let before: serde_json::Value =
+            serde_json::from_str(&transport.local_segment_descriptor().unwrap().unwrap()).unwrap();
+        assert_eq!(before["buffers"].as_array().unwrap().len(), 1);
+        transport.unregister_memory(addr, buffer.len()).unwrap();
+
+        transport.republish_local_metadata().unwrap();
+
+        let after: serde_json::Value =
+            serde_json::from_str(&transport.local_segment_descriptor().unwrap().unwrap()).unwrap();
+        assert!(after["buffers"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn classic_te_p2p_recovery_preserves_registered_memory_and_unsubmitted_batch() {
+        let config = ClassicEngineConfig::new("P2PHANDSHAKE", "127.0.0.1");
+        let sender = ClassicTeTransport::new(config.clone(), "recovery-sender").unwrap();
+        let receiver = ClassicTeTransport::new(config, "recovery-receiver").unwrap();
+        let sender_address = sender.rpc_server_address().unwrap();
+        let receiver_address = receiver.rpc_server_address().unwrap();
+        let size = 4096;
+        let source = sender.allocate_memory(size, "*").unwrap();
+        let target = receiver.allocate_memory(size, "*").unwrap();
+        sender.register_memory(source, size).unwrap();
+        receiver.register_memory(target, size).unwrap();
+        let segment = receiver.segment_name().unwrap();
+        let handle = sender.open_segment(&segment).unwrap();
+        let info = sender.get_segment_info(handle).unwrap();
+
+        for value in 0..=3u8 {
+            // The batch is allocated but not submitted across recovery. This
+            // tests resource continuity, not recovery during an active transfer.
+            let batch = sender.allocate_batch(1).unwrap();
+            if value > 0 {
+                sender.republish_local_metadata().unwrap();
+                receiver.republish_local_metadata().unwrap();
+            }
+            assert_eq!(sender.rpc_server_address().unwrap(), sender_address);
+            assert_eq!(receiver.rpc_server_address().unwrap(), receiver_address);
+            assert_eq!(sender.get_segment_info(handle).unwrap(), info);
+            unsafe { std::ptr::write_bytes(source.cast::<u8>(), value, size) };
+            sender
+                .submit(
+                    batch,
+                    &[TransferRequest {
+                        opcode: Opcode::Write,
+                        source,
+                        target_id: handle,
+                        target_offset: target as u64,
+                        length: size as u64,
+                    }],
+                )
+                .unwrap();
+            wait_for_batch_completion(&sender, batch, Duration::from_secs(3)).unwrap();
+            sender.free_batch(batch).unwrap();
+            assert!(
+                unsafe { std::slice::from_raw_parts(target.cast::<u8>(), size) }
+                    .iter()
+                    .all(|byte| *byte == value)
+            );
+        }
+
+        sender.close_segment(handle).unwrap();
+        receiver.unregister_memory(target, size).unwrap();
+        sender.unregister_memory(source, size).unwrap();
+        receiver.free_memory(target).unwrap();
+        sender.free_memory(source).unwrap();
+    }
+
+    struct RecoveryRedisServer {
+        child: Option<Child>,
+        address: SocketAddr,
+    }
+
+    impl RecoveryRedisServer {
+        fn new() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let mut server = Self {
+                child: None,
+                address,
+            };
+            server.start();
+            server
+        }
+
+        fn start(&mut self) {
+            assert!(self.child.is_none());
+            self.child = Some(
+                Command::new("redis-server")
+                    .args([
+                        "--bind",
+                        "127.0.0.1",
+                        "--port",
+                        &self.address.port().to_string(),
+                        "--save",
+                        "",
+                        "--appendonly",
+                        "no",
+                    ])
+                    .current_dir(std::env::temp_dir())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .expect("redis-server is required for recovery validation"),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = self.child.as_mut().unwrap().try_wait().unwrap();
+                assert!(
+                    status.is_none(),
+                    "Redis exited before readiness: {status:?}"
+                );
+                if self
+                    .expect_reply(b"*1\r\n$4\r\nPING\r\n", b"+PONG\r\n")
+                    .is_ok()
+                {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "Redis did not become ready");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn stop(&mut self) {
+            let child = self.child.as_mut().expect("Redis must be running");
+            child.kill().unwrap();
+            child.wait().unwrap();
+            self.child = None;
+        }
+
+        fn expect_reply(&self, command: &[u8], expected: &[u8]) -> std::io::Result<()> {
+            let timeout = Duration::from_millis(200);
+            let mut stream = TcpStream::connect_timeout(&self.address, timeout)?;
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+            stream.write_all(command)?;
+            let mut reply = vec![0; expected.len()];
+            stream.read_exact(&mut reply)?;
+            if reply != expected {
+                return Err(std::io::Error::other("unexpected Redis response"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for RecoveryRedisServer {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn classic_te_redis_recovery_republishes_metadata_and_preserves_resources() {
+        // Own the Redis process: restart without persistence to lose metadata,
+        // and keep buffers alive until both engines have been dropped on panic.
+        let mut redis = RecoveryRedisServer::new();
+        let mut source = vec![0u8; 4096];
+        let mut target = vec![0u8; source.len()];
+        let config = ClassicEngineConfig::new(format!("redis://{}", redis.address), "127.0.0.1");
+        let sender = ClassicTeTransport::new(config.clone(), "recovery-redis-sender").unwrap();
+        let receiver = ClassicTeTransport::new(config.clone(), "recovery-redis-receiver").unwrap();
+        let sender_address = sender.rpc_server_address().unwrap();
+        let receiver_address = receiver.rpc_server_address().unwrap();
+        let source_addr = source.as_mut_ptr().cast();
+        let target_addr = target.as_mut_ptr().cast();
+        sender.register_memory(source_addr, source.len()).unwrap();
+        receiver.register_memory(target_addr, target.len()).unwrap();
+        let segment = receiver.segment_name().unwrap();
+        let handle = sender.open_segment(&segment).unwrap();
+        let info = sender.get_segment_info(handle).unwrap();
+
+        for cycle in 0..=3u8 {
+            // Allocate before recovery; submission happens after it completes.
+            let batch = sender.allocate_batch(1).unwrap();
+            if cycle > 0 {
+                redis.stop();
+                assert!(
+                    sender.republish_local_metadata().is_err(),
+                    "publication during the outage must fail"
+                );
+                redis.start();
+                redis
+                    .expect_reply(b"*1\r\n$6\r\nDBSIZE\r\n", b":0\r\n")
+                    .unwrap();
+                sender.republish_local_metadata().unwrap();
+                receiver.republish_local_metadata().unwrap();
+
+                // An engine without cached descriptors must discover the
+                // republished registration from the restarted Redis server.
+                let observer = ClassicTeTransport::new(
+                    config.clone(),
+                    &format!("recovery-redis-observer-{cycle}"),
+                )
+                .unwrap();
+                let observed = observer.open_segment(&segment).unwrap();
+                assert_eq!(observer.get_segment_info(observed).unwrap(), info);
+                observer.close_segment(observed).unwrap();
+            }
+            assert_eq!(sender.rpc_server_address().unwrap(), sender_address);
+            assert_eq!(receiver.rpc_server_address().unwrap(), receiver_address);
+            assert_eq!(sender.get_segment_info(handle).unwrap(), info);
+            assert_eq!(sender.open_segment(&segment).unwrap(), handle);
+            source.fill(cycle + 1);
+            sender
+                .submit(
+                    batch,
+                    &[TransferRequest {
+                        opcode: Opcode::Write,
+                        source: source_addr,
+                        target_id: handle,
+                        target_offset: target_addr as u64,
+                        length: source.len() as u64,
+                    }],
+                )
+                .unwrap();
+            wait_for_batch_completion(&sender, batch, Duration::from_secs(3)).unwrap();
+            sender.free_batch(batch).unwrap();
+            assert_eq!(target, source, "content mismatch in recovery cycle {cycle}");
+        }
+
+        sender.close_segment(handle).unwrap();
+        receiver
+            .unregister_memory(target_addr, target.len())
+            .unwrap();
+        sender.unregister_memory(source_addr, source.len()).unwrap();
+    }
+
+    #[test]
     fn format_host_port_wraps_ipv6_literals() {
         assert_eq!(
             format_host_port("2001:db8::1", 17111),
@@ -2532,45 +2805,6 @@ mod tests {
             _segment: &mooncake_store_core::SegmentName,
             _next: mooncake_store_core::SegmentLifecycleState,
         ) -> Result<()> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn reserve_segment(
-            &self,
-            _owner: &mooncake_store_core::ClientRuntimeId,
-            _segment: &mooncake_store_core::SegmentName,
-            _length_bytes: u64,
-        ) -> Result<mooncake_store_core::SegmentReservation> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn release_segment(
-            &self,
-            _owner: &mooncake_store_core::ClientRuntimeId,
-            _segment: &mooncake_store_core::SegmentName,
-            _offset_bytes: u64,
-            _length_bytes: u64,
-        ) -> Result<()> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn get_object_route(
-            &self,
-            _key: &mooncake_store_core::ObjectKey,
-        ) -> Result<Option<mooncake_store_core::ObjectRoute>> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn list_object_routes(&self) -> Result<Vec<mooncake_store_core::ObjectRoute>> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn compare_and_swap_object_route(
-            &self,
-            _key: &mooncake_store_core::ObjectKey,
-            _expected: Option<mooncake_store_core::RouteVersion>,
-            _next: Option<&mooncake_store_core::ObjectRoute>,
-        ) -> Result<mooncake_store_core::CasResult> {
             Err(StoreError::Unsupported("unused in test".to_string()))
         }
 

@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <optional>
+#include <span>
 #include <vector>
 #include <string>
 
@@ -11,6 +12,14 @@
 #include "nof/dma_buffer_allocator.h"
 
 namespace mooncake {
+
+struct ContiguousSliceRange {
+    void* ptr = nullptr;
+    size_t size = 0;
+};
+
+std::optional<ContiguousSliceRange> GetContiguousSliceRange(
+    std::span<const Slice> slices);
 
 class BufferHandle;
 
@@ -53,6 +62,8 @@ class ClientBufferAllocator
     [[nodiscard]] size_t size() const { return buffer_size_; }
 
     [[nodiscard]] std::optional<BufferHandle> allocate(size_t size);
+    [[nodiscard]] std::optional<BufferHandle> allocateExact(size_t size);
+    [[nodiscard]] uint64_t totalFreeSpace() const;
 
    protected:
     // Constructors accessible to derived classes

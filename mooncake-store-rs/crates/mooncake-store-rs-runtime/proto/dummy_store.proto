@@ -99,6 +99,9 @@ message ReplicationPolicy {
   bool prefer_local = 4;
   bool prefer_alloc_in_same_node = 5;
   bool with_soft_pin = 6;
+  bool with_hard_pin = 7;
+  repeated string group_ids = 8;
+  string data_type = 9;
 }
 
 message PutRequest {

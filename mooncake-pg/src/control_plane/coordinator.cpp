@@ -1797,20 +1797,20 @@ std::optional<GroupId> CentralizedCoordinatorStateMachine::resolveGroupId(
     //
     //  * CreateOrAttach never modifies an existing rank order. Without an exact
     //    match, it creates a new runtime group even if rank orders overlap.
-    //  * AttachOrExtend never creates a runtime group. Without an exact match,
-    //    it must find one unique existing order that is a proper prefix of the
-    //    request, has matching capacity, and appends the joining rank.
+    //  * AttachOrExtend never creates a runtime group. Compatible orders may
+    //    match exactly, extend an existing order, or name a prefix of one.
+    //    A rank already assigned to a slot may initiate an extension or
+    //    reattach through a shorter declaration only while it is not active.
     //
-    // More than one exact match is ambiguous. If there is no exact match, more
-    // than one append-compatible match is ambiguous. Callers that need to
-    // distinguish them must eventually provide distinct stable
-    // GroupBootstrapIds. processGroupRegistration() then applies the resolved
-    // registration.
+    // Multiple compatible groups are ambiguous. Callers that need to
+    // distinguish them must provide distinct stable GroupBootstrapIds.
+    // processGroupRegistration() then applies the resolved registration.
     static constexpr auto GROUP_ID_PREFIX = "mooncake_pg_";
     auto bucket = group_ids_by_bootstrap_id_.find(request.group_bootstrap_id);
 
-    // Exact matching (Attach) is shared by both policies and always takes
-    // precedence.
+    // CreateOrAttach retains exact-match-first semantics. AttachOrExtend must
+    // consider all compatible groups together, including exact matches: an
+    // exact shorter order and a longer historical order can share a bucket.
     std::vector<GroupId> exact_groups;
     if (bucket != group_ids_by_bootstrap_id_.end()) {
         for (const auto& group_id : bucket->second) {
@@ -1827,7 +1827,9 @@ std::optional<GroupId> CentralizedCoordinatorStateMachine::resolveGroupId(
         return std::nullopt;
     }
 
-    if (exact_groups.size() == 1) {
+    if (exact_groups.size() == 1 &&
+        request.resolve_policy ==
+            GroupBootstrapIdResolvePolicy::CreateOrAttach) {
         new_group = false;
         return exact_groups.front();
     }
@@ -1843,7 +1845,7 @@ std::optional<GroupId> CentralizedCoordinatorStateMachine::resolveGroupId(
                 return std::nullopt;
             }
 
-            std::vector<GroupId> extension_groups;
+            std::vector<GroupId> compatible_groups;
             for (const auto& group_id : bucket->second) {
                 const auto& view = group_views_.at(group_id);
                 const auto& existing_order = view.rank_order;
@@ -1851,36 +1853,48 @@ std::optional<GroupId> CentralizedCoordinatorStateMachine::resolveGroupId(
                 if (view.max_group_size != request.max_group_size) {
                     continue;
                 }
-                if (existing_order.size() >= request.rank_order.size()) {
-                    continue;
-                }
-                if (!isRankOrderPrefix(existing_order, request.rank_order)) {
-                    continue;
-                }
-
-                auto appended_begin =
-                    request.rank_order.begin() + existing_order.size();
-                if (std::find(appended_begin, request.rank_order.end(),
-                              request.rank) == request.rank_order.end()) {
+                if (existing_order == request.rank_order) {
+                    compatible_groups.push_back(group_id);
                     continue;
                 }
 
-                extension_groups.push_back(group_id);
+                const bool extending =
+                    isRankOrderPrefix(existing_order, request.rank_order);
+                const bool reattaching =
+                    isRankOrderPrefix(request.rank_order, existing_order);
+                if (!extending && !reattaching) continue;
+
+                const auto existing_rank = std::find(
+                    existing_order.begin(), existing_order.end(), request.rank);
+                if (existing_rank == existing_order.end()) {
+                    // A previously unassigned rank can only append.
+                    if (!extending) continue;
+                } else {
+                    // A previously assigned slot must not be active. None is
+                    // possible when another registration extended the order
+                    // before this rank ever registered; AwaitingActivation is
+                    // an idempotent retry from the current agent session.
+                    const auto status = view.members[request.rank].status;
+                    if (status == GroupMemberState::Active) {
+                        continue;
+                    }
+                }
+                compatible_groups.push_back(group_id);
             }
 
-            if (extension_groups.size() > 1) {
-                response.reject_reason = "ambiguous extension target";
+            if (compatible_groups.size() > 1) {
+                response.reject_reason = "ambiguous attach or extension target";
                 return std::nullopt;
             }
 
-            if (extension_groups.empty()) {
+            if (compatible_groups.empty()) {
                 response.reject_reason =
                     "no append-compatible extension target";
                 return std::nullopt;
             }
 
             new_group = false;
-            return extension_groups.front();
+            return compatible_groups.front();
         }
 
         default:

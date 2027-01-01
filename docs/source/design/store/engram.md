@@ -7,6 +7,9 @@ Local CPU/CUDA tables and node-sharded `deepep_rdma` tables share the same
 byte-row lookup contract. The remote backend requires CUDA/NCCL GIN-capable
 owners; CPU-only remote owners are not supported.
 
+To run Qwen3.8-Flash-Next with local or sharded tables, see
+[EngramStore with SGLang](../../deployment/integrations/sglang/engram.md).
+
 ## Table API
 
 The original local table interface remains available. Import
@@ -213,17 +216,18 @@ admission, manual conflicts, restart placement, expired owners and generation
 fencing.
 `scripts/bench_engram_store_27b.py` benchmarks the same API against local storage.
 
-The SGLang integration was tested end to end with real weights for all five
+An earlier SGLang prototype was tested end to end with real weights for all five
 checkpoints in the four families above. Under matched controlled configurations,
 all 30 request outputs matched the native implementation exactly, including
 output token logprobs. CUDA graph decode was exercised on every checkpoint.
 Gemma3n and Qwen used deterministic inference; DeepSeek, Qwen and LongCat used
 fixed KV capacity and serialized requests. These are functional correctness
 checks for local storage, not a performance benchmark or remote validation.
-See [the companion SGLang PR](https://github.com/sgl-project/sglang/pull/44521)
+See [the prototype PR](https://github.com/sgl-project/sglang/pull/44521)
 for the complete test configuration.
 
-The configured `deepep_rdma` path was also tested with Qwen3.8-Flash-Next-FP8
+The [SGLang integration](https://github.com/sgl-project/sglang/pull/47673)
+was tested with `deepep_rdma` and Qwen3.8-Flash-Next-FP8
 on two nodes, each running TP4/EP4 with PP1 and one model replica. Auto and manual
 assignment matched local storage exactly for 40 remote requests / 1,280 generated
 tokens, including output logprobs, with prefill and decode CUDA graphs enabled.

@@ -22,6 +22,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -30,24 +31,25 @@
 
 namespace mooncake {
 
-// CPU sets for memcpy pools and transfer pools. Affinity is the NPU's NUMA
-// node. shared_cpus is that node's cpulist when every local NPU is on the same
-// node; a single shared pool uses it and otherwise stays unpinned.
-// per_device_cpus is aligned with the logic-id list. It is filled for devices
-// whose NUMA node can be read, and the unread devices are spread over the
-// machine's CPU nodes when the plan holds more than one device and at least two
-// nodes are usable. Standalone pools use that list, one pool per device,
-// including when the NUMA nodes differ.
+// CPU sets for memcpy pools and transfer pools.
+// - On Ascend A5 (Ascend950): reads each NPU's hardware NUMA node via DSMI
+//   URMA sysfs, falling back to AllocateUnreadDevicesToNumaNodes for unread
+//   multi-device plans.
+// - On non-A5 SoCs (e.g. Ascend 910B/910C A3): skips URMA NUMA probing and maps
+//   each device deterministically by host physical device ID (phy % nodes)
+//   across usable CPU nodes when at least two nodes are available, so
+//   single-device clients and multi-device standalone pools agree on placement.
+// shared_cpus is populated when every local device maps to the same node.
 struct AscendAffinityPlan {
     std::vector<int> shared_cpus;
     std::vector<std::vector<int>> per_device_cpus;
 };
 
-// Resolve each logic id to its NUMA node's cpulist. Never throws. Devices
-// whose NUMA node cannot be read are assigned by
-// AllocateUnreadDevicesToNumaNodes, so the per-device pools do not all end up
-// on the process start node, and are left empty when there are fewer than two
-// usable nodes.
+// Resolve each user device id to its NUMA node's cpulist. Never throws.
+// Dispatches by SoC (IsAscendA5Soc): A5 reads hardware NUMA from URMA sysfs;
+// non-A5 (e.g. A3) maps directly by physical device id via
+// SelectNumaNodeForDevice. Left empty when fewer than two usable nodes are
+// available on non-A5.
 AscendAffinityPlan BuildAscendAffinityPlan(
     const std::vector<int32_t>& logic_device_ids);
 
@@ -55,6 +57,15 @@ AscendAffinityPlan BuildAscendAffinityPlan(
 // The cpulists are intersected with the process cpuset. Exposed for tests and
 // used by BuildAscendAffinityPlan.
 const std::vector<std::pair<int, std::vector<int>>>& NumaNodeCpuLists();
+
+// Map one host-global device id onto an index in [0, nodes.size()) using
+// round-robin (global_device_id % nodes.size()) so independent single-device
+// processes and multi-device standalone pools agree on the same NUMA node while
+// utilizing all available NUMA memory controllers across 2/4/8/16-device jobs.
+// Returns std::nullopt when nodes.size() < 2.
+std::optional<size_t> SelectNumaNodeForDevice(
+    int32_t global_device_id,
+    const std::vector<std::pair<int, std::vector<int>>>& nodes);
 
 // Internal helper exposed for unit tests. Assigns each unread device to a NUMA
 // node, preferring the node that currently holds the fewest devices and

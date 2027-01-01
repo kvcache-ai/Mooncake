@@ -1,6 +1,7 @@
 #include "transfer_engine.h"
 #include "transfer_engine_c.h"
 #include "config.h"
+#include "common.h"
 
 #include <cstring>
 #include <memory>
@@ -13,7 +14,11 @@ int encodeSegmentDescForStore(
     Json::Value &segmentJSON) {
     segmentJSON["name"] = desc.name;
     segmentJSON["protocol"] = desc.protocol;
+    if (!desc.tcp_data_host.empty()) {
+        segmentJSON["tcp_data_host"] = desc.tcp_data_host;
+    }
     segmentJSON["tcp_data_port"] = desc.tcp_data_port;
+    segmentJSON["tcp_proto_version"] = desc.tcp_proto_version;
     segmentJSON["timestamp"] = desc.timestamp;
 
     if (desc.protocol == "rdma" || desc.protocol == "barex" ||
@@ -71,7 +76,17 @@ decodeSegmentDescForStore(Json::Value &segmentJSON,
     auto desc = std::make_shared<mooncake::TransferMetadata::SegmentDesc>();
     desc->name = segment_name;
     desc->protocol = segmentJSON["protocol"].asString();
-    desc->tcp_data_port = segmentJSON["tcp_data_port"].asInt();
+    if (segmentJSON.isMember("tcp_data_host") &&
+        segmentJSON["tcp_data_host"].isString()) {
+        desc->tcp_data_host = segmentJSON["tcp_data_host"].asString();
+    }
+    if (segmentJSON["tcp_data_port"].isInt()) {
+        desc->tcp_data_port = segmentJSON["tcp_data_port"].asInt();
+    }
+    if (segmentJSON.isMember("tcp_proto_version") &&
+        segmentJSON["tcp_proto_version"].isInt()) {
+        desc->tcp_proto_version = segmentJSON["tcp_proto_version"].asInt();
+    }
     if (segmentJSON.isMember("timestamp"))
         desc->timestamp = segmentJSON["timestamp"].asString();
 
@@ -157,6 +172,19 @@ uint64_t segmentCacheId(const std::string &segment_name) {
 }
 
 }  // namespace
+
+extern "C" transfer_engine_t mooncake_classic_create_engine(
+    const char *metadata_conn_string, const char *local_server_name,
+    const char *ip_or_host_name, uint64_t rpc_port, int auto_discover) {
+    auto engine = std::make_unique<mooncake::TransferEngine>(auto_discover);
+    // Store-RS never uses the 32 MiB notification channel per RDMA endpoint.
+    engine->setRdmaNotifyEnabled(false);
+    if (engine->init(metadata_conn_string, local_server_name, ip_or_host_name,
+                     rpc_port)) {
+        return nullptr;
+    }
+    return engine.release();
+}
 
 extern "C" int mooncake_classic_republish_local_metadata(
     transfer_engine_t engine) {
@@ -271,6 +299,15 @@ extern "C" int mooncake_classic_cache_segment_descriptor_json(
     auto desc = decodeSegmentDescForStore(segmentJSON, open_name);
     if (!desc) {
         return -1;
+    }
+    // P2P handshake cache entries are built from the descriptor JSON alone:
+    // unlike TransferMetadata::getSegmentDescInternal, this path has no RPC
+    // metadata entry to copy tcp_data_host from. Recover it from open_name
+    // (typically bind_host:rpc_port) when a port is explicit; the data port
+    // still comes from tcp_data_port and an existing host is left untouched.
+    if (desc->tcp_data_host.empty() && desc->tcp_data_port > 0 &&
+        mooncake::hasExplicitPort(open_name)) {
+        desc->tcp_data_host = mooncake::parseHostNameWithPort(open_name).first;
     }
     return metadata->addLocalSegment(segmentCacheId(open_name), open_name,
                                      std::move(desc));

@@ -20,6 +20,7 @@
 #include "conductor/common/types.h"
 #include "conductor/kvevent/event_manager.h"
 #include "conductor/prefixindex/hash_strategy.h"
+#include "test_port.h"
 
 namespace mooncake::conductor {
 namespace {
@@ -29,9 +30,6 @@ using prefixindex::HashBlock;
 using prefixindex::HashProfile;
 using prefixindex::ProjectedPrefix;
 using prefixindex::StorageTier;
-
-// Distinct from client_server_e2e_test's port so the two suites never contend.
-constexpr int kRpcPort = 19335;
 
 struct HandleDeleter {
     void operator()(void* handle) const { mooncake_conductor_destroy(handle); }
@@ -261,11 +259,13 @@ std::string Str(const char* s) { return s ? std::string(s) : "<null>"; }
 // Every operation goes through the C ABI and is checked against the C++
 // ConductorClient talking to the same in-process server.
 TEST(ConductorCApiTest, RoundTripMatchesCppClient) {
-    kvevent::EventManager manager({}, /*http_server_port=*/0, kRpcPort);
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    kvevent::EventManager manager({}, /*http_server_port=*/0, rpc_port);
     ASSERT_TRUE(manager.StartHTTPServer());
     ASSERT_TRUE(manager.StartRPCServer());
     manager.Start();
-    const std::string addr = "127.0.0.1:" + std::to_string(kRpcPort);
+    const std::string addr = "127.0.0.1:" + std::to_string(rpc_port);
 
     Handle handle = MakeHandle();
     ASSERT_EQ(SetupWithRetry(handle.get(), addr), MOONCAKE_CONDUCTOR_OK);

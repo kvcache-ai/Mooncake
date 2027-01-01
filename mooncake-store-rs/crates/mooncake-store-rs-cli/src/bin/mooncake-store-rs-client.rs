@@ -192,6 +192,11 @@ struct RunArgs {
     use_hugepage: bool,
     #[arg(long, value_parser = parse_hugepage_size_arg, env = "MC_STORE_HUGEPAGE_SIZE")]
     hugepage_size: Option<usize>,
+    #[arg(
+        long,
+        help = "Request transparent huge pages for local host memory. Defaults to MC_STORE_MADV_HUGEPAGE when omitted"
+    )]
+    madv_hugepage: bool,
     #[arg(long, env = "MC_STORE_RS_TRACE_FILTER")]
     trace_filter: Option<String>,
     #[arg(long, value_parser = parse_route_control_arg, default_value = "embedded-wrh", env = "MC_STORE_RS_ROUTE_CONTROL", help = "Cluster-level route storage mode: embedded-wrh (WRH authority mesh) or metadata-only (Redis-only)")]
@@ -918,6 +923,7 @@ fn build_runtime_args(
             expires_at_ms: Some(now_ms().saturating_add(args.lease_ttl_ms)),
             use_hugepage: explicit_hugepage_setting(args),
             hugepage_size_bytes: args.hugepage_size,
+            madv_hugepage: args.madv_hugepage.then_some(true),
             timeouts: Some(timeouts),
             cold_tier_targets: build_cold_tier_specs(args),
         },
@@ -1307,6 +1313,7 @@ mod tests {
             client_server_address: None,
             use_hugepage: false,
             hugepage_size: None,
+            madv_hugepage: false,
             trace_filter: None,
             route_control: RouteControlArg::EmbeddedWrh,
             drain_on_exit: false,
@@ -1734,6 +1741,7 @@ mod tests {
                 assert!(!args.drain_on_exit);
                 let runtime_args = build_runtime_args(&args, sample_timeouts(), None);
                 assert_eq!(runtime_args.setup.use_hugepage, Some(false));
+                assert_eq!(runtime_args.setup.madv_hugepage, None);
 
                 let cli = parse_cli_from(["mooncake-store-rs-client", "stats"])
                     .expect("falsey env-backed stats args should parse");
@@ -1742,6 +1750,38 @@ mod tests {
                 };
                 assert_eq!(args.server, "127.0.0.1:19090");
                 assert!(!args.json);
+            },
+        );
+    }
+
+    #[test]
+    fn madv_hugepage_flag_sets_thp_independently_of_hugetlb() {
+        with_env_vars(
+            [
+                ("MOONCAKE_LOCAL_HOSTNAME", Some("127.0.0.1")),
+                ("MC_STORE_RS_METADATA_URL", Some("redis://127.0.0.1:6379/0")),
+                ("MC_STORE_USE_HUGEPAGE", Some("off")),
+                ("MC_STORE_MADV_HUGEPAGE", Some("off")),
+            ],
+            || {
+                let cli = parse_cli_from([
+                    "mooncake-store-rs-client",
+                    "run",
+                    "--madv-hugepage",
+                    "--hugepage-size",
+                    "1GB",
+                ])
+                .expect("THP flag and HugeTLB size should parse");
+                let Command::Run(args) = cli.command else {
+                    panic!("expected run command");
+                };
+                let runtime_args = build_runtime_args(&args, sample_timeouts(), None);
+                assert_eq!(runtime_args.setup.use_hugepage, Some(false));
+                assert_eq!(
+                    runtime_args.setup.hugepage_size_bytes,
+                    Some(1024 * 1024 * 1024)
+                );
+                assert_eq!(runtime_args.setup.madv_hugepage, Some(true));
             },
         );
     }

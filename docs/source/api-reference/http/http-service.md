@@ -867,6 +867,29 @@ retries with newer commands because replaying a pin resets its deadline.
 
 ### Data Deletion Endpoints
 
+#### `POST /api/v1/batch_remove`
+
+Remove 1–4096 exact object keys on the Master admin HTTP port. The optional
+`tenant_id` follows Store tenant resolution. An omitted or empty value uses
+`default`, and requests use that tenant when multi-tenancy is disabled. The
+endpoint always uses `force=false`, preserving read leases and other Store removal checks.
+
+```bash
+curl -X POST http://localhost:9003/api/v1/batch_remove \
+  -H 'Content-Type: application/json' \
+  -d '{"tenant_id":"default","keys":["object-a","object-b","object-c"]}'
+```
+
+HTTP 200 contains one result per input key, in input order. Each key is
+processed independently. For example, `0` means success, `-704` means the object
+was not found, and `-706` means the object has an active read lease.
+
+```json
+{"results":[{"key":"object-a","error_code":0},{"key":"object-b","error_code":-704},{"key":"object-c","error_code":-706}]}
+```
+
+Invalid requests return HTTP 400. An inactive Store service returns HTTP 503.
+
 #### `POST /api/v1/remove_all`
 Remove all stored objects. This is a destructive, cluster-wide operation.
 

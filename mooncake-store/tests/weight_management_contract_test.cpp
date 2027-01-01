@@ -1,9 +1,18 @@
 #include <gtest/gtest.h>
 
+#include <type_traits>
+
 #include "weight_management.h"
+#include "ylt/struct_pack.hpp"
 
 namespace mooncake {
 namespace {
+
+template <typename T>
+concept HasTensorsField = requires(T value) { value.tensors; };
+
+template <typename T>
+concept HasRuntimeEndpointField = requires(T value) { value.runtime_endpoint; };
 
 WeightRevisionIdentity ValidIdentity() {
     return WeightRevisionIdentity{
@@ -71,6 +80,7 @@ TEST(WeightManagementContractTest, ValidatesSha256AndGeneration) {
         .metadata_generation = 0,
         .created_at_ms = 1,
         .updated_at_ms = 1,
+        .last_accessed_at_ms = 1,
     };
     EXPECT_FALSE(ValidateWeightRevisionMetadata(metadata).ok());
     metadata.metadata_generation = 1;
@@ -93,6 +103,7 @@ TEST(WeightManagementContractTest, RejectsNonCanonicalWeightObjectNames) {
         .metadata_generation = 1,
         .created_at_ms = 1,
         .updated_at_ms = 1,
+        .last_accessed_at_ms = 1,
     };
     EXPECT_TRUE(ValidateWeightRevisionMetadata(metadata).ok());
 
@@ -105,13 +116,30 @@ TEST(WeightManagementContractTest, RejectsNonCanonicalWeightObjectNames) {
 }
 
 TEST(WeightManagementContractTest, RejectsInvalidStoragePolicyEnums) {
+    EXPECT_EQ(10,
+              static_cast<int>(WeightManagementError::POLICY_UNSATISFIABLE));
     auto policy = WeightStoragePolicy{};
-    EXPECT_TRUE(ValidateWeightStoragePolicy(policy).ok());
     EXPECT_EQ(WeightMigrationMode::MANUAL, policy.migration_mode);
+    EXPECT_TRUE(ValidateWeightStoragePolicy(policy).ok());
     policy.migration_mode = WeightMigrationMode::AUTO;
     EXPECT_FALSE(ValidateWeightStoragePolicy(policy).ok());
     policy.migration_mode = static_cast<WeightMigrationMode>(255);
     EXPECT_FALSE(ValidateWeightStoragePolicy(policy).ok());
+}
+
+TEST(WeightManagementContractTest, DefinesGenerationAwareUpsertContract) {
+    EXPECT_EQ(0, static_cast<int>(WeightUpsertMode::PUT_FIRST));
+    EXPECT_EQ(1, static_cast<int>(WeightUpsertMode::DELETE_FIRST));
+
+    const WeightLineageIdentity lineage{
+        .tenant_id = "tenant-a",
+        .name_space = "production",
+        .resource_id = "llama-70b",
+        .revision = "step-100",
+    };
+    EXPECT_TRUE(ValidateWeightLineageIdentity(lineage).ok());
+    EXPECT_EQ(lineage, ToWeightLineageIdentity(ValidIdentity()));
+    EXPECT_FALSE(MakeWeightLineageMetadataKey(lineage).empty());
 }
 
 TEST(WeightManagementContractTest, EnforcesStateCombinationAndOperationIds) {
@@ -127,6 +155,7 @@ TEST(WeightManagementContractTest, EnforcesStateCombinationAndOperationIds) {
         .metadata_generation = 1,
         .created_at_ms = 1,
         .updated_at_ms = 1,
+        .last_accessed_at_ms = 1,
     };
     EXPECT_TRUE(ValidateWeightRevisionMetadata(metadata).ok());
 
@@ -343,6 +372,35 @@ TEST(WeightManagementContractTest, AffinityMappingDigestRejectsInvalidEntries) {
     changed = valid;
     changed.affinity_id.clear();
     EXPECT_TRUE(ComputeWeightAffinityMappingSha256({changed}).empty());
+}
+
+TEST(WeightManagementContractTest, MetadataDoesNotDuplicateManifestChildren) {
+    static_assert(!HasTensorsField<WeightRevisionMetadata>);
+    static_assert(!HasRuntimeEndpointField<WeightRevisionMetadata>);
+    SUCCEED();
+}
+
+TEST(WeightManagementContractTest, RoundTripsWireEnumsAndMetadata) {
+    WeightRevisionMetadata metadata{
+        .identity = ValidIdentity(),
+        .manifest = ValidManifest(),
+        .availability = WeightAvailabilityState::DEGRADED,
+        .residency = WeightResidencyState::MIXED,
+        .operation_id = 42,
+        .affinity_count = 2,
+        .affinity_digest = std::string(64, 'c'),
+        .observed_hot_ratio = 0.5,
+        .metadata_generation = 9,
+        .created_at_ms = 100,
+        .updated_at_ms = 200,
+        .last_accessed_at_ms = 150,
+    };
+
+    auto encoded = struct_pack::serialize(metadata);
+    WeightRevisionMetadata decoded;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(decoded, encoded));
+    EXPECT_EQ(metadata, decoded);
 }
 
 }  // namespace

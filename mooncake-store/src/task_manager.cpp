@@ -313,7 +313,11 @@ void ScopedTaskWriteAccess::prune_finished_tasks() {
 }
 
 void ScopedTaskWriteAccess::prune_expired_tasks() {
-    const auto now = std::chrono::system_clock::now();
+    prune_expired_tasks(std::chrono::system_clock::now());
+}
+
+void ScopedTaskWriteAccess::prune_expired_tasks(
+    std::chrono::system_clock::time_point now) {
     // Pending timeout: based on created_at
     if (manager_->pending_task_timeout_sec_ > 0) {
         const auto pending_timeout_duration =

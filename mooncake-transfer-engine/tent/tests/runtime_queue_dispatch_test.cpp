@@ -20,9 +20,11 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 #include "tent/common/config.h"
@@ -55,6 +57,14 @@ class TransferEngineImplTestPeer {
     }
     static bool hasActiveRuntimeQueue(tent::TransferEngineImpl& engine) {
         return engine.hasActiveRuntimeQueue();
+    }
+    static std::vector<tent::BufferDesc> localBuffers(
+        tent::TransferEngineImpl& engine) {
+        auto snapshot = engine.metadata_->segmentManager().getLocal();
+        return std::get<tent::MemorySegmentDesc>(snapshot->detail).buffers;
+    }
+    static size_t pendingUnregisters(tent::TransferEngineImpl& engine) {
+        return engine.pending_mnnvl_unregister_.size();
     }
     static bool eventHonored(tent::TransferEngineImpl& engine,
                              const tent::Request& request,
@@ -109,6 +119,14 @@ class FakeTransport : public Transport {
     std::atomic<int> cancel_calls{0};
     bool cancellation_supported{true};
     bool producer_event_supported{false};
+    bool fail_register{false};
+    bool fail_unregister{false};
+    bool fail_drain{false};
+    int unregister_calls{0};
+    int free_calls{0};
+    int quiesce_calls{0};
+    TransportType allocation_type{UNSPEC};
+    std::string allocation_location;
 
     Status install(std::string&, std::shared_ptr<ControlService>,
                    std::shared_ptr<Topology>,
@@ -194,8 +212,16 @@ class FakeTransport : public Transport {
         return Status::OK();
     }
 
-    Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
+    Status addMemoryBuffer(BufferDesc& desc,
+                           const MemoryOptions& options) override {
+        registered_buffers_.insert(desc.addr);
+        // Simulate failed registration whose defensive rollback also needs
+        // retry, without advertising an unsuccessful transport registration.
+        if (fail_register)
+            return Status::InternalError("injected registration failure");
         desc.transports.push_back(self_type_);
+        if (self_type_ == MNNVL && options.require_remote_export)
+            desc.mnnvl_handle = "fake-export";
         return Status::OK();
     }
 
@@ -208,16 +234,33 @@ class FakeTransport : public Transport {
         return Status::OK();
     }
 
-    Status removeMemoryBuffer(BufferDesc&) override { return Status::OK(); }
+    Status removeMemoryBuffer(BufferDesc& desc) override {
+        ++unregister_calls;
+        if (fail_unregister)
+            return Status::InternalError("injected unregister failure");
+        registered_buffers_.erase(desc.addr);
+        return Status::OK();
+    }
+    bool tracksLocalBuffer(const BufferDesc& desc) const override {
+        return registered_buffers_.count(desc.addr) != 0;
+    }
+    Status quiesce() override {
+        ++quiesce_calls;
+        return fail_drain ? Status::InternalError("injected drain failure")
+                          : Status::OK();
+    }
 
     Status allocateLocalMemory(void** addr, size_t size,
-                               MemoryOptions&) override {
+                               MemoryOptions& options) override {
+        allocation_type = options.type;
+        allocation_location = options.location;
         *addr = std::malloc(size);
         return *addr ? Status::OK()
                      : Status::InternalError("malloc failed" LOC_MARK);
     }
 
     Status freeLocalMemory(void* addr, size_t) override {
+        ++free_calls;
         std::free(addr);
         return Status::OK();
     }
@@ -230,6 +273,7 @@ class FakeTransport : public Transport {
     TransportType self_type_;
     PollStatusFactory poll_status_factory_;
     bool notify_on_submit_;
+    std::unordered_set<uint64_t> registered_buffers_;
     SubBatchRef last_batch_{nullptr};
 };
 
@@ -279,6 +323,263 @@ Request makeLocalWrite(uint8_t* ptr, size_t length) {
     request.length = length;
     request.transport_hint = RDMA;
     return request;
+}
+
+TEST(StrictMnnvlLifecycle,
+     ExplicitAllocationAndUnregisterFailureRetainOwnership) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(MNNVL);
+    engine.swapTransportForTest(MNNVL, fake);
+    // The allocation itself carries the staged cleanup contract; this fake
+    // does not claim to satisfy real CUDA/Fabric installation requirements.
+    MemoryOptions options;
+    options.type = MNNVL;
+    options.location = "cpu:3";
+    options.require_remote_export = true;
+    void* base = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&base, 4096, options).ok());
+    EXPECT_EQ(fake->allocation_type, MNNVL);
+    EXPECT_EQ(fake->allocation_location, "cpu:3");
+    ASSERT_TRUE(engine.registerLocalMemory({base}, {4096}, options).ok());
+    EXPECT_FALSE(engine.freeLocalMemory(base).ok());
+    fake->fail_unregister = true;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_FALSE(engine.unregisterLocalMemory(base).ok());
+        auto buffers = TransferEngineImplTestPeer::localBuffers(engine);
+        ASSERT_EQ(buffers.size(), 1);
+        EXPECT_EQ(buffers.front().ref_count, 1);
+        EXPECT_EQ(buffers.front().transports,
+                  (std::vector<TransportType>{MNNVL}));
+        EXPECT_EQ(TransferEngineImplTestPeer::pendingUnregisters(engine), 0);
+        EXPECT_FALSE(engine.freeLocalMemory(base).ok());
+        EXPECT_EQ(fake->free_calls, 0);
+    }
+    fake->fail_unregister = false;
+    ASSERT_TRUE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_EQ(fake->unregister_calls, 3);
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    EXPECT_EQ(TransferEngineImplTestPeer::pendingUnregisters(engine), 0);
+    ASSERT_TRUE(engine.freeLocalMemory(base).ok());
+    EXPECT_EQ(fake->free_calls, 1);
+}
+
+TEST(StrictMnnvlLifecycle, UnregisterRetryPreservesCompletedTransportCleanup) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto mnnvl = std::make_shared<FakeTransport>(MNNVL);
+    auto rdma = std::make_shared<FakeTransport>(RDMA);
+    engine.swapTransportForTest(MNNVL, mnnvl);
+    engine.swapTransportForTest(RDMA, rdma);
+    MemoryOptions options;
+    options.type = MNNVL;
+    options.location = "cpu:0";
+    // The range must stay remotely addressable: staged cleanup applies.
+    options.require_remote_export = true;
+    void* base = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&base, 4096, options).ok());
+    // Allocation resolves the transport in-place; request both fake transports
+    // explicitly for registration after allocating through MNNVL.
+    options.type = UNSPEC;
+    ASSERT_TRUE(engine.registerLocalMemory({base}, {4096}, options).ok());
+    ASSERT_TRUE(engine.registerLocalMemory({base}, {4096}, options).ok());
+    ASSERT_TRUE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_EQ(mnnvl->unregister_calls, 0);
+    EXPECT_EQ(rdma->unregister_calls, 0);
+    EXPECT_FALSE(engine.freeLocalMemory(base).ok());
+
+    rdma->fail_unregister = true;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_FALSE(engine.unregisterLocalMemory(base).ok());
+        auto buffers = TransferEngineImplTestPeer::localBuffers(engine);
+        ASSERT_EQ(buffers.size(), 1);
+        EXPECT_EQ(buffers.front().ref_count, 1);
+        EXPECT_EQ(buffers.front().transports,
+                  (std::vector<TransportType>{RDMA}));
+        EXPECT_EQ(mnnvl->unregister_calls, 1);
+        EXPECT_EQ(rdma->unregister_calls, attempt + 1);
+        EXPECT_EQ(TransferEngineImplTestPeer::pendingUnregisters(engine), 0);
+        EXPECT_FALSE(engine.freeLocalMemory(base).ok());
+    }
+    rdma->fail_unregister = false;
+    ASSERT_TRUE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_EQ(mnnvl->unregister_calls, 1);
+    EXPECT_EQ(rdma->unregister_calls, 3);
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    ASSERT_TRUE(engine.freeLocalMemory(base).ok());
+    EXPECT_EQ(mnnvl->free_calls, 1);
+}
+
+TEST(StrictMnnvlLifecycle, UnpublishedRegistrationCleanupRemainsRetryable) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(MNNVL);
+    engine.swapTransportForTest(MNNVL, fake);
+    MemoryOptions options;
+    options.type = MNNVL;
+    options.location = "cpu:0";
+    // The range must stay remotely addressable: staged cleanup applies.
+    options.require_remote_export = true;
+    void* base = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&base, 4096, options).ok());
+    fake->fail_register = true;
+    fake->fail_unregister = true;
+    EXPECT_FALSE(engine.registerLocalMemory({base}, {4096}, options).ok());
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    EXPECT_EQ(TransferEngineImplTestPeer::pendingUnregisters(engine), 1);
+    EXPECT_FALSE(engine.freeLocalMemory(base).ok());
+    EXPECT_FALSE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_EQ(fake->unregister_calls, 2);
+    EXPECT_EQ(TransferEngineImplTestPeer::pendingUnregisters(engine), 1);
+    EXPECT_EQ(fake->free_calls, 0);
+
+    fake->fail_unregister = false;
+    ASSERT_TRUE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_EQ(fake->unregister_calls, 3);
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    EXPECT_EQ(TransferEngineImplTestPeer::pendingUnregisters(engine), 0);
+    ASSERT_TRUE(engine.freeLocalMemory(base).ok());
+    EXPECT_EQ(fake->free_calls, 1);
+}
+
+TEST(StrictMnnvlLifecycle, DrainFailureAndDuplicateRegistrationsPreventFree) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(MNNVL);
+    engine.swapTransportForTest(MNNVL, fake);
+    MemoryOptions options;
+    options.type = MNNVL;
+    options.location = "cpu:0";
+    // The range must stay remotely addressable: staged cleanup applies.
+    options.require_remote_export = true;
+    void* base = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&base, 4096, options).ok());
+    ASSERT_TRUE(engine.registerLocalMemory({base}, {4096}, options).ok());
+    ASSERT_TRUE(engine.registerLocalMemory({base}, {4096}, options).ok());
+    fake->fail_drain = true;
+    EXPECT_FALSE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_EQ(fake->unregister_calls, 0);
+    fake->fail_drain = false;
+    ASSERT_TRUE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_FALSE(engine.freeLocalMemory(base).ok());
+    ASSERT_TRUE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_EQ(fake->unregister_calls, 1);
+    EXPECT_TRUE(engine.freeLocalMemory(base).ok());
+}
+
+TEST(StrictMnnvlLifecycle, SubrangeExportBlocksFreeOfWholeAllocation) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(MNNVL);
+    engine.swapTransportForTest(MNNVL, fake);
+    MemoryOptions options;
+    options.type = MNNVL;
+    options.location = "cpu:0";
+    options.require_remote_export = true;
+
+    // A strict export of a sub-range still pins the whole allocation, so the
+    // free must be refused while any part of it stays remotely addressable.
+    void* base = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&base, 64, options).ok());
+    ASSERT_TRUE(engine.registerLocalMemory({base}, {16}, options).ok());
+    EXPECT_FALSE(engine.freeLocalMemory(base).ok());
+
+    // Releasing the export makes the allocation freeable again.
+    ASSERT_TRUE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_TRUE(engine.freeLocalMemory(base).ok());
+}
+
+TEST(StrictMnnvlLifecycle, RemoteExportRejectsLocalOnlyPermission) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(MNNVL);
+    engine.swapTransportForTest(MNNVL, fake);
+    std::vector<uint8_t> buffer(4096);
+    MemoryOptions options;
+    options.type = MNNVL;
+    options.perm = kLocalReadWrite;
+    options.require_remote_export = true;
+    // A local-only permission and a remote export contradict each other, so
+    // the request must fail before any transport publishes the range.
+    auto status =
+        engine.registerLocalMemory({buffer.data()}, {buffer.size()}, options);
+    EXPECT_TRUE(status.IsInvalidArgument()) << status.ToString();
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+}
+
+TEST(StrictMnnvlLifecycle, RemoteExportRequiresMnnvlTransport) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(RDMA);
+    installFakeRdma(engine, fake);
+    std::vector<uint8_t> buffer(4096);
+    MemoryOptions options;
+    options.require_remote_export = true;
+    // Only MNNVL can export; without it the request must fail instead of
+    // falling back to the RDMA registration below.
+    auto status =
+        engine.registerLocalMemory({buffer.data()}, {buffer.size()}, options);
+    EXPECT_TRUE(status.IsInvalidArgument()) << status.ToString();
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+
+    // The same range stays registerable without the requirement.
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::localBuffers(engine).size(), 1);
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(StrictMnnvlLifecycle, PlainRangeSkipsTheStagedDrain) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(MNNVL);
+    engine.swapTransportForTest(MNNVL, fake);
+    // One engine now serves exported and ordinary MNNVL ranges together, so
+    // the drain must stay scoped to the range that asked for the export.
+    MemoryOptions options;
+    options.type = MNNVL;
+    options.location = "cpu:0";
+    void* base = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&base, 4096, options).ok());
+    ASSERT_TRUE(engine.registerLocalMemory({base}, {4096}, options).ok());
+    ASSERT_TRUE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_EQ(fake->unregister_calls, 1);
+    ASSERT_TRUE(engine.freeLocalMemory(base).ok());
+    EXPECT_EQ(fake->free_calls, 1);
+    EXPECT_EQ(fake->quiesce_calls, 0);
+}
+
+TEST(StrictMnnvlLifecycle, AllocateRequiresMnnvlForRemoteExport) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(RDMA);
+    installFakeRdma(engine, fake);
+    MemoryOptions options;
+    options.require_remote_export = true;
+    void* base = nullptr;
+    // Auto-selection would otherwise pick RDMA, whose allocation can never be
+    // exported; the requirement must fail before any memory is handed out.
+    auto status = engine.allocateLocalMemory(&base, 4096, options);
+    EXPECT_TRUE(status.IsInvalidArgument()) << status.ToString();
+    EXPECT_EQ(base, nullptr);
 }
 
 TEST(RuntimeQueueDispatch, RejectsUnsupportedProducerEventBeforeSubmission) {
@@ -691,6 +992,9 @@ TEST(RuntimeQueueDispatch, TimeoutDoesNotDispatchQueuedRequestsOfBatch) {
     TransferEngineImpl engine(cfg);
     ASSERT_TRUE(engine.available());
 
+    // The first poll itself runs past the 1ms deadline and reports the
+    // in-window request completed. progressBatch would then refill and
+    // submit the queued request unless that wait already closed admission.
     // Only the waiting thread may advance the scripted poll sequence.
     const auto waiter_id = std::this_thread::get_id();
     std::atomic<int> polls{0};
@@ -701,7 +1005,6 @@ TEST(RuntimeQueueDispatch, TimeoutDoesNotDispatchQueuedRequestsOfBatch) {
             }
             if (++polls == 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                return TransferStatus{TransferStatusEnum::PENDING, 0};
             }
             return TransferStatus{TransferStatusEnum::COMPLETED,
                                   request.length};
@@ -732,6 +1035,165 @@ TEST(RuntimeQueueDispatch, TimeoutDoesNotDispatchQueuedRequestsOfBatch) {
     ASSERT_EQ(statuses.size(), 2U);
     EXPECT_EQ(statuses[0].s, TransferStatusEnum::COMPLETED);
     EXPECT_EQ(statuses[1].s, TransferStatusEnum::CANCELED);
+
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+// Same race as TimeoutDoesNotDispatchQueuedRequestsOfBatch, but without a
+// status_list: refill cancels the last queued owner inside progressBatch, so
+// overall_status leaves PENDING before waitTransfer's own timed_out() branch.
+// Callers that omit status_list must still see TimedOut, not InternalError.
+TEST(RuntimeQueueDispatch, TimeoutWithoutStatusListPreservesTimedOut) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    const auto waiter_id = std::this_thread::get_id();
+    std::atomic<int> polls{0};
+    auto fake_rdma = std::make_shared<FakeTransport>(
+        RDMA, [waiter_id, &polls](const Request& request, int) {
+            if (std::this_thread::get_id() != waiter_id) {
+                return TransferStatus{TransferStatusEnum::PENDING, 0};
+            }
+            if (++polls == 1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return TransferStatus{TransferStatusEnum::COMPLETED,
+                                  request.length};
+        });
+    installFakeRdma(engine, fake_rdma);
+
+    constexpr size_t kReqLen = 4096;
+    std::vector<uint8_t> buffer(kReqLen * 2, 0x6d);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    BatchID batch = engine.allocateBatch(2);
+    ASSERT_NE(batch, (BatchID)0);
+    ASSERT_TRUE(
+        engine
+            .submitTransfer(batch,
+                            {makeLocalWrite(buffer.data(), kReqLen),
+                             makeLocalWrite(buffer.data() + kReqLen, kReqLen)})
+            .ok());
+    ASSERT_EQ(fake_rdma->submit_calls.load(), 1);
+    ASSERT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 1U);
+    ASSERT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), 2U);
+
+    Status st = engine.waitTransfer(batch, nullptr, 1);
+    EXPECT_TRUE(st.IsTimedOut()) << st.ToString();
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 0U);
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), 0U);
+
+    std::vector<TransferStatus> statuses;
+    ASSERT_TRUE(engine.getTransferStatus(batch, statuses).ok());
+    ASSERT_EQ(statuses.size(), 2U);
+    EXPECT_EQ(statuses[0].s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(statuses[1].s, TransferStatusEnum::CANCELED);
+
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(RuntimeQueueDispatch, EarlierDeadlineStillCancelsWhenAnotherWaitIsArmed) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    // The poll runs under the queue lock, so the first poll must return
+    // quickly. Otherwise the second waitTransfer cannot link its own
+    // deadline. Track the two explicit waiter threads (ignoring background
+    // progress_worker_ polls); once both waiters have polled after linking
+    // their deadlines, sleep past the shorter deadline and complete the
+    // in-window request.
+    struct SeenWaiters {
+        std::mutex mu;
+        std::thread::id short_id{};
+        std::thread::id long_id{};
+        bool short_polled{false};
+        bool long_polled{false};
+        std::atomic<bool> both{false};
+        std::atomic<bool> slow_started{false};
+
+        void registerShort(std::thread::id id) {
+            std::lock_guard<std::mutex> lk(mu);
+            short_id = id;
+        }
+
+        void registerLong(std::thread::id id) {
+            std::lock_guard<std::mutex> lk(mu);
+            long_id = id;
+        }
+
+        bool noteWaiterAndCheckBothReady() {
+            std::lock_guard<std::mutex> lk(mu);
+            const auto id = std::this_thread::get_id();
+            if (id != std::thread::id{} && id == short_id) {
+                short_polled = true;
+            } else if (id != std::thread::id{} && id == long_id) {
+                long_polled = true;
+            } else {
+                return false;
+            }
+            if (short_polled && long_polled) {
+                both.store(true);
+                return true;
+            }
+            return false;
+        }
+    } seen;
+    auto fake_rdma = std::make_shared<FakeTransport>(
+        RDMA, [&seen](const Request& request, int) {
+            if (!seen.noteWaiterAndCheckBothReady())
+                return TransferStatus{TransferStatusEnum::PENDING, 0};
+            if (!seen.slow_started.exchange(true))
+                std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            return TransferStatus{TransferStatusEnum::COMPLETED,
+                                  request.length};
+        });
+    installFakeRdma(engine, fake_rdma);
+
+    constexpr size_t kReqLen = 4096;
+    std::vector<uint8_t> buffer(kReqLen * 2, 0x6c);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    BatchID batch = engine.allocateBatch(2);
+    ASSERT_NE(batch, (BatchID)0);
+    ASSERT_TRUE(
+        engine
+            .submitTransfer(batch,
+                            {makeLocalWrite(buffer.data(), kReqLen),
+                             makeLocalWrite(buffer.data() + kReqLen, kReqLen)})
+            .ok());
+    ASSERT_EQ(fake_rdma->submit_calls.load(), 1);
+
+    std::vector<TransferStatus> short_statuses;
+    std::vector<TransferStatus> long_statuses;
+    Status short_status;
+    Status long_status;
+    std::thread short_wait([&] {
+        seen.registerShort(std::this_thread::get_id());
+        short_status = engine.waitTransfer(batch, &short_statuses, 500);
+    });
+    std::thread long_wait([&] {
+        seen.registerLong(std::this_thread::get_id());
+        long_status = engine.waitTransfer(batch, &long_statuses, 5000);
+    });
+    short_wait.join();
+    long_wait.join();
+
+    ASSERT_TRUE(seen.both.load());
+    ASSERT_TRUE(short_status.ok()) << short_status.ToString();
+    ASSERT_TRUE(long_status.ok()) << long_status.ToString();
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 0U);
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), 0U);
+    ASSERT_EQ(short_statuses.size(), 2U);
+    EXPECT_EQ(short_statuses[0].s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(short_statuses[1].s, TransferStatusEnum::CANCELED);
+    ASSERT_EQ(long_statuses.size(), 2U);
+    EXPECT_EQ(long_statuses[1].s, TransferStatusEnum::CANCELED);
 
     EXPECT_TRUE(engine.freeBatch(batch).ok());
     EXPECT_TRUE(

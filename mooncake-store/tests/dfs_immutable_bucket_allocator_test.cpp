@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -183,6 +184,39 @@ TEST(ImmutableBucketAllocatorTest, PendingEntriesProtectSealedBucket) {
     ASSERT_EQ(eviction.Candidates().size(), 1u);
     EXPECT_EQ(eviction.Candidates()[0].key, "pending");
     allocator.AbortEviction(std::move(eviction));
+}
+
+TEST(ImmutableBucketAllocatorTest, SkipsRejectedBucketAfterLruReordering) {
+    TempDir dir;
+    auto config = BucketConfig(dir);
+    config.bucket_capacity = 4096;
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.Init(config));
+    auto rejected = allocator.Allocate("rejected", 100);
+    auto ordinary = allocator.Allocate("ordinary", 100);
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(ordinary);
+    ASSERT_TRUE(allocator.Allocate("active", 100));
+    ASSERT_TRUE(allocator.MarkCommitted("rejected", *rejected));
+    ASSERT_TRUE(allocator.MarkCommitted("ordinary", *ordinary));
+
+    auto first = allocator.PrepareEviction();
+    ASSERT_FALSE(first.Empty());
+    ASSERT_EQ(first.bucket_id(), rejected->shard_idx);
+    const std::unordered_set<int64_t> excluded{first.bucket_id()};
+    allocator.AbortEviction(std::move(first));
+    // The ordinary bucket moves to MRU, making the rejected one oldest again.
+    allocator.UpdateAccess("ordinary", *ordinary);
+    for (const bool forced : {false, true}) {
+        auto next = allocator.PrepareEviction(forced, excluded);
+        ASSERT_FALSE(next.Empty());
+        EXPECT_EQ(next.bucket_id(), ordinary->shard_idx);
+        allocator.AbortEviction(std::move(next));
+    }
+    const std::unordered_set<int64_t> both{rejected->shard_idx,
+                                           ordinary->shard_idx};
+    EXPECT_TRUE(allocator.PrepareEviction(false, both).Empty());
+    EXPECT_TRUE(allocator.PrepareEviction(true, both).Empty());
 }
 
 TEST(ImmutableBucketAllocatorTest, RetiresWholeBucketAfterDelete) {

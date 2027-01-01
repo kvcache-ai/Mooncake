@@ -82,18 +82,29 @@ std::shared_ptr<ControlService> makeP2PMetadata() {
     return std::make_shared<ControlService>("p2p", "", nullptr);
 }
 
-std::shared_ptr<ControlService> startUniqueTcpService(uint16_t* port) {
+// Listeners in this process share one set. Entries are never removed: the
+// thread-local RPC client pool outlives each server, so a later listener on
+// a port this process already used can receive a request framed for the
+// previous one. A bind that loses to another process is retried, so parallel
+// CI jobs keep their own ports.
+constexpr size_t kUnusedPortAttempts = 64;
+
+bool reserveUnusedTestPort(uint16_t port) {
     static std::mutex used_ports_mutex;
     static std::unordered_set<uint16_t> used_ports;
-    for (size_t attempt = 0; attempt < 64; ++attempt) {
+    std::lock_guard<std::mutex> lock(used_ports_mutex);
+    return used_ports.insert(port).second;
+}
+
+std::shared_ptr<ControlService> startUniqueTcpService(uint16_t* port) {
+    for (size_t attempt = 0; attempt < kUnusedPortAttempts; ++attempt) {
         auto service = makeP2PMetadata();
         uint16_t candidate = 0;
         if (!service->start(candidate).ok()) continue;
-        std::lock_guard<std::mutex> lock(used_ports_mutex);
-        if (used_ports.insert(candidate).second) {
-            *port = candidate;
-            return service;
-        }
+        // Dropping `service` closes a rejected listener before the next try.
+        if (!reserveUnusedTestPort(candidate)) continue;
+        *port = candidate;
+        return service;
     }
     return nullptr;
 }
@@ -101,57 +112,35 @@ std::shared_ptr<ControlService> startUniqueTcpService(uint16_t* port) {
 // Models an endpoint that was previously advertised by a v2 process but now
 // serves the legacy data RPCs at the same address. GetSegmentDesc can switch
 // to the new legacy snapshot while the client still holds the old v2 one.
+// Its listen port goes through reserveUnusedTestPort(), the same set
+// startUniqueTcpService() uses.
 class LegacyTcpPeer {
    public:
+    // A port already reserved is closed and another candidate is tried.
+    // stop() leaves CoroRpcAgent::running_ set, so each attempt is a new
+    // agent.
     LegacyTcpPeer(char* target, size_t length)
         : target_(target), length_(length), process_(makeTcpProcessIdentity()) {
-        server_.registerFunction(GetSegmentDesc, [this](const std::string_view&,
-                                                        std::string& response) {
-            nlohmann::json encoded = segment();
-            response = encoded.dump();
-        });
-        server_.registerFunction(SendData, [this](
-                                               const std::string_view& request,
-                                               std::string& response) {
-            if (request.size() < sizeof(XferDataDesc)) {
-                response = "legacy WRITE request is too short";
-                return;
+        for (size_t attempt = 0; attempt < kUnusedPortAttempts; ++attempt) {
+            server_ = std::make_unique<CoroRpcAgent>();
+            registerHandlers();
+            uint16_t port = 0;
+            status_ = server_->start(port);
+            if (!status_.ok()) {
+                server_.reset();
+                continue;
             }
-            XferDataDesc desc;
-            memcpy(&desc, request.data(), sizeof(desc));
-            const uint64_t address = le64toh(desc.peer_mem_addr);
-            const size_t length = le64toh(desc.length);
-            if (address != reinterpret_cast<uint64_t>(target_) ||
-                length != length_ || request.size() != sizeof(desc) + length) {
-                response = "legacy WRITE request is invalid";
-                return;
+            if (!reserveUnusedTestPort(port)) {
+                server_.reset();
+                continue;
             }
-            memcpy(target_, request.data() + sizeof(desc), length);
-            ++v1_writes_;
-        });
-        server_.registerFunction(
-            RecvData,
-            [this](const std::string_view& request, std::string& response) {
-                if (request.size() != sizeof(XferDataDesc)) {
-                    response = "legacy READ request is invalid";
-                    return;
-                }
-                XferDataDesc desc;
-                memcpy(&desc, request.data(), sizeof(desc));
-                const uint64_t address = le64toh(desc.peer_mem_addr);
-                const size_t length = le64toh(desc.length);
-                if (address != reinterpret_cast<uint64_t>(target_) ||
-                    length != length_) {
-                    response = "legacy READ target is invalid";
-                    return;
-                }
-                response.assign(target_, length);
-                ++v1_reads_;
-            });
-        uint16_t port = 0;
-        status_ = server_.start(port);
-        if (status_.ok()) {
             address_ = "127.0.0.1:" + std::to_string(port);
+            return;
+        }
+        server_.reset();
+        if (status_.ok()) {
+            status_ = Status::RpcServiceError(
+                "legacy TCP test peer exhausted unused ports" LOC_MARK);
         }
     }
 
@@ -185,7 +174,53 @@ class LegacyTcpPeer {
         return result;
     }
 
-    CoroRpcAgent server_;
+    void registerHandlers() {
+        server_->registerFunction(
+            GetSegmentDesc,
+            [this](const std::string_view&, std::string& response) {
+                nlohmann::json encoded = segment();
+                response = encoded.dump();
+            });
+        server_->registerFunction(SendData, [this](
+                                                const std::string_view& request,
+                                                std::string& response) {
+            if (request.size() < sizeof(XferDataDesc)) {
+                response = "legacy WRITE request is too short";
+                return;
+            }
+            XferDataDesc desc;
+            memcpy(&desc, request.data(), sizeof(desc));
+            const uint64_t address = le64toh(desc.peer_mem_addr);
+            const size_t length = le64toh(desc.length);
+            if (address != reinterpret_cast<uint64_t>(target_) ||
+                length != length_ || request.size() != sizeof(desc) + length) {
+                response = "legacy WRITE request is invalid";
+                return;
+            }
+            memcpy(target_, request.data() + sizeof(desc), length);
+            ++v1_writes_;
+        });
+        server_->registerFunction(
+            RecvData,
+            [this](const std::string_view& request, std::string& response) {
+                if (request.size() != sizeof(XferDataDesc)) {
+                    response = "legacy READ request is invalid";
+                    return;
+                }
+                XferDataDesc desc;
+                memcpy(&desc, request.data(), sizeof(desc));
+                const uint64_t address = le64toh(desc.peer_mem_addr);
+                const size_t length = le64toh(desc.length);
+                if (address != reinterpret_cast<uint64_t>(target_) ||
+                    length != length_) {
+                    response = "legacy READ target is invalid";
+                    return;
+                }
+                response.assign(target_, length);
+                ++v1_reads_;
+            });
+    }
+
     char* target_;
     size_t length_;
     TcpProcessIdentity process_;
@@ -194,6 +229,9 @@ class LegacyTcpPeer {
     std::atomic<int> v1_reads_{0};
     Status status_;
     std::string address_;
+    // Last so the listener stops while handlers can still read the fields
+    // above. CoroRpcAgent::stop() runs from this destructor.
+    std::unique_ptr<CoroRpcAgent> server_;
 };
 
 TEST(TcpTransportConfigTest, InstallWithoutConfigKeepsStructDefaults) {
@@ -513,9 +551,9 @@ TEST_F(TcpIdentityRpcTest, IdentifiedRpcEnforcesRegistrationPermission) {
 
 TEST(TcpTransportIdentityTest, PublishesAndResolvesRegistrationMetadata) {
     TcpTransport transport;
-    auto metadata = makeP2PMetadata();
     uint16_t port = 0;
-    ASSERT_TRUE(metadata->start(port).ok());
+    auto metadata = startUniqueTcpService(&port);
+    ASSERT_NE(metadata, nullptr);
     std::string name = "127.0.0.1:" + std::to_string(port);
     ASSERT_TRUE(transport.install(name, metadata, nullptr).ok());
 

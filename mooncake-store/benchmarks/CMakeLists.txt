@@ -1,3 +1,11 @@
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  foreach(bench store_cluster_bench store_owner_push_bench store_ranges_bench)
+    add_executable(${bench} ${bench}.cpp)
+    target_link_libraries(${bench} PRIVATE mooncake_store gflags::gflags
+                                           glog::glog)
+  endforeach()
+endif()
+
 # Add allocator benchmark executable
 add_executable(allocator_bench allocator_bench.cpp)
 target_link_libraries(allocator_bench PRIVATE cachelib_memory_allocator
@@ -17,7 +25,7 @@ target_link_libraries(master_bench PRIVATE cachelib_memory_allocator
 # Add BatchGetReplicaList latency benchmark executable
 add_executable(batch_get_replica_bench batch_get_replica_bench.cpp)
 target_link_libraries(batch_get_replica_bench PRIVATE cachelib_memory_allocator
-                                                       mooncake_store)
+                                                      mooncake_store)
 
 # Add file interface benchmark executable
 add_executable(file_interface_bench file_interface_bench.cpp)
@@ -43,7 +51,7 @@ target_link_libraries(
 if(USE_NOF)
   add_executable(nof_worker_pool_bench nof_worker_pool_bench.cpp)
   target_link_libraries(nof_worker_pool_bench PRIVATE mooncake_store glog::glog
-                                                       gflags::gflags)
+                                                      gflags::gflags)
 endif()
 
 # Add BatchEvict benchmark executable
@@ -74,3 +82,12 @@ add_executable(exists_evict_bench exists_evict_bench.cpp)
 target_link_libraries(
   exists_evict_bench PRIVATE master_service_test_peer cachelib_memory_allocator
                              gflags::gflags glog::glog pthread)
+
+add_executable(master_trace_bench master_trace_bench.cpp)
+target_compile_definitions(
+  master_trace_bench
+  PRIVATE
+    MOONCAKE_TRACE_BENCH_PROFILE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/profiles")
+target_link_libraries(
+  master_trace_bench PRIVATE mooncake_store gflags::gflags glog::glog pthread
+                             JsonCpp::JsonCpp)

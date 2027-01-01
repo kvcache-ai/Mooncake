@@ -1,183 +1,101 @@
 #include "local_ssd/manager.h"
 
 #include <algorithm>
-#include <iterator>
+#include <limits>
 #include <mutex>
 #include <utility>
 
 namespace mooncake {
 
-LocalSsdTaskMailbox::LocalSsdTaskMailbox(bool enable_offloading)
-    : enable_offloading_(enable_offloading) {}
+namespace {
 
-ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
-                                              size_t limit) {
-    MutexLocker lock(&mutex_);
-    if (!enable_offloading_) {
-        return ErrorCode::UNABLE_OFFLOADING;
-    }
-    if (pending_offloads_.size() >= limit) {
-        return ErrorCode::KEYS_ULTRA_LIMIT;
-    }
-    auto index = TenantId(task.tenant_id).MakeScopedKey(task.key);
-    if (!pending_offloads_.emplace(std::move(index), std::move(task)).second) {
-        return ErrorCode::OBJECT_ALREADY_EXISTS;
-    }
-    return ErrorCode::OK;
-}
-
-std::vector<OffloadTaskItem> LocalSsdTaskMailbox::SetOffloadingAndTakePending(
-    bool enabled) {
-    MutexLocker lock(&mutex_);
-    enable_offloading_ = enabled;
-    std::vector<OffloadTaskItem> tasks;
-    tasks.reserve(pending_offloads_.size());
-    for (auto& [_, task] : pending_offloads_) {
-        tasks.push_back(std::move(task));
-    }
-    pending_offloads_.clear();
-    return tasks;
-}
-
-bool LocalSsdTaskMailbox::RemoveOffload(const TenantId& tenant_id,
-                                        std::string_view key) {
-    MutexLocker lock(&mutex_);
-    return pending_offloads_.erase(tenant_id.MakeScopedKey(key)) != 0;
-}
-
-ErrorCode LocalSsdTaskMailbox::EnqueuePromotion(PromotionTaskItem task) {
-    MutexLocker lock(&mutex_);
-    auto index = TenantId(task.tenant_id).MakeScopedKey(task.key);
-    const uint64_t seq = ++promotion_seq_;
-    auto [it, inserted] = pending_promotions_.emplace(
-        std::move(index), PromotionEntry{std::move(task), seq});
-    if (!inserted) {
-        // Already queued: keep the dedup contract but refresh recency, so a
-        // repeated admission moves ahead of stale entries.
-        it->second.seq = seq;
-        return ErrorCode::OBJECT_ALREADY_EXISTS;
-    }
-    return ErrorCode::OK;
-}
-
-std::vector<PromotionTaskItem> LocalSsdTaskMailbox::TakePromotions(
-    size_t max_items) {
-    MutexLocker lock(&mutex_);
-    std::vector<PromotionTaskItem> tasks;
-    const size_t count = std::min(max_items, pending_promotions_.size());
-    if (count == 0) {
-        return tasks;
-    }
-    // Global recency order: rank every entry by seq and take the top
-    // |count|. Entries left behind stay recency-ordered for the next tick —
-    // a backlog larger than max_items never degrades to hash order.
-    std::vector<std::pair<uint64_t, std::string>> ranked;
-    ranked.reserve(pending_promotions_.size());
-    for (const auto& [scoped_key, entry] : pending_promotions_) {
-        ranked.emplace_back(entry.seq, scoped_key);
-    }
-    std::partial_sort(
-        ranked.begin(), ranked.begin() + count, ranked.end(),
-        [](const auto& a, const auto& b) { return a.first > b.first; });
-    tasks.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        auto node = pending_promotions_.extract(ranked[i].second);
-        tasks.push_back(std::move(node.mapped().task));
-    }
-    return tasks;
-}
-
-bool LocalSsdTaskMailbox::RemovePromotion(const TenantId& tenant_id,
-                                          std::string_view key) {
-    MutexLocker lock(&mutex_);
-    return pending_promotions_.erase(tenant_id.MakeScopedKey(key)) != 0;
-}
-
-bool LocalSsdTaskMailbox::TouchPromotion(const TenantId& tenant_id,
-                                         std::string_view key) {
-    MutexLocker lock(&mutex_);
-    auto it = pending_promotions_.find(tenant_id.MakeScopedKey(key));
-    if (it == pending_promotions_.end()) {
+bool CanAdmitBytes(int64_t used, int64_t capacity, uint64_t bytes,
+                   LocalDiskCapacityPolicy policy) noexcept {
+    constexpr auto kMax = std::numeric_limits<int64_t>::max();
+    if (capacity <= 0 || bytes > static_cast<uint64_t>(kMax)) {
         return false;
     }
-    it->second.seq = ++promotion_seq_;
-    return true;
-}
-
-void LocalSsdTaskMailbox::RequestRemoveAll() {
-    MutexLocker lock(&mutex_);
-    pending_remove_all_ = true;
-}
-
-bool LocalSsdTaskMailbox::ConsumeRemoveAll() {
-    MutexLocker lock(&mutex_);
-    return std::exchange(pending_remove_all_, false);
-}
-
-ErrorCode LocalSsdManager::RegisterClient(const UUID& client_id,
-                                          bool enable_offloading) {
-    std::unique_lock lock(mutex_);
-    if (clients_.contains(client_id)) {
-        return ErrorCode::SEGMENT_ALREADY_EXISTS;
+    const int64_t delta = static_cast<int64_t>(bytes);
+    if (used > kMax - delta) {
+        return false;
     }
-    clients_.emplace(client_id,
-                     std::make_shared<ClientRecord>(enable_offloading));
-    return ErrorCode::OK;
+    const bool fits_free_space =
+        used >= 0 && used <= capacity && delta <= capacity - used;
+    const bool fits_with_eviction =
+        policy == LocalDiskCapacityPolicy::kAllowEviction && delta <= capacity;
+    return fits_free_space || fits_with_eviction;
 }
 
-std::optional<LocalSsdManager::ClientAccess> LocalSsdManager::FindClient(
+bool TryAdmitBytes(std::atomic<int64_t>& used_bytes, int64_t capacity,
+                   uint64_t bytes, LocalDiskCapacityPolicy policy) noexcept {
+    int64_t used = used_bytes.load(std::memory_order_relaxed);
+    while (CanAdmitBytes(used, capacity, bytes, policy)) {
+        if (used_bytes.compare_exchange_weak(
+                used, used + static_cast<int64_t>(bytes),
+                std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+std::optional<int64_t> LocalSsdManager::RegisterClient(
+    const UUID& client_id, std::string write_endpoint,
+    ClientSessionSharedPtr owner_session) {
+    std::unique_lock lock(mutex_);
+    auto& rec = clients_[client_id];
+    std::optional<int64_t> replaced_capacity;
+    const bool replace_mount =
+        !rec.mount || !rec.mount->valid.load(std::memory_order_acquire) ||
+        (owner_session && rec.mount->owner_session != owner_session);
+    if (replace_mount) {
+        if (rec.mount) {
+            rec.mount->valid.store(false, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (rec.mount->owner_session != owner_session) {
+                replaced_capacity = rec.total_capacity_bytes.exchange(
+                    0, std::memory_order_relaxed);
+                rec.write_endpoint.clear();
+            }
+        }
+        rec.mount =
+            std::make_shared<LocalDiskMountState>(std::move(owner_session));
+    }
+    if (!write_endpoint.empty()) {
+        rec.write_endpoint = std::move(write_endpoint);
+    }
+    return replaced_capacity;
+}
+
+bool LocalSsdManager::HasClient(const UUID& client_id) const {
+    std::shared_lock lock(mutex_);
+    return clients_.contains(client_id);
+}
+
+std::shared_ptr<LocalDiskMountState> LocalSsdManager::GetMountState(
     const UUID& client_id) const {
     std::shared_lock lock(mutex_);
     auto it = clients_.find(client_id);
-    if (it == clients_.end()) {
-        return std::nullopt;
-    }
-    return std::optional<ClientAccess>(std::in_place, client_id, it->second);
-}
-
-std::vector<LocalSsdManager::ClientAccess> LocalSsdManager::SnapshotClients()
-    const {
-    std::vector<ClientAccess> clients;
-    std::shared_lock lock(mutex_);
-    clients.reserve(clients_.size());
-    for (const auto& [client_id, record] : clients_) {
-        clients.emplace_back(client_id, record);
-    }
-    return clients;
-}
-
-std::vector<UUID> LocalSsdManager::GetClientIds() const {
-    std::vector<UUID> client_ids;
-    std::shared_lock lock(mutex_);
-    client_ids.reserve(clients_.size());
-    for (const auto& [client_id, record] : clients_) {
-        client_ids.push_back(client_id);
-    }
-    return client_ids;
-}
-
-void LocalSsdManager::WaitForOperations(const ClientMap& clients) {
-    for (const auto& [_, record] : clients) {
-        std::unique_lock lifecycle_lock(record->lifecycle_mutex);
-    }
+    return it == clients_.end() ? nullptr : it->second.mount;
 }
 
 std::optional<int64_t> LocalSsdManager::UnregisterClient(
     const UUID& client_id) {
-    std::shared_ptr<ClientRecord> record;
-    {
-        std::unique_lock lock(mutex_);
-        auto it = clients_.find(client_id);
-        if (it == clients_.end()) {
-            return std::nullopt;
-        }
-        record = std::move(it->second);
-        clients_.erase(it);
+    std::unique_lock lock(mutex_);
+    auto node = clients_.extract(client_id);
+    if (node.empty()) {
+        return std::nullopt;
     }
-
-    std::unique_lock lifecycle_lock(record->lifecycle_mutex);
-    MutexLocker stats_lock(&record->stats_mutex);
-    return record->total_capacity_bytes;
+    auto& record = node.mapped();
+    if (record.mount) {
+        record.mount->valid.store(false, std::memory_order_release);
+        // Pairs with AllocateAndInsertMetadata's seq_cst fence so either
+        // PutStart sees valid == false or the subsequent sweep sees the key.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    return record.total_capacity_bytes.load(std::memory_order_relaxed);
 }
 
 tl::expected<LocalSsdManager::CapacityChange, ErrorCode>
@@ -185,181 +103,105 @@ LocalSsdManager::ReportCapacity(const UUID& client_id, int64_t bytes) {
     if (bytes < 0) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto client = FindClient(client_id);
-    if (!client) {
+    std::shared_lock lock(mutex_);
+    auto it = clients_.find(client_id);
+    if (it == clients_.end()) {
         return tl::unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
-    auto& record = *client->record;
-    MutexLocker stats_lock(&record.stats_mutex);
-    CapacityChange change{record.total_capacity_bytes, bytes};
-    record.total_capacity_bytes = bytes;
-    return change;
+    const int64_t prev = it->second.total_capacity_bytes.exchange(
+        bytes, std::memory_order_acq_rel);
+    return CapacityChange{prev, bytes};
 }
 
 std::optional<LocalSsdManager::Usage> LocalSsdManager::GetUsage(
     const UUID& client_id) const {
-    auto client = FindClient(client_id);
-    if (!client) {
+    std::shared_lock lock(mutex_);
+    auto it = clients_.find(client_id);
+    if (it == clients_.end() || !it->second.mount) {
         return std::nullopt;
     }
-    auto& record = *client->record;
-    MutexLocker stats_lock(&record.stats_mutex);
-    return Usage{record.total_capacity_bytes,
-                 record.used_bytes.load(std::memory_order_relaxed)};
+    return Usage{
+        it->second.total_capacity_bytes.load(std::memory_order_relaxed),
+        it->second.mount->used_bytes.load(std::memory_order_relaxed)};
+}
+
+tl::expected<LocalDiskReservation, ErrorCode> LocalSsdManager::Reserve(
+    const UUID& writer_id, uint64_t bytes,
+    LocalDiskCapacityPolicy capacity_policy, LocalDiskOwnerScope owner_scope) {
+    std::shared_lock lock(mutex_);
+    auto is_writable = [](const ClientRecord& rec) noexcept {
+        return !rec.write_endpoint.empty() && rec.mount &&
+               rec.mount->IsServing();
+    };
+    auto try_one =
+        [&](const UUID& owner,
+            ClientRecord& rec) -> std::optional<LocalDiskReservation> {
+        if (!is_writable(rec) || !TryAdmitBytes(rec.mount->used_bytes,
+                                                rec.total_capacity_bytes.load(
+                                                    std::memory_order_relaxed),
+                                                bytes, capacity_policy)) {
+            return std::nullopt;
+        }
+        return LocalDiskReservation(owner, rec.write_endpoint, rec.mount,
+                                    bytes);
+    };
+
+    if (auto it = clients_.find(writer_id); it != clients_.end()) {
+        if (auto res = try_one(writer_id, it->second)) {
+            return std::move(*res);
+        }
+    }
+    if (owner_scope == LocalDiskOwnerScope::kWriterOnly) {
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+
+    std::vector<std::pair<UUID, ClientRecord*>> others;
+    others.reserve(clients_.size());
+    for (auto& [owner, rec] : clients_) {
+        if (owner != writer_id && is_writable(rec)) {
+            others.emplace_back(owner, &rec);
+        }
+    }
+    std::sort(others.begin(), others.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (auto& [owner, rec] : others) {
+        if (auto res = try_one(owner, *rec)) {
+            return std::move(*res);
+        }
+    }
+    return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
 }
 
 bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
-    auto client = FindClient(client_id);
-    if (!client) {
+    std::shared_lock lock(mutex_);
+    auto it = clients_.find(client_id);
+    if (it == clients_.end() || !it->second.mount) {
         return false;
     }
-    client->record->used_bytes.fetch_add(delta, std::memory_order_relaxed);
+    it->second.mount->used_bytes.fetch_add(delta, std::memory_order_relaxed);
     return true;
 }
 
-ErrorCode LocalSsdManager::EnqueueOffload(const UUID& client_id,
-                                          OffloadTaskItem task, size_t limit) {
-    auto client = FindClient(client_id);
-    if (!client) {
-        return ErrorCode::SEGMENT_NOT_FOUND;
+std::optional<std::string> LocalSsdManager::GetWriteEndpoint(
+    const UUID& client_id) const {
+    std::shared_lock lock(mutex_);
+    auto it = clients_.find(client_id);
+    if (it == clients_.end() || it->second.write_endpoint.empty()) {
+        return std::nullopt;
     }
-    return client->record->mailbox.EnqueueOffload(std::move(task), limit);
+    return it->second.write_endpoint;
 }
 
-tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
-LocalSsdManager::SetOffloadingAndTakePending(const UUID& client_id,
-                                             bool enabled) {
-    auto client = FindClient(client_id);
-    if (!client) {
-        return tl::unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-    }
-    return client->record->mailbox.SetOffloadingAndTakePending(enabled);
-}
-
-bool LocalSsdManager::RemoveOffload(const UUID& client_id,
-                                    const TenantId& tenant_id,
-                                    std::string_view key) {
-    auto client = FindClient(client_id);
-    return client && client->record->mailbox.RemoveOffload(tenant_id, key);
-}
-
-size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,
-                                             std::string_view key) {
-    auto clients = SnapshotClients();
-    size_t removed = 0;
-    for (auto& client : clients) {
-        removed += client.record->mailbox.RemoveOffload(tenant_id, key);
-    }
-    return removed;
-}
-
-bool LocalSsdManager::CancelOffloadsIfAllPending(
-    const std::vector<UUID>& client_ids, const TenantId& tenant_id,
-    std::string_view key) {
-    if (client_ids.empty()) {
-        return false;
-    }
-
-    std::vector<UUID> sorted_ids = client_ids;
-    std::sort(sorted_ids.begin(), sorted_ids.end());
-    sorted_ids.erase(std::unique(sorted_ids.begin(), sorted_ids.end()),
-                     sorted_ids.end());
-
-    std::vector<ClientAccess> clients;
-    clients.reserve(sorted_ids.size());
-    for (const auto& client_id : sorted_ids) {
-        auto client = FindClient(client_id);
-        if (!client) {
-            return false;
-        }
-        clients.push_back(std::move(*client));
-    }
-
-    // Hold every mailbox lock before checking any entry. A heartbeat can
-    // therefore either drain a mailbox before this operation starts or after
-    // it commits, but cannot leave a partially cancelled set of mirrors.
-    std::vector<std::unique_lock<Mutex>> mailbox_locks;
-    mailbox_locks.reserve(clients.size());
-    for (auto& client : clients) {
-        mailbox_locks.emplace_back(client.record->mailbox.mutex_);
-    }
-
-    const std::string index = tenant_id.MakeScopedKey(key);
-    for (const auto& client : clients) {
-        if (!client.record->mailbox.pending_offloads_.contains(index)) {
-            return false;
+std::vector<UUID> LocalSsdManager::GetWriteEndpointClients() const {
+    std::shared_lock lock(mutex_);
+    std::vector<UUID> clients;
+    clients.reserve(clients_.size());
+    for (const auto& [client_id, record] : clients_) {
+        if (!record.write_endpoint.empty()) {
+            clients.push_back(client_id);
         }
     }
-    for (auto& client : clients) {
-        client.record->mailbox.pending_offloads_.erase(index);
-    }
-    return true;
-}
-
-ErrorCode LocalSsdManager::EnqueuePromotion(const UUID& client_id,
-                                            PromotionTaskItem task) {
-    auto client = FindClient(client_id);
-    if (!client) {
-        return ErrorCode::SEGMENT_NOT_FOUND;
-    }
-    return client->record->mailbox.EnqueuePromotion(std::move(task));
-}
-
-tl::expected<std::vector<PromotionTaskItem>, ErrorCode>
-LocalSsdManager::TakePromotions(const UUID& client_id, size_t max_items) {
-    auto client = FindClient(client_id);
-    if (!client) {
-        return tl::unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-    }
-    return client->record->mailbox.TakePromotions(max_items);
-}
-
-bool LocalSsdManager::TouchPromotion(const UUID& client_id,
-                                     const TenantId& tenant_id,
-                                     std::string_view key) {
-    auto client = FindClient(client_id);
-    return client && client->record->mailbox.TouchPromotion(tenant_id, key);
-}
-
-bool LocalSsdManager::RemovePromotion(const UUID& client_id,
-                                      const TenantId& tenant_id,
-                                      std::string_view key) {
-    auto client = FindClient(client_id);
-    return client && client->record->mailbox.RemovePromotion(tenant_id, key);
-}
-
-void LocalSsdManager::RequestRemoveAll() {
-    auto clients = SnapshotClients();
-    for (auto& client : clients) {
-        client.record->mailbox.RequestRemoveAll();
-    }
-}
-
-void LocalSsdManager::RequestRemoveAll(const std::vector<UUID>& clients) {
-    for (const auto& client_id : clients) {
-        auto client = FindClient(client_id);
-        if (client) {
-            client->record->mailbox.RequestRemoveAll();
-        }
-    }
-}
-
-tl::expected<bool, ErrorCode> LocalSsdManager::ConsumeRemoveAll(
-    const UUID& client_id) {
-    auto client = FindClient(client_id);
-    if (!client) {
-        return tl::unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-    }
-    return client->record->mailbox.ConsumeRemoveAll();
-}
-
-void LocalSsdManager::Clear() {
-    ClientMap clients;
-    {
-        std::unique_lock lock(mutex_);
-        clients.swap(clients_);
-    }
-    WaitForOperations(clients);
+    return clients;
 }
 
 }  // namespace mooncake

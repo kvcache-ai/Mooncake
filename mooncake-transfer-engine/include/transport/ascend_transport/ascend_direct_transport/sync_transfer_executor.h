@@ -32,10 +32,12 @@ class SyncTransferExecutor : public TransferExecutorBase {
 
     int initialize() override;
     void finalize() override;
-    ExecuteResult execute(
-        size_t local_engine_idx, const std::string& target_adxl_engine_name,
-        adxl::TransferOp operation,
-        const std::vector<Transport::Slice*>& slice_list) override;
+    ExecuteResult execute(size_t local_engine_idx,
+                          const std::string& target_adxl_engine_name,
+                          hixl::TransferOp operation,
+                          std::vector<Transport::Slice*>& slice_list,
+                          const std::shared_ptr<TransferMetadata::SegmentDesc>&
+                              target_segment_desc = nullptr) override;
 
    private:
     bool finalized_{false};

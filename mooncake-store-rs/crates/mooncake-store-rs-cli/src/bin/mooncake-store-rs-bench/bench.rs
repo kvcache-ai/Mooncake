@@ -124,6 +124,16 @@ fn operation_objects<'a>(keys: &'a [String], tenant: &'a str) -> Vec<ObjectRef<'
         .collect()
 }
 
+fn prepare_create_keys(writer: &StoreClient, target: OperationTarget<'_>) -> StoreResult<()> {
+    for key in operation_keys(target) {
+        match writer.remove_in_tenant(target.tenant, &key, false) {
+            Ok(()) | Err(StoreError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn operation_keys_for_read(
     interface: ReadInterface,
     target: OperationTarget<'_>,
@@ -664,6 +674,13 @@ pub fn run_bench(
 
                 let shard = worker_key_shard(worker_id, concurrency, key_space_size);
                 let (mixed_read_shard, mixed_write_shard) = split_mixed_shards(shard);
+                let write_shard = if matches!(worker_mode, BenchMode::Mixed) {
+                    mixed_write_shard
+                } else {
+                    shard
+                };
+                let write_width =
+                    write_operation_width(write_interface, batch_size).min(write_shard.count);
                 let replication_policy = request_replication_policy(replica_count);
                 let mut batch_put_from_buffers =
                     matches!(write_interface, WriteInterface::BatchPutFrom).then(|| {
@@ -700,17 +717,22 @@ pub fn run_bench(
                         );
                         let retry_started = Instant::now();
                         let mut attempts = 0usize;
+                        let target = OperationTarget {
+                            worker_id,
+                            shard: prefill_shard,
+                            key_offset: ki,
+                            width: 1,
+                            tenant: &tenant,
+                        };
+                        if let Err(error) = prepare_create_keys(writer, target) {
+                            stop.store(true, Ordering::Relaxed);
+                            return Err(format!("prefill preparation failed for {key}: {error}"));
+                        }
 
                         loop {
                             attempts += 1;
                             let operation = WriteOperation {
-                                target: OperationTarget {
-                                    worker_id,
-                                    shard: prefill_shard,
-                                    key_offset: ki,
-                                    width: 1,
-                                    tenant: &tenant,
-                                },
+                                target,
                                 global_seed,
                                 iteration: 0,
                                 value_size,
@@ -776,33 +798,46 @@ pub fn run_bench(
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let warmup_shard = if matches!(worker_mode, BenchMode::Mixed) {
-                        mixed_write_shard
-                    } else {
-                        shard
-                    };
-                    let _ = execute_write(
-                        writer,
-                        write_interface,
-                        WriteOperation {
-                            target: OperationTarget {
+                    if matches!(worker_mode, BenchMode::Get) {
+                        let width = read_operation_width(read_interface, batch_size);
+                        let _ = execute_read(
+                            reader,
+                            read_interface,
+                            OperationTarget {
                                 worker_id,
-                                shard: warmup_shard,
-                                key_offset: operation_key_offset(
-                                    wi,
-                                    write_operation_width(write_interface, batch_size),
-                                    warmup_shard,
-                                ),
-                                width: write_operation_width(write_interface, batch_size),
+                                shard,
+                                key_offset: operation_key_offset(wi, width, shard),
+                                width,
                                 tenant: &tenant,
                             },
-                            global_seed,
-                            iteration: 0,
-                            value_size,
-                        },
-                        replication_policy.as_ref(),
-                        batch_put_from_buffers.as_mut(),
-                    );
+                            batch_get_into_buffers.as_mut(),
+                            is_hit_operation(wi, hit_ratio),
+                        );
+                    } else {
+                        let target = OperationTarget {
+                            worker_id,
+                            shard: write_shard,
+                            key_offset: operation_key_offset(wi, write_width, write_shard),
+                            width: write_width,
+                            tenant: &tenant,
+                        };
+                        if let Err(error) = prepare_create_keys(writer, target) {
+                            stop.store(true, Ordering::Relaxed);
+                            return Err(format!("warmup preparation failed: {error}"));
+                        }
+                        let _ = execute_write(
+                            writer,
+                            write_interface,
+                            WriteOperation {
+                                target,
+                                global_seed,
+                                iteration: 0,
+                                value_size,
+                            },
+                            replication_policy.as_ref(),
+                            batch_put_from_buffers.as_mut(),
+                        );
+                    }
                     if is_heartbeat_tick(wi + 1) {
                         heartbeat_worker_clients(
                             writer_ptr,
@@ -883,37 +918,33 @@ pub fn run_bench(
                             }
                         }
                     } else {
-                        let write_shard = if matches!(worker_mode, BenchMode::Mixed) {
-                            mixed_write_shard
-                        } else {
-                            shard
+                        let target = OperationTarget {
+                            worker_id,
+                            shard: write_shard,
+                            key_offset: operation_key_offset(iter, write_width, write_shard),
+                            width: write_width,
+                            tenant: &tenant,
                         };
-                        let write_width = write_operation_width(write_interface, batch_size);
-                        let t0 = Instant::now();
-                        match execute_write(
-                            writer,
-                            write_interface,
-                            WriteOperation {
-                                target: OperationTarget {
-                                    worker_id,
-                                    shard: write_shard,
-                                    key_offset: operation_key_offset(
-                                        iter,
-                                        write_width,
-                                        write_shard,
-                                    ),
-                                    width: write_width,
-                                    tenant: &tenant,
+                        // Recycle the bounded key space before starting the put latency timer.
+                        let result = prepare_create_keys(writer, target).and_then(|()| {
+                            let started = Instant::now();
+                            execute_write(
+                                writer,
+                                write_interface,
+                                WriteOperation {
+                                    target,
+                                    global_seed,
+                                    iteration: iter as u64,
+                                    value_size,
                                 },
-                                global_seed,
-                                iteration: iter as u64,
-                                value_size,
-                            },
-                            replication_policy.as_ref(),
-                            batch_put_from_buffers.as_mut(),
-                        ) {
-                            Ok(written_bytes) => {
-                                put_rec.record(t0.elapsed(), written_bytes);
+                                replication_policy.as_ref(),
+                                batch_put_from_buffers.as_mut(),
+                            )
+                            .map(|bytes| (started.elapsed(), bytes))
+                        });
+                        match result {
+                            Ok((elapsed, written_bytes)) => {
+                                put_rec.record(elapsed, written_bytes);
                                 ctrs.put_ops.fetch_add(1, Ordering::Relaxed);
                                 ctrs.put_bytes.fetch_add(written_bytes, Ordering::Relaxed);
                             }
