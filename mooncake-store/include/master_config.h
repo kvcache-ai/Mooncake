@@ -260,6 +260,7 @@ struct MasterConfig {
     uint32_t kv_events_block_size = 0;
     uint32_t kv_events_dp_rank = 0;
     bool kv_events_emit_legacy_compat = true;
+    bool kv_events_recovery = false;
     bool kv_events_emit_object_key = true;
     uint32_t kv_events_queue_capacity = 65536;
 };
@@ -383,6 +384,7 @@ class MasterServiceSupervisorConfig {
     uint32_t kv_events_block_size = 0;
     uint32_t kv_events_dp_rank = 0;
     bool kv_events_emit_legacy_compat = true;
+    bool kv_events_recovery = false;
     bool kv_events_emit_object_key = true;
     uint32_t kv_events_queue_capacity = 65536;
 
@@ -459,6 +461,7 @@ class MasterServiceSupervisorConfig {
         kv_events_block_size = config.kv_events_block_size;
         kv_events_dp_rank = config.kv_events_dp_rank;
         kv_events_emit_legacy_compat = config.kv_events_emit_legacy_compat;
+        kv_events_recovery = config.kv_events_recovery;
         kv_events_emit_object_key = config.kv_events_emit_object_key;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         rpc_port = static_cast<int>(config.rpc_port);
@@ -688,6 +691,7 @@ class WrappedMasterServiceConfig {
     uint32_t kv_events_block_size = 0;
     uint32_t kv_events_dp_rank = 0;
     bool kv_events_emit_legacy_compat = true;
+    bool kv_events_recovery = false;
     bool kv_events_emit_object_key = true;
     uint32_t kv_events_queue_capacity = 65536;
     std::string ha_backend_type = "etcd";
@@ -805,6 +809,7 @@ class WrappedMasterServiceConfig {
         kv_events_block_size = config.kv_events_block_size;
         kv_events_dp_rank = config.kv_events_dp_rank;
         kv_events_emit_legacy_compat = config.kv_events_emit_legacy_compat;
+        kv_events_recovery = config.kv_events_recovery;
         kv_events_emit_object_key = config.kv_events_emit_object_key;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;
@@ -953,6 +958,7 @@ class WrappedMasterServiceConfig {
         kv_events_block_size = config.kv_events_block_size;
         kv_events_dp_rank = config.kv_events_dp_rank;
         kv_events_emit_legacy_compat = config.kv_events_emit_legacy_compat;
+        kv_events_recovery = config.kv_events_recovery;
         kv_events_emit_object_key = config.kv_events_emit_object_key;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;
@@ -1502,6 +1508,7 @@ class MasterServiceConfig {
     uint32_t kv_events_block_size = 0;
     uint32_t kv_events_dp_rank = 0;
     bool kv_events_emit_legacy_compat = true;
+    bool kv_events_recovery = false;
     bool kv_events_emit_object_key = true;
     uint32_t kv_events_queue_capacity = 65536;
     std::string ha_backend_type = "etcd";
@@ -1619,6 +1626,7 @@ class MasterServiceConfig {
         kv_events_block_size = config.kv_events_block_size;
         kv_events_dp_rank = config.kv_events_dp_rank;
         kv_events_emit_legacy_compat = config.kv_events_emit_legacy_compat;
+        kv_events_recovery = config.kv_events_recovery;
         kv_events_emit_object_key = config.kv_events_emit_object_key;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;

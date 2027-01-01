@@ -1026,6 +1026,17 @@ Segment MasterAdminServerWithServiceTest::segment_;
 // GET /get_all_keys
 // -----------------------------------------------------------------------
 
+TEST_F(MasterAdminServerWithServiceTest, KvRecoveryRequiresValidScopeAndOptIn) {
+    const std::string path = "/kv_events/recover";
+    EXPECT_EQ(HttpPostJson(path, "{}").http_status, 400);
+    EXPECT_EQ(
+        HttpPostJson(path, R"({"tenant_id":"default","offset":1})").http_status,
+        400);
+    EXPECT_EQ(HttpPostJson(path, R"({"tenant_id":"default","probe":true})")
+                  .http_status,
+              503);
+}
+
 TEST_F(MasterAdminServerWithServiceTest, StandaloneSoftPinHttp) {
     auto pin = HttpPostJson("/api/v1/soft_pin",
                             std::string("{\"keys\":[\"") + kDefaultKey +

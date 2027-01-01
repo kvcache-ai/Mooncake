@@ -13110,8 +13110,40 @@ KvEventConfig MasterService::BuildKvEventConfig(
     kv_config.dp_rank = config.kv_events_dp_rank;
     kv_config.emit_legacy_compat_fields = config.kv_events_emit_legacy_compat;
     kv_config.emit_object_key = config.kv_events_emit_object_key;
+    kv_config.recovery = config.kv_events_recovery;
     kv_config.queue_capacity = config.kv_events_queue_capacity;
     return kv_config;
+}
+
+std::optional<KvRecoveryPage> MasterService::RecoverKvEvents(
+    const KvRecoveryRequest& request) {
+    const TenantId tenant(request.tenant_id);
+    if (!KvEventsEnabled() || !tenant.IsValid() ||
+        ResolveRequestTenantId(tenant) != tenant)
+        return std::nullopt;
+
+    return kv_event_publisher_.Recover(request, [&](const auto& append) {
+        std::shared_lock lock(master_state_mutex_);
+        const auto* ns = namespaces_.Lookup(tenant);
+        if (!ns) return true;
+        for (auto object : ns->objects.ReadCursor()) {
+            const auto& key = object.key();
+            if (!key.starts_with(request.prefix)) continue;
+            const auto& metadata = object.metadata();
+            const auto live = KvEventPublisher::LiveMedia(metadata);
+            for (auto bit : {KvEventPublisher::kMediumCpu,
+                             KvEventPublisher::kMediumDisk}) {
+                if ((live & bit) &&
+                    !append(
+                        {"stored", std::string(key),
+                         bit == KvEventPublisher::kMediumCpu ? "cpu" : "disk",
+                         tenant.value(), metadata.group_id,
+                         metadata.session_id}))
+                    return false;
+            }
+        }
+        return true;
+    });
 }
 
 bool MasterService::KvEventsEnabled() const {

@@ -4,11 +4,14 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 
 #include "kv_event/kv_event_config.h"
+#include "kv_event/kv_event_recovery.h"
 #include "metadata/namespace_observer.h"
 #include "tenant_id.h"
 #include "types.h"
@@ -57,6 +60,14 @@ class KvEventPublisher final : public metadata::NamespaceObserver {
     }
 
     Stats GetStats() const noexcept;
+
+    using Scan =
+        std::function<bool(const std::function<bool(KvRecoveryEvent)>&)>;
+    std::optional<KvRecoveryPage> Recover(const KvRecoveryRequest& request,
+                                          const Scan& scan);
+    static uint8_t LiveMedia(const ObjectMetadata& metadata) {
+        return ComputeMediaMasks(metadata).live;
+    }
 
     // Enqueues removed tiers ("cpu", "disk") followed by stored tiers directly
     // from route-tracked bitmasks, into a bounded queue that drops the oldest
@@ -115,7 +126,10 @@ class KvEventPublisher final : public metadata::NamespaceObserver {
     void BumpTenantEpoch(std::string_view tenant) noexcept;
 
     KvEventConfig config_;
-    std::unique_ptr<Transport> transport_;
+    // Producers are quiesced before Stop. Admin scans pin the transport
+    // under this mutex and release the lock before scanning metadata.
+    std::mutex recovery_mutex_;
+    std::shared_ptr<Transport> transport_;
 
     // Lock-free hot-path gates: single acquire load on KV-OFF with zero
     // pointer dereference.

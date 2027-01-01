@@ -2458,6 +2458,11 @@ WrappedMasterService::DeleteWeightRevision(
         });
 }
 
+std::optional<KvRecoveryPage> WrappedMasterService::RecoverKvEvents(
+    const KvRecoveryRequest& request) {
+    return master_service_.RecoverKvEvents(request);
+}
+
 bool WrappedMasterService::KvEventsEnabled() const {
     return master_service_.KvEventsEnabled();
 }

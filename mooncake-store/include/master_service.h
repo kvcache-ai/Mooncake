@@ -437,6 +437,8 @@ class MasterService {
 
     bool KvEventsEnabled() const;
     KvEventPublisher::Stats GetKvEventStats() const;
+    std::optional<KvRecoveryPage> RecoverKvEvents(
+        const KvRecoveryRequest& request);
 
     /**
      * @brief Batch clear KV cache replicas for specified object keys.

@@ -121,12 +121,77 @@ subscriber must either invalidate the affected `backend_id + tenant_id` state or
 reconcile it against the master, which is the authoritative source for key
 placement.
 
-There is no replay endpoint and no startup snapshot. A subscriber that joins
-after objects were stored receives nothing about them. Publisher state is
-per-process and not persisted, so a master restart resets the sequence counter to
-1 without emitting a reset signal; a subscriber that filters on monotonic
-sequence must be prepared for the counter to move backwards and should reconcile
-against the master rather than discarding the new events.
+By default, subscribers only see live events. Previously stored objects may
+never emit another event. If recovery is unavailable, invalidate or reconcile
+the index on a disconnect, sequence gap or publisher restart.
+
+## Recover a subscriber index
+
+The master can return live KV metadata and a bounded history of changes.
+The cursor tracks the ZMQ batch sequence within a publisher epoch. It is
+valid only for the same tenant and prefix. A publisher restart changes the
+epoch.
+
+Enable `--kv_events_recovery=true` alongside `--enable_kv_events=true` and
+`--kv_events_emit_object_key=true`. Recovery defaults to off. Keep the admin
+listener private to trusted clients. The endpoint exposes key and session
+metadata and accepts an explicit tenant. The prefix filter reduces the response
+size but does not authorize the caller. Existing ZMQ subscribers need no changes.
+
+### Recovery protocol
+
+Subscribe first and queue live frames. Send a JSON POST to the same master's
+`/kv_events/recover` admin endpoint.
+
+```json
+{"tenant_id":"default","prefix":"model_","epoch":0,"sequence":0,"snapshot_id":0,"offset":0,"probe":false}
+```
+
+- Use epoch zero at startup or after changing scope. For a reconnect, send the
+  last applied epoch and sequence with the same tenant and prefix.
+- For `snapshot=true`, build an empty private index. For `snapshot=false`,
+  start with the index at the requested cursor. Apply the ordered `events`
+  array idempotently. It contains stores, removals and tenant clears, including
+  changes during the metadata scan. An empty delta may advance the cursor.
+- While `next_offset` is nonzero, echo the reply's `epoch`, `sequence`,
+  `snapshot_id` and use `next_offset` as the next request's `offset`.
+  Verify the snapshot identity on every page. Only publish a complete result.
+  Ignore buffered PUB frames through the returned sequence and require the
+  next frame to be consecutive.
+- A new publisher epoch or expired history triggers a snapshot. Retry from
+  the last complete cursor after a timeout, HTTP 503 or a sequence gap. A 503
+  can also indicate disabled recovery, concurrent scans, an expired page
+  cursor, a missed scan fence or capacity exhaustion.
+- Set `probe=true` with no page cursor to check epoch and sequence without a
+  metadata scan. This detects a missed final frame on an otherwise idle stream.
+
+### Shared snapshots
+
+Routers using the same master, tenant and exact key prefix can share a
+completed scan for its first 30 seconds, even for an empty or single-page
+result. A concurrent caller waits up to five seconds for the scan slot and
+checks for a reusable result again before scanning. The cache is local to a
+publisher epoch.
+
+If the publisher sequence has advanced, the master appends matching journal
+events through the new sequence to a view of the immutable base. Readers at
+the same cut can share the same snapshot ID. Earlier readers keep paging
+through their original cut. Missing history, an expired base or a view that
+would exceed the size limit requires a fresh scan. Failed scans are never
+cached. Each router still downloads its own pages and builds its own index.
+
+### Resource limits
+
+History holds up to 8,192 batches or 32 MiB of estimated event data. A full
+scan visits one tenant's metadata and admits one concurrent scan per master.
+The publisher has two seconds to pass the post-scan fence. Each response page
+targets 512 KiB of in-memory events before JSON encoding. Results are limited
+to 384 MiB each. Full snapshots and multi-page deltas share a cache of up
+to 16 cursors and 512 MiB, with a 60-second lifetime per cursor and
+oldest-first eviction. A shared base counts once, plus each retained view's
+additional events. Reading a page does not extend the lifetime. These limits
+measure logical content and exclude allocation overhead. A scan that cannot
+fit is rejected without returning a partial index.
 
 ## Observability
 

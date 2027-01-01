@@ -23,6 +23,34 @@
 namespace mooncake {
 namespace {
 
+TEST(KvRecoveryTest, PublisherFenceIncludesWritesQueuedDuringScan) {
+    KvEventConfig config;
+    config.enabled = true;
+    config.backend_id = "recovery-test";
+    config.recovery = true;
+    config.bind_endpoint = "inproc://publisher-kv-recovery";
+    KvEventPublisher pub(config);
+    ASSERT_EQ(ErrorCode::OK, pub.Start());
+    const KvRecoveryRequest req{"a", ""};
+    auto snapshot = pub.Recover(req, [&](auto) {
+        pub.PublishTransition("key", "a", "group", "session", 0,
+                              KvEventPublisher::kMediumCpu);
+        return true;
+    });
+    ASSERT_TRUE(snapshot);
+    EXPECT_TRUE(snapshot->snapshot);
+    ASSERT_EQ(snapshot->events.size(), 1u);
+    EXPECT_EQ(snapshot->sequence, 1u);
+    EXPECT_EQ(snapshot->events.front().object_key, "key");
+    pub.Stop();
+    EXPECT_FALSE(pub.Recover(req, [](auto) { return true; }));
+    ASSERT_EQ(ErrorCode::OK, pub.Start());
+    const auto restarted = pub.Recover(req, [](auto) { return true; });
+    ASSERT_TRUE(restarted);
+    EXPECT_NE(restarted->epoch, snapshot->epoch);
+    EXPECT_TRUE(restarted->events.empty());
+}
+
 using Clock = std::chrono::steady_clock;
 
 struct Event {
