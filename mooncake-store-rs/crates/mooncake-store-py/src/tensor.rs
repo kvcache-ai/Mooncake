@@ -4,7 +4,7 @@
 //! `TensorMetadata` to stored objects, enabling typed tensor storage and
 //! retrieval with shape/dtype preservation.
 
-use mooncake_store_rs_tensor::{TensorDtype, TensorMetadata};
+use mooncake_store_rs_tensor::{TensorDtype, TensorMetadata, MAX_TENSOR_DIMS};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
@@ -54,6 +54,11 @@ fn extract_tensor_info(tensor: &Bound<'_, PyAny>) -> PyResult<TensorInfo> {
 
     let shape_tuple = tensor.getattr("shape")?;
     let shape_len: usize = shape_tuple.len()?;
+    if shape_len > MAX_TENSOR_DIMS {
+        return Err(PyValueError::new_err(format!(
+            "tensor has more than {MAX_TENSOR_DIMS} dimensions: {shape_len}"
+        )));
+    }
     let mut shape = Vec::with_capacity(shape_len);
     for i in 0..shape_len {
         shape.push(shape_tuple.get_item(i)?.extract::<i64>()?);
