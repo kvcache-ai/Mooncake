@@ -4,12 +4,23 @@
 #include <cstddef>
 #include <cstdint>
 
-// Not in the SYCL device pass (icpx -fsycl, USE_XPU): it rejects the x86
-// builtins below. The host pass still gets SSE4.2.
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
-    !defined(__SYCL_DEVICE_ONLY__)
+// Keep host-only intrinsics out of the SYCL device pass (icpx -fsycl).
+#if !defined(__SYCL_DEVICE_ONLY__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__)
 #include <nmmintrin.h>
 #define MOONCAKE_CRC32C_HAVE_SSE42 1
+#elif defined(__aarch64__)
+// Older Clang headers only expose the intrinsics with CRC enabled globally.
+#if defined(__ARM_FEATURE_CRC32) || \
+    (defined(__linux__) && (!defined(__clang__) || __clang_major__ >= 16))
+#include <arm_acle.h>
+#ifdef __linux__
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
+#define MOONCAKE_CRC32C_HAVE_ARM_CRC32 1
+#endif
+#endif
 #endif
 
 namespace mooncake {
@@ -91,6 +102,24 @@ __attribute__((target("sse4.2"))) inline uint32_t ExtendSse42(uint32_t crc,
 }
 #endif
 
+#ifdef MOONCAKE_CRC32C_HAVE_ARM_CRC32
+// Limit CRC instructions to this function for generic Armv8-A builds.
+__attribute__((target("+crc"))) inline uint32_t ExtendArmCrc32(uint32_t crc,
+                                                               const uint8_t* p,
+                                                               size_t n) {
+    while (n >= 8) {
+        crc = __crc32cd(crc, LoadLittleEndian64(p));
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        crc = __crc32cb(crc, *p++);
+        --n;
+    }
+    return crc;
+}
+#endif
+
 using ExtendFn = uint32_t (*)(uint32_t crc, const uint8_t* p, size_t n);
 
 // The fastest implementation this CPU supports. __builtin_cpu_init makes
@@ -99,6 +128,12 @@ inline ExtendFn SelectExtend() {
 #ifdef MOONCAKE_CRC32C_HAVE_SSE42
     __builtin_cpu_init();
     if (__builtin_cpu_supports("sse4.2")) return ExtendSse42;
+#elif defined(MOONCAKE_CRC32C_HAVE_ARM_CRC32)
+#ifdef __linux__
+    if (getauxval(AT_HWCAP) & HWCAP_CRC32) return ExtendArmCrc32;
+#else
+    return ExtendArmCrc32;
+#endif
 #endif
     return ExtendSoftware;
 }
@@ -116,7 +151,7 @@ inline uint32_t Extend(uint32_t crc, const void* data, size_t len) {
 }  // namespace crc32c_detail
 
 // CRC-32C (Castagnoli), reflected polynomial 0x82F63B78.
-// Uses the SSE4.2 crc32 instruction when the CPU has it, otherwise a
+// Uses x86 SSE4.2 or Arm CRC instructions when available, otherwise a
 // slice-by-8 table. Incremental usage:
 //   Crc32c crc;
 //   crc.Extend(p1, n1);
