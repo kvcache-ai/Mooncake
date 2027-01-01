@@ -326,6 +326,7 @@ DistributedStorageBackend::GetOrOpenShard(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    const uint64_t adapter_epoch = fs_adapter_->RecoveryEpoch();
     ShardFile* shard = nullptr;
     {
         std::lock_guard cache_lock(shard_files_mutex_);
@@ -335,10 +336,13 @@ DistributedStorageBackend::GetOrOpenShard(
     if (shard) {
         std::lock_guard admission(shard->admission_mutex);
         std::shared_lock shard_lock(shard->mutex);
-        // Only the exact path validated when this fd was opened can bypass
-        // normalization. Aliases and changed descriptors take the full
-        // validation path below. Cache entries live until backend teardown.
-        if (shard->fd >= 0 && shard->path == descriptor.file_path) return shard;
+        // Only the exact path validated when this fd was opened (under the
+        // current adapter recovery epoch) can bypass normalization. Aliases,
+        // changed descriptors, and post-remount epochs take the full path.
+        if (shard->fd >= 0 && shard->path == descriptor.file_path &&
+            shard->opened_recovery_epoch == adapter_epoch) {
+            return shard;
+        }
     }
 
     const auto path =
@@ -370,6 +374,11 @@ DistributedStorageBackend::GetOrOpenShard(
     std::lock_guard admission(shard->admission_mutex);
     std::lock_guard shard_lock(shard->mutex);
     auto file_path = path.string();
+    const uint64_t locked_epoch = fs_adapter_->RecoveryEpoch();
+    if (shard->fd >= 0 && shard->opened_recovery_epoch != locked_epoch) {
+        (void)fs_adapter_->CloseFile(shard->fd);
+        shard->fd = -1;
+    }
     if (shard->fd >= 0) {
         if (shard->path != file_path) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -383,6 +392,7 @@ DistributedStorageBackend::GetOrOpenShard(
     // initialization.
     shard->path = std::move(file_path);
     shard->fd = *fd;
+    shard->opened_recovery_epoch = locked_epoch;
     return shard;
 }
 
@@ -422,9 +432,11 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ReopenShardLocked(
         (void)fs_adapter_->CloseFile(shard.fd);
         shard.fd = -1;
     }
+    const uint64_t locked_epoch = fs_adapter_->RecoveryEpoch();
     auto fd = ValidateAndOpenShardFile(shard.path);
     if (!fd) return tl::make_unexpected(fd.error());
     shard.fd = *fd;
+    shard.opened_recovery_epoch = locked_epoch;
     return {};
 }
 
@@ -638,6 +650,9 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ExecuteSingleIo(
         lock.lock();
     }
     admission.unlock();
+    if ((*shard)->fd < 0) {
+        return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+    }
     const auto count = static_cast<int>(op.iovs.size());
     const auto offset = op.file_offset;
     auto result =
@@ -690,25 +705,75 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ExecuteSingleIo(
 void DistributedStorageBackend::ExecuteShardBatchIo(
     std::vector<DfsIoOp>& ops,
     std::vector<tl::expected<void, ErrorCode>>& results, bool write) {
-    std::vector<FdIoRequest> io_requests;
-    std::vector<DfsIoOp*> io_ops;
-    io_requests.reserve(ops.size());
-    io_ops.reserve(ops.size());
-    for (auto& op : ops) {
-        auto shard = GetOrOpenShard(op.descriptor);
-        if (!shard) {
-            LOG(ERROR) << "Failed to open DFS shard for key " << op.key << ": "
-                       << shard.error();
-            results[op.index] = tl::make_unexpected(shard.error());
+    // Hold shared locks on all shards referenced by this batch across
+    // SubmitBatchIo so a post-remount recovery reopen (which acquires
+    // exclusive shard->mutex in GetOrOpenShard) never closes an fd while
+    // another batch is using it. Unique shards are locked in ascending
+    // shard_idx order (std::map) to guarantee deadlock-free lock ordering.
+    constexpr int kMaxEpochRetries = 2;
+    for (int attempt = 0; attempt < kMaxEpochRetries; ++attempt) {
+        std::vector<std::pair<DfsIoOp*, ShardFile*>> resolved;
+        resolved.reserve(ops.size());
+        std::map<int, ShardFile*> unique_shards;
+        std::vector<tl::expected<void, ErrorCode>> open_errors(ops.size());
+        for (size_t i = 0; i < ops.size(); ++i) {
+            auto& op = ops[i];
+            auto shard = GetOrOpenShard(op.descriptor);
+            if (!shard) {
+                LOG(ERROR) << "Failed to open DFS shard for key " << op.key
+                           << ": " << shard.error();
+                open_errors[i] = tl::make_unexpected(shard.error());
+                continue;
+            }
+            resolved.emplace_back(&op, *shard);
+            unique_shards.emplace(op.descriptor.shard_idx, *shard);
+        }
+
+        std::vector<std::shared_lock<std::shared_mutex>> shard_locks;
+        shard_locks.reserve(unique_shards.size());
+        for (auto& [_, shard] : unique_shards) {
+            std::lock_guard admission(shard->admission_mutex);
+            shard_locks.emplace_back(shard->mutex);
+        }
+
+        const uint64_t current_epoch = fs_adapter_->RecoveryEpoch();
+        bool needs_reopen = false;
+        for (const auto& [_, shard] : unique_shards) {
+            if (shard->fd < 0 ||
+                shard->opened_recovery_epoch != current_epoch) {
+                needs_reopen = true;
+                break;
+            }
+        }
+        if (needs_reopen && attempt + 1 < kMaxEpochRetries) {
             continue;
         }
-        io_requests.push_back({(*shard)->fd, op.iovs.data(),
-                               static_cast<int>(op.iovs.size()),
-                               op.file_offset});
-        io_ops.push_back(&op);
+
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (!open_errors[i]) {
+                results[ops[i].index] = open_errors[i];
+            }
+        }
+
+        std::vector<FdIoRequest> io_requests;
+        std::vector<DfsIoOp*> io_ops;
+        io_requests.reserve(resolved.size());
+        io_ops.reserve(resolved.size());
+        for (auto& [op, shard] : resolved) {
+            if (shard->fd < 0) {
+                results[op->index] =
+                    tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+                continue;
+            }
+            io_requests.push_back({shard->fd, op->iovs.data(),
+                                   static_cast<int>(op->iovs.size()),
+                                   op->file_offset});
+            io_ops.push_back(op);
+        }
+        // Shard I/O fails short transfers.
+        SubmitBatchIo(io_requests, io_ops, results, write, false);
+        return;
     }
-    // Shard I/O fails short transfers.
-    SubmitBatchIo(io_requests, io_ops, results, write, false);
 }
 
 void DistributedStorageBackend::ExecuteBucketBatchIo(

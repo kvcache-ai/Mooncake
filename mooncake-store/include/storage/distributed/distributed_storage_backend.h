@@ -121,6 +121,7 @@ class DistributedStorageBackend : public StorageBackendInterface {
     struct ShardFile {
         std::string path;
         int fd = -1;
+        uint64_t opened_recovery_epoch = 0;
         // Acquire admission before the fd lock, then release it. A waiting
         // writer/reopen stops new readers while existing readers drain.
         std::mutex admission_mutex;
