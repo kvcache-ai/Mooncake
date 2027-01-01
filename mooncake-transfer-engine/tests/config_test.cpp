@@ -67,6 +67,27 @@ TEST_F(IbTimeoutEnvTest, RejectsInvalidValuesWithoutChangingConfig) {
     }
 }
 
+TEST(TcpCudaStagingConfigTest, RequiresExplicitOptIn) {
+    constexpr auto name = "MC_TCP_CUDA_CALLER_ORDERED";
+    std::optional<std::string> previous;
+    if (const char* value = std::getenv(name)) previous = value;
+    unsetenv(name);
+    GlobalConfig defaults;
+    loadGlobalConfig(defaults);
+    EXPECT_FALSE(defaults.tcp_cuda_caller_ordered);
+    for (const char* value : {"1", "true", "0", "false", "invalid"}) {
+        setenv(name, value, 1);
+        GlobalConfig config;
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.tcp_cuda_caller_ordered,
+                  std::string(value) == "1" || std::string(value) == "true");
+    }
+    if (previous)
+        setenv(name, previous->c_str(), 1);
+    else
+        unsetenv(name);
+}
+
 TEST(AscendPairwiseConfigTest, DefaultsOffAndParsesExplicitBoolean) {
     unsetenv("MC_ASCEND_STANDALONE_PAIRWISE");
     unsetenv("ASCEND_STANDALONE_PAIRWISE");
