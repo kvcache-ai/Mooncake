@@ -260,6 +260,7 @@ The staging buffer is registered with the NIC so that remote readers can fetch S
 - If the pages are not available, client setup fails with an error naming the page size and count; the staging buffer does not fall back to base pages.
 - Without `MC_STORE_USE_HUGEPAGE`, or with a protocol that must allocate the staging buffer itself (`ubshmem`, `sunrise_link`, or `ascend` with FabricMem enabled), the switch is ignored with a warning. `MC_STORE_USE_HUGEPAGE` alone does not change the staging buffer.
 - On Ascend (non-FabricMem, without HugeTLB), enabling `O_DIRECT` SSD offload (`MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=aligned` or `MOONCAKE_OFFLOAD_USE_URING=true`) automatically backs the Store host segment and SSD staging buffer with OS-pinnable private `mmap` + THP mappings instead of `aclrtMallocHost`, avoiding `EFAULT` on `O_DIRECT` reads/writes while preserving zero-copy writes.
+- On Ascend FabricMem / `ubshmem`, enabling `MOONCAKE_OFFLOAD_USE_URING=true` automatically skips fixed-buffer registration on the staging buffer (avoiding `madvise` / page pinning on VMM mappings) and performs `O_DIRECT` transfers through per-thread host bounce buffers.
 
 ### Read chunking
 

@@ -363,6 +363,12 @@ struct FileStorageConfig {
     // Use io_uring for file I/O instead of POSIX pread/pwrite
     bool use_uring = false;
 
+    // Bounce O_DIRECT I/O through OS-pinnable host memory and skip io_uring
+    // fixed-buffer registration on the staging buffer. Auto-enabled by
+    // FileStorage for protocols backed by unpinnable VMM mappings (e.g.
+    // Ascend FabricMem / ubshmem).
+    bool bounce_direct_io = false;
+
     // Bucket backend offload parallelism; one retains serial execution.
     uint32_t offload_write_workers = 1;  // Valid range: [1, 16].
 
@@ -704,7 +710,8 @@ class StorageBackend {
     std::string fsdir_;
     bool enable_eviction_{
         true};  // User-configurable flag to enable/disable eviction
-    bool use_uring_{false};  // Use io_uring for file I/O
+    bool use_uring_{false};         // Use io_uring for file I/O
+    bool bounce_direct_io_{false};  // Bounce O_DIRECT I/O via host buffers
 
    private:
     // File write queue for disk eviction - tracks files in FIFO order
@@ -1934,6 +1941,8 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     };
 
    private:
+    std::shared_ptr<StorageFile> CreateDataFile(int fd) const;
+
     tl::expected<void, ErrorCode> RollbackStreamWrite(const std::string& key);
 
     tl::expected<int64_t, ErrorCode> BatchOffloadImpl(

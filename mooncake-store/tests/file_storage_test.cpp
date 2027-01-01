@@ -1,6 +1,9 @@
+#include <fcntl.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -276,7 +279,8 @@ class ScopedStderrCapture {
 // The VMA containing an address, from /proc/self/smaps.
 struct VmaInfo {
     bool mapped = false;
-    bool hugetlb = false;  // VmFlags "ht"
+    bool hugetlb = false;      // VmFlags "ht"
+    bool no_hugepage = false;  // VmFlags "nh"
     unsigned long kernel_page_kib = 0;
 };
 
@@ -292,7 +296,9 @@ static VmaInfo FindVma(const void* addr) {
         } else if (vma.mapped && line.rfind("KernelPageSize:", 0) == 0) {
             vma.kernel_page_kib = std::stoul(line.substr(15));
         } else if (vma.mapped && line.rfind("VmFlags:", 0) == 0) {
-            vma.hugetlb = (line + " ").find(" ht ") != std::string::npos;
+            const std::string padded = line + " ";
+            vma.hugetlb = padded.find(" ht ") != std::string::npos;
+            vma.no_hugepage = padded.find(" nh ") != std::string::npos;
         }
     }
     return vma;
@@ -3146,6 +3152,40 @@ TEST_F(FileStorageTest, AscendStagingHugepagePolicyRespectsFabricMem) {
         AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
 }
 
+TEST_F(FileStorageTest, DirectIOBouncePolicyRespectsFabricMem) {
+    const bool prev_fabric = globalConfig().ascend_use_fabric_mem;
+    struct FabricGuard {
+        bool prev;
+        ~FabricGuard() { globalConfig().ascend_use_fabric_mem = prev; }
+    } guard{prev_fabric};
+    globalConfig().ascend_use_fabric_mem = false;
+
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("tcp"));
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("rdma"));
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("efa"));
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("cxi"));
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("ascend"));
+    // sunrise_link uses its own allocator for HugeTLB policy, but must NOT be
+    // routed to the FabricMem O_DIRECT bounce path.
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("sunrise_link"));
+    EXPECT_FALSE(AlignedClientBufferAllocator::requires_direct_io_bounce(
+        "sunrise_link"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("ubshmem"));
+
+    globalConfig().ascend_use_fabric_mem = true;
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("ascend"));
+    EXPECT_FALSE(AlignedClientBufferAllocator::requires_direct_io_bounce(
+        "sunrise_link"));
+}
+
 TEST_F(FileStorageTest, AscendStagingUsesHugetlbWhenNonFabric) {
     constexpr size_t kPageSize = SZ_2MB;
     constexpr long kPages = 2;
@@ -3188,6 +3228,30 @@ TEST_F(FileStorageTest, AscendStagingHugepagePolicyRespectsMemFabricMode) {
     ScopedEnv sdma_proto("MF_STORE_PROTOCOL", "device_sdma");
     EXPECT_TRUE(
         AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+}
+
+TEST_F(FileStorageTest, DirectIOBouncePolicyRespectsMemFabricMode) {
+    ScopedEnv mf_store_proto("MF_STORE_PROTOCOL", nullptr);
+    ScopedEnv mf_proto("MF_PROTOCOL", nullptr);
+
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("tcp"));
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("rdma"));
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("ascend"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("sunrise_link"));
+    EXPECT_FALSE(AlignedClientBufferAllocator::requires_direct_io_bounce(
+        "sunrise_link"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("ubshmem"));
+
+    ScopedEnv sdma_proto("MF_STORE_PROTOCOL", "device_sdma");
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::requires_direct_io_bounce("ascend"));
+    EXPECT_FALSE(AlignedClientBufferAllocator::requires_direct_io_bounce(
+        "sunrise_link"));
 }
 #endif
 
@@ -3313,6 +3377,130 @@ TEST_F(FileStorageTest, UringStagingBufferUnpinnedOnDestruction) {
                         "(no buffer clone support or RLIMIT_MEMLOCK too small)";
     }
     EXPECT_LE(PinnedKib(), pinned_before);
+}
+
+// With io_uring and bounce_direct_io enabled (Ascend FabricMem / ubshmem),
+// FileStorage must skip UringFile::register_global_buffer() — leaving the
+// staging VMA untouched (no MADV_NOHUGEPAGE / no VmPin) — while still serving
+// offload, coalesced BatchGet, and normal BatchLoad reads.
+TEST_F(FileStorageTest, UringBounceDirectIOSkipsRegistrationAndServesReads) {
+    if (!UringFile::is_supported()) {
+        GTEST_SKIP() << "io_uring is unavailable";
+    }
+    const std::string probe_path = data_path + "/.direct_probe";
+    const int probe_fd =
+        ::open(probe_path.c_str(),
+               O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644);
+    if (probe_fd < 0 &&
+        (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP)) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(probe_fd, 0) << strerror(errno);
+    ::close(probe_fd);
+    ::unlink(probe_path.c_str());
+
+    ScopedEnv backend_env("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+    ScopedEnv direct_write_env("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "0");
+
+    // 64 MiB exceeds glibc's 32 MiB max mmap threshold so posix_memalign backs
+    // the staging buffer with a fresh anonymous mmap VMA rather than reusing
+    // heap memory touched by earlier tests.
+    constexpr size_t kStagingBytes = 64 * 1024 * 1024;
+    bool fresh_mmap_has_nh = false;
+    {
+        void* probe = ::mmap(nullptr, kStagingBytes, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(probe, MAP_FAILED);
+        fresh_mmap_has_nh = FindVma(probe).no_hugepage;
+        ::munmap(probe, kStagingBytes);
+    }
+
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = static_cast<int64_t>(kStagingBytes);
+    config.staging_use_hugepage = false;
+    config.use_uring = true;
+    config.bounce_direct_io = true;
+
+    const long pinned_before = PinnedKib();
+    FileStorage storage(config, nullptr, "localhost:9003");
+    const VmaInfo staging_vma = FindVma(StagingBufferBase(storage));
+    ASSERT_TRUE(staging_vma.mapped);
+    if (!fresh_mmap_has_nh) {
+        EXPECT_FALSE(staging_vma.no_hugepage);
+    }
+    EXPECT_LE(PinnedKib(), pinned_before);
+
+    auto& backend = FileStorageBackend(storage);
+    ASSERT_TRUE(backend.Init());
+
+    // Offload both small and multi-slot (> 512 KiB) payloads.
+    const std::string key_small = "bounce_small";
+    const std::string key_odd = "bounce_odd";
+    const std::string key_large = "bounce_large";
+    std::string val_small(4096, 'S');
+    std::string val_odd(5003, '\0');
+    for (size_t i = 0; i < val_odd.size(); ++i) {
+        val_odd[i] = static_cast<char>((i * 13 + 5) & 0xFF);
+    }
+    std::string val_large(1536 * 1024 + 321, '\0');
+    for (size_t i = 0; i < val_large.size(); ++i) {
+        val_large[i] = static_cast<char>((i * 29 + 11) & 0xFF);
+    }
+
+    auto written = backend.BatchOffload(
+        {{key_small, {{val_small.data(), val_small.size()}}},
+         {key_odd, {{val_odd.data(), val_odd.size()}}},
+         {key_large, {{val_large.data(), val_large.size()}}}},
+        [](const auto&, const auto&) { return ErrorCode::OK; });
+    ASSERT_TRUE(written) << written.error();
+
+    // 1. Coalesced BatchGet path (BucketStorageBackend::BatchLoadWithStaging).
+    const std::vector<std::string> keys = {key_small, key_odd, key_large};
+    const std::vector<int64_t> sizes = {static_cast<int64_t>(val_small.size()),
+                                        static_cast<int64_t>(val_odd.size()),
+                                        static_cast<int64_t>(val_large.size())};
+    auto coalesced = storage.BatchGet(keys, sizes);
+    ASSERT_TRUE(coalesced) << coalesced.error();
+    ASSERT_EQ(coalesced->pointers.size(), 3u);
+    EXPECT_EQ(
+        std::string_view(reinterpret_cast<const char*>(coalesced->pointers[0]),
+                         val_small.size()),
+        val_small);
+    EXPECT_EQ(
+        std::string_view(reinterpret_cast<const char*>(coalesced->pointers[1]),
+                         val_odd.size()),
+        val_odd);
+    EXPECT_EQ(
+        std::string_view(reinterpret_cast<const char*>(coalesced->pointers[2]),
+                         val_large.size()),
+        val_large);
+    EXPECT_TRUE(storage.ReleaseBuffer(coalesced->batch_id));
+
+    // 2. Normal BatchLoad path (UringFile::batch_read_multi -> bounced),
+    // including a non-4 KiB-aligned destination buffer.
+    std::vector<char> buf_small(val_small.size() + 8192 + 7, 0);
+    std::vector<char> buf_odd(val_odd.size() + 8192 + 13, 0);
+    std::vector<char> buf_large(val_large.size() + 8192 + 3, 0);
+    std::unordered_map<std::string, Slice> load_slices{
+        {key_small, Slice{buf_small.data() + 7, val_small.size()}},
+        {key_odd, Slice{buf_odd.data() + 13, val_odd.size()}},
+        {key_large, Slice{buf_large.data() + 3, val_large.size()}}};
+    auto loaded = backend.BatchLoad(load_slices);
+    ASSERT_TRUE(loaded) << loaded.error();
+    EXPECT_EQ(std::string_view(
+                  static_cast<const char*>(load_slices.at(key_small).ptr),
+                  val_small.size()),
+              val_small);
+    EXPECT_EQ(
+        std::string_view(static_cast<const char*>(load_slices.at(key_odd).ptr),
+                         val_odd.size()),
+        val_odd);
+    EXPECT_EQ(std::string_view(
+                  static_cast<const char*>(load_slices.at(key_large).ptr),
+                  val_large.size()),
+              val_large);
 }
 
 TEST_F(FileStorageTest, OffsetBackendLocalReadsWithUring) {

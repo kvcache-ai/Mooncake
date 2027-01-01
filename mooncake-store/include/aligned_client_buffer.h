@@ -49,8 +49,25 @@ class AlignedClientBufferAllocator : public ClientBufferAllocator {
      * Whether create() must take memory for this protocol from the protocol's
      * own allocator and therefore ignores use_hugepage (ubshmem, sunrise_link,
      * and ascend when fabric memory is enabled).
+     *
+     * Note: This controls the HugeTLB staging allocation policy only. See
+     * requires_direct_io_bounce() for O_DIRECT / io_uring pin-ability.
      */
     [[nodiscard]] static bool uses_protocol_allocator(
+        const std::string& protocol);
+
+    /**
+     * Whether buffers allocated for this protocol live in VMM mappings
+     * (VM_PFNMAP | VM_IO) that the kernel cannot pin for O_DIRECT or io_uring
+     * fixed-buffer registration (ubshmem, and ascend when fabric memory is
+     * enabled), and therefore require host bounce buffers and skipping
+     * register_global_buffer()/madvise() on the staging buffer.
+     *
+     * Protocols such as sunrise_link use their own allocator for HugeTLB
+     * policy (uses_protocol_allocator() == true) while remaining pinnable for
+     * O_DIRECT (requires_direct_io_bounce() == false).
+     */
+    [[nodiscard]] static bool requires_direct_io_bounce(
         const std::string& protocol);
 
     /**
