@@ -169,6 +169,7 @@ if(ENABLE_KV_EVENTS)
   target_compile_definitions(master_service_restore_lifecycle_test
                              PRIVATE MOONCAKE_ENABLE_KV_EVENTS=1)
 endif()
+add_store_test(hybrid_hit_resolver_test hybrid_hit_resolver_test.cpp)
 add_store_test(master_service_probe_policy_test
                master_service_probe_policy_test.cpp)
 add_store_test(master_service_weight_management_test
