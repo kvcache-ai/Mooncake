@@ -985,6 +985,9 @@ Status ShmTransport::submitTransfer(
                 dest_addr, request.length, request.target_id, &pins[i]);
             if (!status.ok()) return status;
         }
+        if (!request.source || !dest_addr) {
+            return Status::InvalidArgument("SHM copy with null pointer");
+        }
         dest_addrs.push_back(dest_addr);
     }
 
@@ -994,7 +997,14 @@ Status ShmTransport::submitTransfer(
         TransferTask& task = batch_desc.task_list[task_id++];
         task.batch_id = batch_id;
         Status status = copySlice(task, entries[i], dest_addrs[i]);
-        if (!status.ok()) return status;
+        if (!status.ok()) {
+            for (size_t j = i + 1; j < entries.size(); ++j) {
+                TransferTask& remaining = batch_desc.task_list[task_id++];
+                remaining.batch_id = batch_id;
+                failSlice(remaining, entries[j]);
+            }
+            return status;
+        }
     }
     return Status::OK();
 }
@@ -1020,6 +1030,14 @@ Status ShmTransport::submitTransferTask(
                 continue;
             }
         }
+        if (!request.source || !dest_addr) {
+            if (first_error.ok()) {
+                first_error =
+                    Status::InvalidArgument("SHM copy with null pointer");
+            }
+            dest_addrs.push_back(0);
+            continue;
+        }
         dest_addrs.push_back(dest_addr);
     }
 
@@ -1031,7 +1049,12 @@ Status ShmTransport::submitTransferTask(
     for (size_t i = 0; i < task_list.size(); ++i) {
         Status status =
             copySlice(*task_list[i], *task_list[i]->request, dest_addrs[i]);
-        if (!status.ok()) return status;
+        if (!status.ok()) {
+            for (size_t j = i + 1; j < task_list.size(); ++j) {
+                failSlice(*task_list[j], *task_list[j]->request);
+            }
+            return status;
+        }
     }
     return Status::OK();
 }
