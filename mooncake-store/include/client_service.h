@@ -1145,10 +1145,11 @@ class Client {
     // completed replica is a LOCAL_DISK replica owned by this client, and ask
     // the installed probe (FileStorage::Exists over the offload files) whether
     // the backing file is gone (issue #3709). Only then evict the dangling
-    // replica so the Put can be retried; any other outcome keeps the old
-    // idempotent path. The batch-get path uses the same heal after a failed
-    // SSD read (#3884).
-    DiskReplicaHealResult healDanglingLocalDiskReplica(const ObjectKey& key);
+    // replica so the Put can be retried; other non-error outcomes keep the old
+    // idempotent path, while a failed eviction RPC is returned to the caller.
+    // The batch-get path uses the same heal after a failed SSD read (#3884).
+    tl::expected<DiskReplicaHealResult, ErrorCode> healDanglingLocalDiskReplica(
+        const ObjectKey& key);
 
     // Reads one byte window of each DISK or DFS replica. `windows[i]` receives
     // `windows[i].size` bytes starting at `value_offsets[i]` in the value.
