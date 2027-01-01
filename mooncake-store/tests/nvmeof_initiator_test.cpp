@@ -71,6 +71,7 @@ class MockInitiator : public NVMeoFInitiator {
                     (max_completions != 0 && n >= max_completions)) {
                     break;
                 }
+                if (first_poll_size_ == 0) first_poll_size_ = pending_.size();
                 entry = pending_.front();
                 pending_.pop_front();
             }
@@ -110,6 +111,7 @@ class MockInitiator : public NVMeoFInitiator {
     void* fail_ptr_ = nullptr;
     // Worker threads share this mock, so both queues are locked.
     std::mutex mutex_;
+    size_t first_poll_size_ = 0;
     std::vector<Submission> submitted_;
     std::deque<std::pair<NofIOAdaptor*, bool>> pending_;
     std::map<std::string, NofSegmentHandle*> handles_;
@@ -224,6 +226,41 @@ TEST(NofWorkerPoolTest, SubIoStaysInsideOneRegisteredPage) {
         total += io.byte_len;
     }
     EXPECT_EQ(total, 2 * kChunk);
+}
+
+TEST(NofWorkerPoolTest, InflightBudgetDoesNotSplitPageBoundedChunks) {
+    if (std::getenv("MC_NOF_SUBMIT_CHUNK_BYTES") ||
+        std::getenv("MC_NOF_INFLIGHT_BYTES_LIMIT")) {
+        GTEST_SKIP() << "expected split sizes assume default NoF limits";
+    }
+    constexpr size_t kPage = 2ULL << 20;
+    constexpr size_t kBlock = 4096;
+    constexpr size_t kChunk = kDefaultNofSubmitChunkBytes;
+    constexpr size_t kLimit = kDefaultNofInflightBytesLimit;
+    constexpr size_t kSize = kLimit + kChunk - kBlock;
+    // Starting one block into a registration page leaves one block of
+    // credit after the last whole chunk that fits in the first window.
+    std::vector<uint8_t> buffer(kSize + kPage + kBlock);
+    void* page = buffer.data();
+    size_t space = buffer.size();
+    ASSERT_NE(std::align(kPage, kSize + kBlock, page, space), nullptr);
+    auto* ptr = static_cast<uint8_t*>(page) + kBlock;
+
+    auto mock = std::make_shared<MockInitiator>();
+    NofWorkerPool pool(mock, 0);
+    auto* seg = mock->OpenSegment("mock");
+    auto state = std::make_shared<NofOperationState>();
+    pool.submitTask(NofTask(seg, ptr, 0, kSize, NofIOOp::kRead, state));
+    state->wait_for_completion();
+    ASSERT_EQ(state->get_result(), ErrorCode::OK);
+
+    EXPECT_EQ(mock->first_poll_size_, kLimit / kChunk);
+    ASSERT_EQ(mock->submitted_.size(), kLimit / kChunk + 1);
+    EXPECT_EQ(mock->submitted_[kPage / kChunk - 1].byte_len, kChunk - kBlock);
+    const auto& deferred = mock->submitted_.back();
+    EXPECT_EQ(deferred.ptr, ptr + kLimit - kBlock);
+    EXPECT_EQ(deferred.byte_off, kLimit - kBlock);
+    EXPECT_EQ(deferred.byte_len, kChunk);
 }
 
 TEST(NofRuntimeTest, NonNofBuildReturnsNullInitiator) {
