@@ -7,9 +7,12 @@
 #include "http_metadata_server.h"
 #include "test_server_helpers.h"
 #include <gtest/gtest.h>
+#include <ylt/coro_rpc/coro_rpc_server.hpp>
+#include <ylt/struct_pack/md5_constexpr.hpp>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <string_view>
 #include <atomic>
 #include <thread>
 
@@ -401,6 +404,79 @@ TEST_F(GatherReadTest, EmptyReadNeedsNoDestination) {
     EXPECT_TRUE(result.ok());
     EXPECT_EQ(result.bytes, 0);
 }
+TEST_F(GatherReadTest, ReportsOwnerInFlightWindow) {
+    // Base fixture: workers=2, chunk_bytes=4096, pipeline_depth=2.
+    const auto window = client->ownerWindowBytes();
+    ASSERT_TRUE(window.has_value());
+    EXPECT_EQ(*window, 2 * 4096 * 2);
+}
+
+namespace {
+// Use the private gather service's wire names so we can omit or fail info
+// without injecting faults into the production service.
+struct GatherHandshakeStub {
+    std::atomic<unsigned> opens{0};
+    std::atomic<coro_rpc::errc> error{coro_rpc::errc::ok};
+    std::atomic<uint64_t> window{16384};
+    coro_rpc::coro_rpc_server server{1, 0, "127.0.0.1"};
+
+    static constexpr uint32_t Key(std::string_view name) {
+        return struct_pack::MD5::MD5Hash32Constexpr(name.data(), name.size());
+    }
+
+    std::string Open(const std::string&) {
+        ++opens;
+        return "session";
+    }
+    void Close(std::string) {}
+    void Info(coro_rpc::context<GatherServiceInfo> reply) {
+        const auto failure = error.load();
+        if (failure != coro_rpc::errc::ok)
+            reply.response_error(failure);
+        else
+            reply.response_msg(GatherServiceInfo{window.load(), 2, 2, 4096});
+    }
+
+    std::string Start(bool legacy) {
+        server.register_handler<&GatherHandshakeStub::Open>(
+            this, Key("mooncake::store::GatherReadService::Impl::open"));
+        server.register_handler<&GatherHandshakeStub::Close>(
+            this, Key("mooncake::store::GatherReadService::Impl::close"));
+        if (!legacy)
+            server.register_handler<&GatherHandshakeStub::Info>(
+                this, Key("mooncake::store::GatherReadService::Impl::info"));
+        server.async_start();
+        EXPECT_FALSE(server.get_errc());
+        return "127.0.0.1:" + std::to_string(server.port());
+    }
+};
+}  // namespace
+
+TEST_F(GatherReadTest, InfoFailuresRejectSetupAndNextConnectionRecovers) {
+    GatherHandshakeStub stub;
+    const auto endpoint = stub.Start(/*legacy=*/false);
+    for (auto error : {coro_rpc::errc::timed_out, coro_rpc::errc::io_error}) {
+        stub.error = error;
+        EXPECT_THROW(GatherReadClient(reader, endpoint), std::runtime_error);
+    }
+    stub.error = coro_rpc::errc::ok;
+    stub.window = 0;
+    EXPECT_THROW(GatherReadClient(reader, endpoint), std::runtime_error);
+    EXPECT_EQ(stub.opens.load(), 0u);
+
+    stub.window = 16384;
+    GatherReadClient retry(reader, endpoint);
+    EXPECT_EQ(retry.ownerWindowBytes(), 16384u);
+    EXPECT_EQ(stub.opens.load(), 1u);
+}
+
+TEST_F(GatherReadTest, MissingInfoStillOpensLegacySession) {
+    GatherHandshakeStub stub;
+    GatherReadClient legacy(reader, stub.Start(/*legacy=*/true));
+    EXPECT_FALSE(legacy.ownerWindowBytes().has_value());
+    EXPECT_EQ(stub.opens.load(), 1u);
+}
+
 TEST_F(GatherReadTest, MissingRdmaTransportRejectsBeforeWrite) {
     auto disconnected = std::make_shared<TransferEngine>(false);
     ASSERT_EQ(disconnected->init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
@@ -1346,6 +1422,39 @@ TEST(StoreGatherFailureTest, CompletedChunksKeepPerFragmentResults) {
 
 INSTANTIATE_TEST_SUITE_P(Transports, StoreGatherReadTest,
                          ::testing::Values("tcp", "rdma"));
+
+// The reader budget is enforced before an owner-push request is submitted. In
+// strict mode a rejected admission must surface as a failed read, never as a
+// reader-initiated READ fallback.
+TEST(StoreGatherBudgetTest, StrictRejectsWhenRequestExceedsBudget) {
+    const char* device = std::getenv("MC_GATHER_TEST_DEVICE");
+    if (!device) GTEST_SKIP() << "Set MC_GATHER_TEST_DEVICE for RDMA";
+    ScopedGatherEnv memcpy("MC_STORE_MEMCPY", "0");
+    ScopedGatherEnv write("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedGatherEnv strict("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedGatherEnv gather("MC_STORE_GATHER_READ", "1");
+    // The 1 MiB request reservation is above this 4 KiB reader budget, so
+    // enforce mode must reject it without falling back to READ.
+    ScopedGatherEnv budget("MC_STORE_OWNER_PUSH_READER_BUDGET_BYTES", "4096");
+    mooncake::testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    auto owner = RealClient::create(), reader = RealClient::create();
+    ASSERT_EQ(owner->setup_real("127.0.0.1:0", P2PHANDSHAKE, 16 << 20, 8 << 20,
+                                "rdma", device, master.master_address()),
+              0);
+    ASSERT_EQ(reader->setup_real("127.0.0.2:0", P2PHANDSHAKE, 0, 8 << 20,
+                                 "rdma", device, master.master_address()),
+              0);
+    std::vector<char> value(1 << 20), output(value.size(), 'z');
+    for (size_t i = 0; i < value.size(); ++i) value[i] = i % 251;
+    ASSERT_EQ(owner->put("budget-strict", value), 0);
+    EXPECT_LT(reader->get_into("budget-strict", output.data(), output.size()),
+              0);
+    EXPECT_EQ(output.front(), 'z');
+    reader->tearDownAll();
+    owner->tearDownAll();
+    master.Stop();
+}
 
 TEST(GatherReadDirectoryTest, MissingExpiryAndConditionalRemoval) {
     GatherReadDirectory directory;

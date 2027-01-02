@@ -37,6 +37,9 @@
 namespace mooncake {
 
 class BufferHandle;
+namespace store {
+class OwnerPushBudget;
+}
 
 class NvmeKvObjectStore;
 class SharedNvmeKvBackend;
@@ -1583,6 +1586,9 @@ class Client {
     // Task thread pool for async task execution
     ThreadPool task_thread_pool_;
     std::atomic<bool> task_running_{true};
+
+    // Reader-side admission control for owner-push bytes; null when disabled.
+    std::shared_ptr<store::OwnerPushBudget> owner_push_budget_;
 
     // Task polling configuration
     static constexpr size_t kTaskBatchSize =
