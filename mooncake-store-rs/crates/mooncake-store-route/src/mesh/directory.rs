@@ -33,10 +33,12 @@ use crate::mesh::registry::{
     authority_list_routes_by_replica_owner_page, authority_list_routes_in_scope,
     local_authority_service, register_local_authority, unregister_local_authority,
 };
+#[cfg(test)]
+use crate::mesh::selection::ranked_authorities;
 use crate::mesh::selection::{
     authority_candidates, merge_authority_candidates, owner_scan_authority_candidates,
-    ranked_authorities, ranked_merged_authorities, ranked_top_authorities,
-    retained_authority_candidates, select_authorities_for_requests, RouteAuthoritySelection,
+    ranked_merged_authorities, ranked_top_authorities, retained_authority_candidates,
+    select_authorities_for_requests, PreparedAuthoritySet, RouteAuthoritySelection,
 };
 use crate::metrics::record_cas_outcome;
 use crate::shim::{
@@ -129,6 +131,7 @@ struct RouteCasAttempt {
 
 struct OwnerRoutePageScan {
     authority: ClientLease,
+    authority_label: String,
     routes: VecDeque<ObjectRoute>,
     next_cursor: Option<String>,
     snapshot_epoch: Option<u64>,
@@ -591,8 +594,10 @@ impl EmbeddedWrhRouteDirectory {
                             authority.runtime
                         )));
                     }
+                    let authority_label = authority.runtime.to_string();
                     scans.push(OwnerRoutePageScan {
                         authority,
+                        authority_label,
                         routes: VecDeque::from(page.routes),
                         next_cursor: page.next_cursor,
                         snapshot_epoch: page.snapshot_epoch,
@@ -711,11 +716,14 @@ impl EmbeddedWrhRouteDirectory {
             }
             scans = next_scans;
 
-            let Some(next_key) = scans
+            let mut merged = BTreeMap::new();
+            let Some((owner_scan_idx, _)) = scans
                 .iter()
-                .filter_map(|scan| scan.routes.front().map(|route| route.key.0.as_str()))
-                .min()
-                .map(ToOwned::to_owned)
+                .enumerate()
+                .filter_map(|(idx, scan)| {
+                    scan.routes.front().map(|route| (idx, route.key.0.as_str()))
+                })
+                .min_by(|(_, left), (_, right)| left.cmp(right))
             else {
                 if require_snapshot {
                     self.validate_owner_route_scan_snapshot(observer, owner, &scans)?;
@@ -726,23 +734,65 @@ impl EmbeddedWrhRouteDirectory {
                     RouteOwnerScanStatus::Complete
                 });
             };
-            let mut merged = BTreeMap::new();
-            for scan in &mut scans {
-                if let Some(route) = scan.routes.pop_front_if(|route| route.key.0 == next_key) {
-                    RouteAuthorityValue::merge_listing(
-                        &mut merged,
-                        route,
-                        &scan.authority.runtime.to_string(),
-                        |route| crate::route_has_readable_replicas(&self.namespace, route),
-                    );
+
+            let (before, rest) = scans.split_at_mut(owner_scan_idx);
+            let (owner_scan, after) = rest
+                .split_first_mut()
+                .expect("selected owner scan index is in bounds");
+            let mut first_route: Option<ObjectRoute> = None;
+            for scan in before.iter_mut().chain(after.iter_mut()) {
+                let matches_owner = owner_scan.routes.front().is_some_and(|owner_route| {
+                    scan.routes
+                        .front()
+                        .is_some_and(|route| route.key.0 == owner_route.key.0)
+                });
+                if matches_owner {
+                    if let Some(route) = scan.routes.pop_front() {
+                        if let Some(first) = first_route.take() {
+                            merged.entry(first.key.0.clone()).or_insert(first);
+                            RouteAuthorityValue::merge_listing(
+                                &mut merged,
+                                route,
+                                &scan.authority_label,
+                                |route| crate::route_has_readable_replicas(&self.namespace, route),
+                            );
+                        } else {
+                            first_route = Some(route);
+                        }
+                    }
                 }
             }
-            visitor(
+            let owner_route = owner_scan
+                .routes
+                .pop_front()
+                .expect("owner scan has a front route");
+            let out_route = if let Some(first) = first_route.take() {
+                merged.entry(first.key.0.clone()).or_insert(first);
+                RouteAuthorityValue::merge_listing(
+                    &mut merged,
+                    owner_route,
+                    &owner_scan.authority_label,
+                    |route| crate::route_has_readable_replicas(&self.namespace, route),
+                );
                 merged
-                    .into_values()
-                    .next()
-                    .expect("a route matched the selected page key"),
-            )?;
+                    .pop_first()
+                    .expect("a route matched the selected page key")
+                    .1
+            } else if !merged.is_empty() {
+                RouteAuthorityValue::merge_listing(
+                    &mut merged,
+                    owner_route,
+                    &owner_scan.authority_label,
+                    |route| crate::route_has_readable_replicas(&self.namespace, route),
+                );
+                merged
+                    .pop_first()
+                    .expect("a route matched the selected page key")
+                    .1
+            } else {
+                owner_route
+            };
+            visitor(out_route)?;
         }
     }
 
@@ -872,7 +922,7 @@ impl EmbeddedWrhRouteDirectory {
         mut probe: RouteContainsProbe<'_>,
         failure_message: &'static str,
     ) -> Result<bool> {
-        let mut groups = BTreeMap::<String, (ClientLease, Vec<usize>)>::new();
+        let mut groups = BTreeMap::<&str, (&ClientLease, Vec<usize>)>::new();
         for (index, authorities) in ranked_authorities.iter().enumerate() {
             if resolved[index] {
                 continue;
@@ -880,11 +930,11 @@ impl EmbeddedWrhRouteDirectory {
             if probe.should_probe.is_some_and(|probe| !probe[index]) {
                 continue;
             }
-            let Some(authority) = authorities.get(rank).cloned() else {
+            let Some(authority) = authorities.get(rank) else {
                 continue;
             };
             groups
-                .entry(authority.runtime.stable_id.0.clone())
+                .entry(authority.runtime.stable_id.0.as_str())
                 .or_insert_with(|| (authority, Vec::new()))
                 .1
                 .push(index);
@@ -906,7 +956,7 @@ impl EmbeddedWrhRouteDirectory {
         let mut replies = (groups.len() > 1).then(|| {
             let batches = groups
                 .iter()
-                .map(|(authority, _, keys)| (authority, keys.as_slice()))
+                .map(|(authority, _, keys)| (*authority, keys.as_slice()))
                 .collect::<Vec<_>>();
             self.read_authority_batches(
                 &batches,
@@ -922,7 +972,7 @@ impl EmbeddedWrhRouteDirectory {
             let outcome = replies
                 .as_mut()
                 .and_then(Iterator::next)
-                .unwrap_or_else(|| self.contains_authority_batch(&authority, &batch_keys));
+                .unwrap_or_else(|| self.contains_authority_batch(authority, &batch_keys));
             match outcome {
                 Ok(results) => {
                     if results.len() != batch_keys.len() {
@@ -958,7 +1008,7 @@ impl EmbeddedWrhRouteDirectory {
                                     retry[index] = true;
                                 }
                                 self.maybe_mark_authority_suspect(
-                                    &authority,
+                                    authority,
                                     &error,
                                     "route_batch_contains_failed",
                                 );
@@ -979,7 +1029,7 @@ impl EmbeddedWrhRouteDirectory {
                         }
                     }
                     self.maybe_mark_authority_suspect(
-                        &authority,
+                        authority,
                         &error,
                         "route_batch_contains_transport_failed",
                     );
@@ -1004,19 +1054,20 @@ impl EmbeddedWrhRouteDirectory {
         mut options: RouteReadOptions<'_>,
         failure_message: &'static str,
     ) -> Result<bool> {
-        let mut groups = BTreeMap::<String, (ClientLease, Vec<usize>)>::new();
+        let mut groups = BTreeMap::<&str, (&ClientLease, Vec<usize>)>::new();
         for (index, authorities) in ranked_authorities.iter().enumerate() {
-            let Some(authority) = authorities.get(rank).cloned() else {
+            if resolved[index].is_some() && !options.read_all && options.repairs.is_none() {
+                continue;
+            }
+            let Some(authority) = authorities.get(rank) else {
                 continue;
             };
-            if resolved[index].is_some()
-                && !options.read_all
-                && (options.repairs.is_none() || !self.authority_is_local(&authority))
+            if resolved[index].is_some() && !options.read_all && !self.authority_is_local(authority)
             {
                 continue;
             }
             groups
-                .entry(authority.runtime.stable_id.0.clone())
+                .entry(authority.runtime.stable_id.0.as_str())
                 .or_insert_with(|| (authority, Vec::new()))
                 .1
                 .push(index);
@@ -1038,7 +1089,7 @@ impl EmbeddedWrhRouteDirectory {
         let mut replies = (groups.len() > 1).then(|| {
             let batches = groups
                 .iter()
-                .map(|(authority, _, keys)| (authority, keys.as_slice()))
+                .map(|(authority, _, keys)| (*authority, keys.as_slice()))
                 .collect::<Vec<_>>();
             self.read_authority_batches(
                 &batches,
@@ -1054,7 +1105,7 @@ impl EmbeddedWrhRouteDirectory {
             let outcome = replies
                 .as_mut()
                 .and_then(Iterator::next)
-                .unwrap_or_else(|| self.read_authority_batch(&authority, &batch_keys));
+                .unwrap_or_else(|| self.read_authority_batch(authority, &batch_keys));
             match outcome {
                 Ok(results) => {
                     for ((index, key), result) in indices.into_iter().zip(batch_keys).zip(results) {
@@ -1118,7 +1169,7 @@ impl EmbeddedWrhRouteDirectory {
                             }
                             Err(error) => {
                                 self.maybe_mark_authority_suspect(
-                                    &authority,
+                                    authority,
                                     &error,
                                     "route_batch_read_failed",
                                 );
@@ -1134,7 +1185,7 @@ impl EmbeddedWrhRouteDirectory {
                 }
                 Err(error) => {
                     self.maybe_mark_authority_suspect(
-                        &authority,
+                        authority,
                         &error,
                         "route_batch_read_transport_failed",
                     );
@@ -1194,10 +1245,10 @@ impl EmbeddedWrhRouteDirectory {
         Ok(routes.into_values().collect())
     }
 
-    fn backfill_missing_authorities(
+    fn backfill_missing_authorities<S: AsRef<[ClientLease]>>(
         &self,
         keys: &[ObjectKey],
-        selections: &[RouteAuthoritySelection],
+        selections: &[S],
         resolved: &[Option<RouteAuthorityValue>],
         repairs: &[RouteReadRepairState],
     ) {
@@ -1291,16 +1342,16 @@ impl EmbeddedWrhRouteDirectory {
             .collect::<Vec<Option<StoreError>>>();
 
         for rank in 0..self.route_topk {
-            let mut groups = BTreeMap::<String, (ClientLease, Vec<usize>)>::new();
+            let mut groups = BTreeMap::<&str, (&ClientLease, Vec<usize>)>::new();
             for (index, selection) in selections.iter().enumerate() {
                 if resolved[index].is_some() {
                     continue;
                 }
-                let Some(authority) = selection.authorities.get(rank).cloned() else {
+                let Some(authority) = selection.authorities.get(rank) else {
                     continue;
                 };
                 groups
-                    .entry(authority.runtime.stable_id.0.clone())
+                    .entry(authority.runtime.stable_id.0.as_str())
                     .or_insert_with(|| (authority, Vec::new()))
                     .1
                     .push(index);
@@ -1311,7 +1362,7 @@ impl EmbeddedWrhRouteDirectory {
                     .iter()
                     .map(|index| requests[*index].clone())
                     .collect::<Vec<_>>();
-                if self.authority_is_local(&authority) {
+                if self.authority_is_local(authority) {
                     if let Some(service) =
                         self.local_authority_service(&authority.runtime.stable_id)
                     {
@@ -1330,7 +1381,7 @@ impl EmbeddedWrhRouteDirectory {
                                 }
                                 Err(error) => {
                                     self.maybe_mark_authority_suspect(
-                                        &authority,
+                                        authority,
                                         &error,
                                         "route_batch_cas_local_failed",
                                     );
@@ -1354,7 +1405,7 @@ impl EmbeddedWrhRouteDirectory {
                             }
                             Err(error) => {
                                 self.maybe_mark_authority_suspect(
-                                    &authority,
+                                    authority,
                                     &error,
                                     "route_batch_cas_local_failed",
                                 );
@@ -1374,7 +1425,7 @@ impl EmbeddedWrhRouteDirectory {
                 }
 
                 match self.authority_client.batch_compare_and_swap_routes(
-                    &authority,
+                    authority,
                     &self.namespace,
                     &authority.runtime.stable_id,
                     &batch_requests,
@@ -1390,7 +1441,7 @@ impl EmbeddedWrhRouteDirectory {
                                 }
                                 Err(error @ StoreError::RouteCasUnknown(_)) => {
                                     self.maybe_mark_authority_suspect(
-                                        &authority,
+                                        authority,
                                         &error,
                                         "route_batch_cas_outcome_unknown",
                                     );
@@ -1398,7 +1449,7 @@ impl EmbeddedWrhRouteDirectory {
                                 }
                                 Err(error) => {
                                     self.maybe_mark_authority_suspect(
-                                        &authority,
+                                        authority,
                                         &error,
                                         "route_batch_cas_failed",
                                     );
@@ -1415,7 +1466,7 @@ impl EmbeddedWrhRouteDirectory {
                     }
                     Err(error @ StoreError::RouteCasUnknown(_)) => {
                         self.maybe_mark_authority_suspect(
-                            &authority,
+                            authority,
                             &error,
                             "route_batch_cas_outcome_unknown",
                         );
@@ -1425,7 +1476,7 @@ impl EmbeddedWrhRouteDirectory {
                     }
                     Err(error) => {
                         self.maybe_mark_authority_suspect(
-                            &authority,
+                            authority,
                             &error,
                             "route_batch_cas_transport_failed",
                         );
@@ -1577,12 +1628,12 @@ impl EmbeddedWrhRouteDirectory {
         let mut resolved = vec![None; keys.len()];
         let mut observations = vec![vec![PresenceObservation::Unobserved; rank_count]; keys.len()];
         let mut groups =
-            BTreeMap::<String, (ClientLease, Vec<ObjectKey>, Vec<(usize, usize)>)>::new();
+            BTreeMap::<&str, (&ClientLease, Vec<ObjectKey>, Vec<(usize, usize)>)>::new();
         for (index, authorities) in ranked_authorities.iter().enumerate() {
             for (rank, authority) in authorities.iter().enumerate() {
                 let entry = groups
-                    .entry(authority.runtime.stable_id.0.clone())
-                    .or_insert_with(|| (authority.clone(), Vec::new(), Vec::new()));
+                    .entry(authority.runtime.stable_id.0.as_str())
+                    .or_insert_with(|| (authority, Vec::new(), Vec::new()));
                 entry.1.push(keys[index].clone());
                 entry.2.push((index, rank));
             }
@@ -1591,7 +1642,7 @@ impl EmbeddedWrhRouteDirectory {
         let mut replies = (groups.len() > 1).then(|| {
             let batches = groups
                 .iter()
-                .map(|(authority, keys, _)| (authority, keys.as_slice()))
+                .map(|(authority, keys, _)| (*authority, keys.as_slice()))
                 .collect::<Vec<_>>();
             self.read_authority_batches(
                 &batches,
@@ -1607,7 +1658,7 @@ impl EmbeddedWrhRouteDirectory {
             let outcome = replies
                 .as_mut()
                 .and_then(Iterator::next)
-                .unwrap_or_else(|| self.presence_authority_batch(&authority, &batch_keys));
+                .unwrap_or_else(|| self.presence_authority_batch(authority, &batch_keys));
             match outcome {
                 Ok(results) => {
                     if results.len() != batch_keys.len() {
@@ -1637,7 +1688,7 @@ impl EmbeddedWrhRouteDirectory {
                             }
                             Err(error) => {
                                 self.maybe_mark_authority_suspect(
-                                    &authority,
+                                    authority,
                                     &error,
                                     "route_batch_presence_failed",
                                 );
@@ -1663,7 +1714,7 @@ impl EmbeddedWrhRouteDirectory {
                 }
                 Err(error) => {
                     self.maybe_mark_authority_suspect(
-                        &authority,
+                        authority,
                         &error,
                         "route_batch_presence_transport_failed",
                     );
@@ -2196,16 +2247,11 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
             return Ok(Vec::new());
         }
         let candidates = self.authority_candidates(observer)?;
-        let ranked_authorities = keys
+        let prepared = PreparedAuthoritySet::new(&self.namespace, &candidates);
+        let top_ranked: Vec<Vec<ClientLease>> = keys
             .iter()
-            .map(|key| ranked_authorities(&self.namespace, &candidates, key))
-            .collect::<Vec<_>>();
-        let selections = ranked_authorities
-            .iter()
-            .map(|authorities| RouteAuthoritySelection {
-                authorities: authorities.iter().take(self.route_topk).cloned().collect(),
-            })
-            .collect::<Vec<_>>();
+            .map(|key| prepared.ranked_top(key, self.route_topk))
+            .collect();
         let mut resolved = vec![None; keys.len()];
         let mut repairs =
             vec![vec![RouteAuthorityObservation::Unobserved; self.route_topk]; keys.len()];
@@ -2213,7 +2259,7 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
         for rank in 0..self.route_topk {
             self.read_ranked_authorities(
                 keys,
-                &ranked_authorities,
+                &top_ranked,
                 rank,
                 &mut resolved,
                 RouteReadOptions {
@@ -2229,23 +2275,42 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
             )?;
         }
 
-        let mut rank = self.route_topk;
-        while self.read_ranked_authorities(
-            keys,
-            &ranked_authorities,
-            rank,
-            &mut resolved,
-            RouteReadOptions {
-                repairs: None,
-                read_all: false,
-                source_ranks: None,
-            },
-            "fallback authority route batch read failed; trying other authorities",
-        )? {
-            rank = rank.saturating_add(1);
+        if resolved.iter().any(Option::is_none) && candidates.len() > self.route_topk {
+            let mut unresolved_indices = Vec::new();
+            let mut fallback_keys = Vec::new();
+            let mut fallback_ranked = Vec::new();
+            for (index, key) in keys.iter().enumerate() {
+                if resolved[index].is_none() {
+                    unresolved_indices.push(index);
+                    fallback_keys.push(key.clone());
+                    fallback_ranked.push(prepared.ranked_all(key));
+                }
+            }
+            let mut fallback_resolved = unresolved_indices
+                .iter()
+                .map(|&index| resolved[index].take())
+                .collect::<Vec<_>>();
+            let mut rank = self.route_topk;
+            while self.read_ranked_authorities(
+                &fallback_keys,
+                &fallback_ranked,
+                rank,
+                &mut fallback_resolved,
+                RouteReadOptions {
+                    repairs: None,
+                    read_all: false,
+                    source_ranks: None,
+                },
+                "fallback authority route batch read failed; trying other authorities",
+            )? {
+                rank = rank.saturating_add(1);
+            }
+            for (fallback_pos, index) in unresolved_indices.into_iter().enumerate() {
+                resolved[index] = fallback_resolved[fallback_pos].take();
+            }
         }
 
-        self.backfill_missing_authorities(keys, &selections, &resolved, &repairs);
+        self.backfill_missing_authorities(keys, &top_ranked, &resolved, &repairs);
         Ok(resolved
             .into_iter()
             .map(|value| value.and_then(RouteAuthorityValue::into_route))
@@ -2261,10 +2326,11 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
             return Ok(Vec::new());
         }
         let candidates = self.authority_candidates(observer)?;
-        let ranked_authorities = keys
+        let prepared = PreparedAuthoritySet::new(&self.namespace, &candidates);
+        let ranked_authorities: Vec<Vec<ClientLease>> = keys
             .iter()
-            .map(|key| ranked_top_authorities(&self.namespace, &candidates, key, self.route_topk))
-            .collect::<Vec<_>>();
+            .map(|key| prepared.ranked_top(key, self.route_topk))
+            .collect();
         let mut resolved = vec![None; keys.len()];
         for rank in 0..self.route_topk {
             self.read_ranked_authorities(
@@ -2308,10 +2374,11 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
         if candidates.is_empty() {
             return Ok(vec![false; keys.len()]);
         }
-        let ranked_authorities = keys
+        let prepared = PreparedAuthoritySet::new(&self.namespace, &candidates);
+        let ranked_authorities: Vec<Vec<ClientLease>> = keys
             .iter()
-            .map(|key| ranked_top_authorities(&self.namespace, &candidates, key, self.route_topk))
-            .collect::<Vec<_>>();
+            .map(|key| prepared.ranked_top(key, self.route_topk))
+            .collect();
         let baseline_candidates = {
             let mut baseline = self.baseline.lock();
             let has_removed_members = baseline
@@ -2338,15 +2405,10 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
             }
         };
         let baseline_ranked_authorities = baseline_candidates.map(|baseline_candidates| {
+            let prepared_baseline =
+                PreparedAuthoritySet::new(&self.namespace, &baseline_candidates);
             keys.iter()
-                .map(|key| {
-                    ranked_top_authorities(
-                        &self.namespace,
-                        &baseline_candidates,
-                        key,
-                        self.route_topk,
-                    )
-                })
+                .map(|key| prepared_baseline.ranked_top(key, self.route_topk))
                 .collect::<Vec<_>>()
         });
         self.contains_object_routes_with_readable_filter(
@@ -2641,10 +2703,9 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
 
     fn get_delete_marker(&self, observer: &ClientLease, key: &ObjectKey) -> Option<RouteVersion> {
         let candidates = self.authority_candidates(observer).ok()?;
-        let ranked = ranked_authorities(&self.namespace, &candidates, key);
+        let ranked = ranked_top_authorities(&self.namespace, &candidates, key, self.route_topk);
         ranked
             .iter()
-            .take(self.route_topk)
             .filter_map(|authority| {
                 authority_get_delete_marker(&self.namespace, &authority.runtime.stable_id, key)
             })
@@ -2664,33 +2725,39 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
         let Ok(candidates) = self.authority_candidates(observer) else {
             return vec![None; keys.len()];
         };
-        let ranked_authorities = keys
+        let prepared = PreparedAuthoritySet::new(&self.namespace, &candidates);
+        let ranked_authorities: Vec<Vec<ClientLease>> = keys
             .iter()
-            .map(|key| ranked_top_authorities(&self.namespace, &candidates, key, self.route_topk))
-            .collect::<Vec<_>>();
+            .map(|key| prepared.ranked_top(key, self.route_topk))
+            .collect();
         let mut delete_versions: Vec<Option<RouteVersion>> = vec![None; keys.len()];
         for rank in 0..self.route_topk {
-            let mut by_authority = BTreeMap::<ClientStableId, Vec<(usize, ObjectKey)>>::new();
+            let mut by_authority = BTreeMap::<&str, (&ClientLease, Vec<usize>)>::new();
             for (index, authorities) in ranked_authorities.iter().enumerate() {
                 let Some(authority) = authorities.get(rank) else {
                     continue;
                 };
                 by_authority
-                    .entry(authority.runtime.stable_id.clone())
-                    .or_default()
-                    .push((index, keys[index].clone()));
+                    .entry(authority.runtime.stable_id.0.as_str())
+                    .or_insert_with(|| (authority, Vec::new()))
+                    .1
+                    .push(index);
             }
             if by_authority.is_empty() {
                 break;
             }
-            for (authority, entries) in by_authority {
-                let lookup_keys = entries
+            for (_, (authority, indices)) in by_authority {
+                let lookup_keys = indices
                     .iter()
-                    .map(|(_, key)| key.clone())
+                    .map(|&index| keys[index].clone())
                     .collect::<Vec<_>>();
-                for ((index, _), delete_version) in entries.into_iter().zip(
-                    authority_get_delete_markers(&self.namespace, &authority, &lookup_keys),
-                ) {
+                for (index, delete_version) in
+                    indices.into_iter().zip(authority_get_delete_markers(
+                        &self.namespace,
+                        &authority.runtime.stable_id,
+                        &lookup_keys,
+                    ))
+                {
                     delete_versions[index] =
                         <dyn mooncake_store_authority::RouteCas>::merge_delete_marker(
                             delete_versions[index],
@@ -6438,5 +6505,193 @@ mod snapshot_tests {
 
         assert!(matches!(error, StoreError::StaleEpoch(_)));
         assert_eq!(authority_client.page_calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct MultiAuthorityMergeClient;
+
+    impl RouteAuthorityClient for MultiAuthorityMergeClient {
+        fn batch_get_routes(
+            &self,
+            lease: &ClientLease,
+            _namespace: &str,
+            _authority: &ClientStableId,
+            keys: &[ObjectKey],
+        ) -> Result<Vec<Result<RouteAuthorityRecord>>> {
+            if lease.runtime.stable_id.0 == "auth-fail" {
+                return Err(StoreError::Transport("rank-0 down".to_string()));
+            }
+            Ok(keys
+                .iter()
+                .map(|key| {
+                    let mut route = test_route(&key.0, &lease.runtime);
+                    route.version = RouteVersion(7);
+                    Ok(RouteAuthorityRecord {
+                        route: Some(route),
+                        delete_version: None,
+                    })
+                })
+                .collect())
+        }
+
+        fn batch_contains_routes(
+            &self,
+            _lease: &ClientLease,
+            _namespace: &str,
+            _authority: &ClientStableId,
+            keys: &[ObjectKey],
+        ) -> Result<Vec<Result<bool>>> {
+            Ok(keys.iter().map(|_| Ok(false)).collect())
+        }
+
+        fn batch_replace_routes(
+            &self,
+            _lease: &ClientLease,
+            _namespace: &str,
+            _authority: &ClientStableId,
+            requests: &[RouteCasRequest],
+        ) -> Result<Vec<Result<()>>> {
+            Ok(requests.iter().map(|_| Ok(())).collect())
+        }
+
+        fn batch_compare_and_swap_routes(
+            &self,
+            _lease: &ClientLease,
+            _namespace: &str,
+            _authority: &ClientStableId,
+            requests: &[RouteCasRequest],
+        ) -> Result<Vec<Result<CasResult>>> {
+            Ok(requests
+                .iter()
+                .map(|_| {
+                    Ok(CasResult {
+                        applied: true,
+                        current: None,
+                        delete_version: None,
+                        version_floor: None,
+                    })
+                })
+                .collect())
+        }
+
+        fn list_routes_by_replica_owner_page(
+            &self,
+            lease: &ClientLease,
+            _namespace: &str,
+            _authority: &ClientStableId,
+            query: &RouteOwnerPageQuery,
+        ) -> Result<crate::RouteOwnerPage> {
+            let owner = &query.owner;
+            let readable = |key: &str, version: u64| {
+                let mut r = test_route(key, owner);
+                r.version = RouteVersion(version);
+                r
+            };
+            let unreadable = |key: &str, version: u64| {
+                let mut r = test_route(key, owner);
+                r.version = RouteVersion(version);
+                r.replicas.clear();
+                r
+            };
+            let page = match lease.runtime.stable_id.0.as_str() {
+                "auth-a" => RouteOwnerPage {
+                    routes: vec![
+                        readable("k1", 1),
+                        unreadable("k2", 1),
+                        readable("k3", 1),
+                        readable("k4", 2),
+                    ],
+                    next_cursor: None,
+                    snapshot_epoch: Some(1),
+                },
+                "auth-b" => RouteOwnerPage {
+                    routes: vec![readable("k2", 1), readable("k3", 1)],
+                    next_cursor: None,
+                    snapshot_epoch: Some(1),
+                },
+                "auth-c" => RouteOwnerPage {
+                    routes: vec![readable("k3", 3)],
+                    next_cursor: None,
+                    snapshot_epoch: Some(1),
+                },
+                other => panic!("unexpected authority {other}"),
+            };
+            Ok(page)
+        }
+    }
+
+    #[test]
+    fn owner_route_scan_merges_one_two_and_three_way_collisions_across_pages() {
+        struct ReadableFilterGuard(String);
+        impl Drop for ReadableFilterGuard {
+            fn drop(&mut self) {
+                crate::update_readable_filter(&self.0, None);
+            }
+        }
+
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let namespace = metadata.route_namespace();
+        let _guard = ReadableFilterGuard(namespace);
+        let observer = test_lease("observer");
+        let owner = ClientRuntimeId::new("owner", ClientEpoch(1));
+        crate::update_readable_filter(
+            metadata.route_namespace().as_str(),
+            Some(BTreeSet::from([owner.clone()])),
+        );
+        let directory = EmbeddedWrhRouteDirectory::new(
+            2,
+            metadata,
+            &observer,
+            Arc::new(MultiAuthorityMergeClient),
+            Arc::new(TestMembership {
+                leases: vec![
+                    test_lease("auth-a"),
+                    test_lease("auth-b"),
+                    test_lease("auth-c"),
+                ],
+            }),
+        );
+
+        let mut visited = Vec::new();
+        directory
+            .visit_routes_by_replica_owner(&observer, &owner, &mut |route| {
+                visited.push((route.key.0, route.version.0, !route.replicas.is_empty()));
+                Ok(())
+            })
+            .expect("multi-authority owner scan should succeed");
+
+        assert_eq!(
+            visited,
+            vec![
+                ("k1".to_string(), 1, true),
+                ("k2".to_string(), 1, true),
+                ("k3".to_string(), 3, true),
+                ("k4".to_string(), 2, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn get_object_routes_lazily_falls_back_beyond_route_topk() {
+        let observer = test_lease("observer");
+        let directory = EmbeddedWrhRouteDirectory::new(
+            1,
+            Arc::new(InMemoryMetadataBackend::new()),
+            &observer,
+            Arc::new(MultiAuthorityMergeClient),
+            Arc::new(TestMembership {
+                leases: vec![test_lease("auth-fail"), test_lease("auth-ok")],
+            }),
+        );
+
+        let key = ObjectKey::new("fallback-key".to_string());
+        let routes = directory
+            .get_object_routes(&observer, std::slice::from_ref(&key))
+            .expect("lazy fallback beyond route_topk should resolve the route");
+        assert_eq!(routes.len(), 1);
+        let route = routes[0]
+            .as_ref()
+            .expect("fallback authority should return the route");
+        assert_eq!(route.key, key);
+        assert_eq!(route.version, RouteVersion(7));
     }
 }

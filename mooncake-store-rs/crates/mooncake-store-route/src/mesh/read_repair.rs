@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 use mooncake_store_authority::{RouteAuthorityObservation, RouteAuthorityValue, RouteCasRequest};
 use mooncake_store_core::{ClientLease, ObjectKey};
 
-use crate::mesh::selection::RouteAuthoritySelection;
-
 pub(crate) type RouteReadRepairState = Vec<RouteAuthorityObservation>;
 
 pub(crate) fn set_repair_observation(
@@ -17,9 +15,9 @@ pub(crate) fn set_repair_observation(
     }
 }
 
-pub(crate) fn compute_backfill_requests(
+pub(crate) fn compute_backfill_requests<S: AsRef<[ClientLease]>>(
     keys: &[ObjectKey],
-    selections: &[RouteAuthoritySelection],
+    selections: &[S],
     resolved: &[Option<RouteAuthorityValue>],
     repairs: &[RouteReadRepairState],
 ) -> BTreeMap<String, (ClientLease, Vec<RouteCasRequest>)> {
@@ -31,13 +29,13 @@ pub(crate) fn compute_backfill_requests(
         let Some(route) = route.as_ref() else {
             continue;
         };
-        for (rank, authority) in selections[index].authorities.iter().cloned().enumerate() {
+        for (rank, authority) in selections[index].as_ref().iter().enumerate() {
             if let Some(request) = repairs[index].get(rank).and_then(|observed| {
                 RouteAuthorityObservation::repair_request(&keys[index], route, observed)
             }) {
                 backfills
                     .entry(authority.runtime.stable_id.0.clone())
-                    .or_insert_with(|| (authority, Vec::new()))
+                    .or_insert_with(|| (authority.clone(), Vec::new()))
                     .1
                     .push(request);
             }
@@ -49,6 +47,7 @@ pub(crate) fn compute_backfill_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::selection::RouteAuthoritySelection;
     use mooncake_store_core::{
         ClientEndpointSet, ClientEpoch, ClientLifecycleState, ClientRuntimeId,
         CompatibilityDescriptor, ObjectRoute, ReplicaRoute, ReplicaTier, RouteState, RouteVersion,
