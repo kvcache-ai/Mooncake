@@ -3,7 +3,7 @@ use super::helpers::{copy_into_region, record_success_metric};
 use super::membership_sync::refresh_live_client_cache;
 use super::state_core::{
     PendingRoutePublish, PreferredSegmentSource, PreparedObjectWrite, ReplicaPlacementCandidate,
-    ReplicaPlacementTarget, ReplicaWriteTarget, StorageRuntimeReservationRequest,
+    ReplicaPlacementTarget, ReplicaWriteTarget, StorageRuntimeReservationRequest, StoreState,
 };
 use super::state_store::remote_segment_cache_stale;
 use super::types::{ObjectRef, PutRequest, ReplicationPolicy};
@@ -19,6 +19,7 @@ use mooncake_store_core::{
 use mooncake_store_rs_transport::{Opcode, SegmentInfo, TransferPacingMode};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use std::{ptr, slice};
@@ -283,11 +284,18 @@ impl StoreClient {
     }
 
     fn invalidate_remote_write_segments(&self, targets: &[ReplicaWriteTarget]) {
-        let mut state = self.state.lock();
-        for target in targets {
-            if target.storage_runtime != self.lease.runtime {
-                state.invalidate_remote_segment(&target.segment_name.0);
+        let removed_handles = {
+            let mut state = self.state.lock();
+            let mut handles = Vec::new();
+            for target in targets {
+                if target.storage_runtime != self.lease.runtime {
+                    handles.extend(state.invalidate_remote_segment(&target.segment_name.0));
+                }
             }
+            handles
+        };
+        if let Ok(transport) = self.transport() {
+            StoreState::close_segment_handles(transport, removed_handles);
         }
     }
 
@@ -368,16 +376,13 @@ impl StoreClient {
                     &target.storage_runtime,
                     &target.segment_name.0,
                 )?;
-                let (handle, info) = {
-                    let mut state = self.state.lock();
-                    state.open_segment_with_info(
-                        transport,
-                        Self::transport_open_segment_name(
-                            &target.segment_name,
-                            target.transport_endpoint.as_deref(),
-                        ),
-                    )?
-                };
+                let (handle, info) = self.open_segment_with_info(
+                    transport,
+                    Self::transport_open_segment_name(
+                        &target.segment_name,
+                        target.transport_endpoint.as_deref(),
+                    ),
+                )?;
                 let target_offset = match Self::storage_target_offset(
                     &target.target_chunks,
                     &target.segment_name,
@@ -1256,7 +1261,7 @@ impl StoreClient {
                             segment: u64,
                             offset: u64,
                             length: u64,
-                            info: SegmentInfo,
+                            info: Arc<SegmentInfo>,
                         }
 
                         let mut routes = Vec::with_capacity(prepared.len());
@@ -1350,16 +1355,13 @@ impl StoreClient {
                                             &target.segment_name.0,
                                         )?;
                                     }
-                                    let (handle, info) = {
-                                        let mut state = self.state.lock();
-                                        state.open_segment_with_info(
-                                            transport,
-                                            Self::transport_open_segment_name(
-                                                &target.segment_name,
-                                                target.transport_endpoint.as_deref(),
-                                            ),
-                                        )?
-                                    };
+                                    let (handle, info) = self.open_segment_with_info(
+                                        transport,
+                                        Self::transport_open_segment_name(
+                                            &target.segment_name,
+                                            target.transport_endpoint.as_deref(),
+                                        ),
+                                    )?;
                                     let target_offset = Self::storage_target_offset(
                                         &target.target_chunks,
                                         &target.segment_name,

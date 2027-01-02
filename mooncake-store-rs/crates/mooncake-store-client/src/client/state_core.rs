@@ -578,10 +578,11 @@ pub(super) struct StoreState {
     pub(super) local_transports: BTreeMap<String, Arc<dyn StoreTransport>>,
     pub(super) remote_segments: BTreeMap<String, u64>,
     confirmed_transfers: BTreeMap<ClientStableId, ClientEpoch>,
-    pub(super) remote_segment_infos: BTreeMap<String, SegmentInfo>,
+    pub(super) remote_segment_infos: BTreeMap<String, Arc<SegmentInfo>>,
     pub(super) segment_target_metadata:
-        BTreeMap<(ClientRuntimeId, SegmentName), SegmentTransportMetadata>,
-    pub(super) segment_open_metadata: BTreeMap<String, SegmentTransportMetadata>,
+        BTreeMap<ClientRuntimeId, BTreeMap<SegmentName, Arc<SegmentTransportMetadata>>>,
+    pub(super) segment_open_metadata: BTreeMap<String, Arc<SegmentTransportMetadata>>,
+    pub(super) invalidation_epoch: u64,
     pub(super) pending_reclaims: VecDeque<PendingReclaim>,
     pub(super) pending_delete_notifications: BTreeSet<DeletePendingEntry>,
     pub(super) next_local_segment_id: u64,
@@ -608,11 +609,53 @@ impl StoreState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct SegmentTransportMetadata {
     pub(super) target_chunks: Vec<SegmentTargetChunk>,
     pub(super) transport_endpoint: Option<String>,
     pub(super) transport_segment_descriptor: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum RemoteOpenSegment {
+    Cached(Arc<SegmentTransportMetadata>),
+    Fallback(String),
+}
+
+impl RemoteOpenSegment {
+    pub(super) fn from_metadata(
+        segment_name: &SegmentName,
+        metadata: Arc<SegmentTransportMetadata>,
+    ) -> Self {
+        let has_endpoint = metadata
+            .transport_endpoint
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|endpoint| !endpoint.is_empty());
+        if has_endpoint {
+            Self::Cached(metadata)
+        } else {
+            Self::Fallback(segment_name.0.clone())
+        }
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Cached(metadata) => metadata
+                .transport_endpoint
+                .as_deref()
+                .map(str::trim)
+                .expect("cached remote open segment has non-empty endpoint"),
+            Self::Fallback(name) => name.as_str(),
+        }
+    }
+
+    pub(super) fn metadata(&self) -> Option<&Arc<SegmentTransportMetadata>> {
+        match self {
+            Self::Cached(metadata) => Some(metadata),
+            Self::Fallback(_) => None,
+        }
+    }
 }
 
 /// Central state for a storage-owner runtime.  Cold tier fields

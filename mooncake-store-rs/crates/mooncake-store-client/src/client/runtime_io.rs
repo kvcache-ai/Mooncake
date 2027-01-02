@@ -9,7 +9,7 @@ use super::helpers::{
 use super::membership_sync::refresh_live_client_cache;
 use super::publication::Publication;
 use super::state_core::{
-    AllocationReleaseRequest, AllocationSpan, ReclaimMode, ReplicaWriteTarget,
+    AllocationReleaseRequest, AllocationSpan, ReclaimMode, ReplicaWriteTarget, StoreState,
 };
 use super::types::{
     ExplicitMigrationMode, ExplicitMigrationPlan, MultiBufferGetRequest, ObjectRef,
@@ -39,6 +39,7 @@ use mooncake_store_rs_transport::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use std::{ptr, slice};
@@ -2063,14 +2064,19 @@ impl StoreClient {
             return;
         }
         let mut failed_runtimes = BTreeSet::new();
-        {
+        let removed_handles = {
             let mut state = self.state.lock();
+            let mut handles = Vec::new();
             for target in targets {
-                state.invalidate_remote_segment(&target.segment_name.0);
+                handles.extend(state.invalidate_remote_segment(&target.segment_name.0));
                 if target.storage_runtime != self.lease.runtime {
                     failed_runtimes.insert(target.storage_runtime.clone());
                 }
             }
+            handles
+        };
+        if let Ok(transport) = self.transport() {
+            StoreState::close_segment_handles(transport, removed_handles);
         }
         if failed_runtimes.len() == 1 {
             let runtime = failed_runtimes
@@ -2765,11 +2771,7 @@ impl StoreClient {
             if is_local && !local_device_destination {
                 let open_segment_name =
                     self.local_transport_open_segment_name(&entry.replica.segment_name);
-                let info = {
-                    let mut state = self.state.lock();
-                    let (_, info) = state.open_segment_with_info(transport, &open_segment_name)?;
-                    info
-                };
+                let (_, info) = self.open_segment_with_info(transport, &open_segment_name)?;
                 let chunks = self.replica_target_chunks(&entry.replica)?;
                 let target_offset =
                     Self::replica_storage_target_offset(&info, &chunks, &entry.replica)?;
@@ -2788,17 +2790,16 @@ impl StoreClient {
             } else if is_local {
                 let open_segment_name =
                     self.local_transport_open_segment_name(&entry.replica.segment_name);
-                let (segment, info) = {
-                    let mut state = self.state.lock();
-                    let (segment, mut info) =
-                        state.open_segment_with_info(transport, &open_segment_name)?;
+                let (segment, mut info) =
+                    self.open_segment_with_info(transport, &open_segment_name)?;
+                {
+                    let state = self.state.lock();
                     state.augment_segment_info_from_target_metadata(
                         &mut info,
                         &entry.replica.owner,
                         &entry.replica.segment_name,
                     );
-                    (segment, info)
-                };
+                }
                 let chunks = self.replica_target_chunks(&entry.replica)?;
                 let target_offset =
                     Self::replica_storage_target_offset(&info, &chunks, &entry.replica)?;
@@ -2814,22 +2815,24 @@ impl StoreClient {
                     )?);
                 }
             } else {
-                let open_segment_name = self.replica_transport_open_segment_name(&entry.replica)?;
-                let (segment, info) = {
-                    let mut state = self.state.lock();
-                    let (segment, mut info) =
-                        state.open_segment_with_info(transport, &open_segment_name)?;
-                    owners_by_target.insert(segment, &entry.replica.owner);
-                    state.augment_segment_info_from_target_metadata(
-                        &mut info,
-                        &entry.replica.owner,
-                        &entry.replica.segment_name,
-                    );
-                    (segment, info)
+                let open_segment = self.replica_transport_open_segment(&entry.replica)?;
+                let (segment, mut info) =
+                    self.open_segment_with_info(transport, open_segment.as_str())?;
+                owners_by_target.insert(segment, &entry.replica.owner);
+                StoreState::augment_segment_info_from_metadata(
+                    &mut info,
+                    open_segment.metadata().map(Arc::as_ref),
+                );
+                let fallback_chunks;
+                let chunks: &[SegmentTargetChunk] = match open_segment.metadata().map(Arc::as_ref) {
+                    Some(metadata) => &metadata.target_chunks,
+                    None => {
+                        fallback_chunks = self.replica_target_chunks(&entry.replica)?;
+                        &fallback_chunks
+                    }
                 };
-                let chunks = self.replica_target_chunks(&entry.replica)?;
                 let target_offset =
-                    Self::replica_storage_target_offset(&info, &chunks, &entry.replica)?;
+                    Self::replica_storage_target_offset(&info, chunks, &entry.replica)?;
                 for run in &runs_per_request[index] {
                     remote_requests.extend(Self::target_buffer_transfer_requests(
                         Opcode::Read,
@@ -3034,7 +3037,10 @@ impl StoreClient {
 
             let mut segment_metadata: BTreeMap<
                 SegmentName,
-                (SegmentInfo, Vec<SegmentTargetChunk>),
+                (
+                    Arc<SegmentInfo>,
+                    Arc<super::state_core::SegmentTransportMetadata>,
+                ),
             > = BTreeMap::new();
             let mut cache_miss_segments: Vec<SegmentName> = Vec::new();
 
@@ -3050,13 +3056,14 @@ impl StoreClient {
                     continue;
                 }
                 let info = state.cached_segment_info(open_segment_name);
-                let chunks = state.cached_segment_target_chunks(
+                let metadata = state.cached_segment_target_metadata(
                     &entry.replica.owner,
                     &entry.replica.segment_name,
                 );
-                match (info, chunks) {
-                    (Some(info), Some(chunks)) => {
-                        segment_metadata.insert(entry.replica.segment_name.clone(), (info, chunks));
+                match (info, metadata) {
+                    (Some(info), Some(metadata)) => {
+                        segment_metadata
+                            .insert(entry.replica.segment_name.clone(), (info, metadata));
                     }
                     _ => {
                         cache_miss_segments.push(entry.replica.segment_name.clone());
@@ -3075,9 +3082,12 @@ impl StoreClient {
                 if !*local {
                     continue;
                 }
-                if let Some((info, chunks)) = segment_metadata.get(&entry.replica.segment_name) {
-                    let target_offset =
-                        Self::replica_storage_target_offset(info, chunks, &entry.replica)?;
+                if let Some((info, metadata)) = segment_metadata.get(&entry.replica.segment_name) {
+                    let target_offset = Self::replica_storage_target_offset(
+                        info,
+                        &metadata.target_chunks,
+                        &entry.replica,
+                    )?;
                     let instructions = memory.prepare_storage_copy_instructions(
                         &entry.replica.segment_name,
                         info,
@@ -3101,7 +3111,7 @@ impl StoreClient {
 
         // Phase 2: handle cache misses — fall back to multi-lock path (rare in steady state).
         if !cache_miss_segments.is_empty() {
-            let mut miss_segment_infos: BTreeMap<SegmentName, SegmentInfo> = BTreeMap::new();
+            let mut miss_segment_infos: BTreeMap<SegmentName, Arc<SegmentInfo>> = BTreeMap::new();
             let mut miss_target_chunks: BTreeMap<SegmentName, Vec<SegmentTargetChunk>> =
                 BTreeMap::new();
 
@@ -3114,10 +3124,7 @@ impl StoreClient {
                 }
                 let open_segment_name =
                     self.local_transport_open_segment_name(&entry.replica.segment_name);
-                let (_, info) = {
-                    let mut state = self.state.lock();
-                    state.open_segment_with_info(transport, &open_segment_name)?
-                };
+                let (_, info) = self.open_segment_with_info(transport, &open_segment_name)?;
                 miss_segment_infos.insert(entry.replica.segment_name.clone(), info);
                 miss_target_chunks.insert(
                     entry.replica.segment_name.clone(),
@@ -4288,10 +4295,11 @@ impl StoreClient {
             return;
         }
         let mut failed_segments_by_runtime = BTreeMap::<ClientRuntimeId, BTreeSet<String>>::new();
-        {
+        let removed_handles = {
             let mut state = self.state.lock();
+            let mut handles = Vec::new();
             for entry in entries {
-                state.invalidate_remote_segment(&entry.replica.segment_name.0);
+                handles.extend(state.invalidate_remote_segment(&entry.replica.segment_name.0));
                 if entry.replica.owner != self.lease.runtime {
                     failed_segments_by_runtime
                         .entry(entry.replica.owner.clone())
@@ -4299,21 +4307,25 @@ impl StoreClient {
                         .insert(entry.replica.segment_name.0.clone());
                 }
             }
+            handles
+        };
+        let transport = self.transport().ok();
+        if let Some(transport) = transport.as_ref() {
+            StoreState::close_segment_handles(*transport, removed_handles);
         }
         if mark_runtime_suspect {
-            let transport = self.transport().ok();
             for (runtime, segments) in failed_segments_by_runtime {
                 let should_mark = transport.as_ref().is_none_or(|transport| {
                     segments.iter().all(|segment_name| {
-                        let open_segment_name = self
-                            .remote_transport_open_segment_name(
+                        let open_segment = self
+                            .remote_transport_open_segment(
                                 &runtime,
                                 &SegmentName::new(segment_name.clone()),
                             )
-                            .unwrap_or_else(|_| segment_name.clone());
-                        let mut state = self.state.lock();
-                        state
-                            .open_segment_with_info(*transport, &open_segment_name)
+                            .unwrap_or_else(|_| {
+                                super::state_core::RemoteOpenSegment::Fallback(segment_name.clone())
+                            });
+                        self.open_segment_with_info(*transport, open_segment.as_str())
                             .is_err()
                     })
                 });
@@ -4599,10 +4611,10 @@ impl StoreClient {
     fn replica_target_chunks(&self, replica: &ReplicaRoute) -> Result<Vec<SegmentTargetChunk>> {
         {
             let state = self.state.lock();
-            if let Some(target_chunks) =
-                state.cached_segment_target_chunks(&replica.owner, &replica.segment_name)
+            if let Some(metadata) =
+                state.cached_segment_target_metadata(&replica.owner, &replica.segment_name)
             {
-                return Ok(target_chunks);
+                return Ok(metadata.target_chunks.clone());
             }
         }
 
@@ -4802,31 +4814,26 @@ impl StoreClient {
                 let mut batch = Vec::with_capacity(remote_indices.len());
                 for (position, index) in remote_indices.iter().enumerate() {
                     let entry = &resolved[*index];
-                    let open_segment_name = self
-                        .replica_transport_open_segment_name(&entry.replica)
+                    let open_segment = self
+                        .replica_transport_open_segment(&entry.replica)
                         .map_err(|error| {
                             (
                                 error.clone(),
                                 Self::remote_read_failure_marks_runtime_suspect(&error),
                             )
                         })?;
-                    let (segment, info) = {
-                        let mut state = self.state.lock();
-                        let (segment, mut info) = state
-                            .open_segment_with_info(transport, &open_segment_name)
-                            .map_err(|error| {
-                                (
-                                    error.clone(),
-                                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                                )
-                            })?;
-                        state.augment_segment_info_from_target_metadata(
-                            &mut info,
-                            &entry.replica.owner,
-                            &entry.replica.segment_name,
-                        );
-                        (segment, info)
-                    };
+                    let (segment, mut info) = self
+                        .open_segment_with_info(transport, open_segment.as_str())
+                        .map_err(|error| {
+                            (
+                                error.clone(),
+                                Self::remote_read_failure_marks_runtime_suspect(&error),
+                            )
+                        })?;
+                    StoreState::augment_segment_info_from_metadata(
+                        &mut info,
+                        open_segment.metadata().map(Arc::as_ref),
+                    );
                     let target_offset = Self::replica_storage_target_offset(
                         &info,
                         &target_chunks[position],
@@ -4978,31 +4985,26 @@ impl StoreClient {
                 let mut batch = Vec::with_capacity(remote_indices.len());
                 for (position, index) in remote_indices.iter().enumerate() {
                     let entry = &resolved[*index];
-                    let open_segment_name = self
-                        .replica_transport_open_segment_name(&entry.replica)
+                    let open_segment = self
+                        .replica_transport_open_segment(&entry.replica)
                         .map_err(|error| {
                             (
                                 error.clone(),
                                 Self::remote_read_failure_marks_runtime_suspect(&error),
                             )
                         })?;
-                    let (segment, info) = {
-                        let mut state = self.state.lock();
-                        let (segment, mut info) = state
-                            .open_segment_with_info(transport, &open_segment_name)
-                            .map_err(|error| {
-                                (
-                                    error.clone(),
-                                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                                )
-                            })?;
-                        state.augment_segment_info_from_target_metadata(
-                            &mut info,
-                            &entry.replica.owner,
-                            &entry.replica.segment_name,
-                        );
-                        (segment, info)
-                    };
+                    let (segment, mut info) = self
+                        .open_segment_with_info(transport, open_segment.as_str())
+                        .map_err(|error| {
+                            (
+                                error.clone(),
+                                Self::remote_read_failure_marks_runtime_suspect(&error),
+                            )
+                        })?;
+                    StoreState::augment_segment_info_from_metadata(
+                        &mut info,
+                        open_segment.metadata().map(Arc::as_ref),
+                    );
                     let target_offset = Self::replica_storage_target_offset(
                         &info,
                         &target_chunks[position],
@@ -5150,27 +5152,25 @@ impl StoreClient {
                                 Self::remote_read_failure_marks_runtime_suspect(&error),
                             )
                         })?;
-                let open_segment_name = self
-                    .replica_transport_open_segment_name(&resolved.replica)
+                let open_segment = self
+                    .replica_transport_open_segment(&resolved.replica)
                     .map_err(|error| {
                         (
                             error.clone(),
                             Self::remote_read_failure_marks_runtime_suspect(&error),
                         )
                     })?;
-                let mut state = self.state.lock();
-                let (segment, mut info) = state
-                    .open_segment_with_info(transport, &open_segment_name)
+                let (segment, mut info) = self
+                    .open_segment_with_info(transport, open_segment.as_str())
                     .map_err(|error| {
                         (
                             error.clone(),
                             Self::remote_read_failure_marks_runtime_suspect(&error),
                         )
                     })?;
-                state.augment_segment_info_from_target_metadata(
+                StoreState::augment_segment_info_from_metadata(
                     &mut info,
-                    &resolved.replica.owner,
-                    &resolved.replica.segment_name,
+                    open_segment.metadata().map(Arc::as_ref),
                 );
                 let target_offset =
                     Self::replica_storage_target_offset(&info, &target_chunks, &resolved.replica)
@@ -5377,10 +5377,7 @@ impl StoreClient {
             return Ok(false);
         }
         let open_segment_name = self.local_transport_open_segment_name(&replica.segment_name);
-        let (_, target_info) = {
-            let mut state = self.state.lock();
-            state.open_segment_with_info(transport, &open_segment_name)?
-        };
+        let (_, target_info) = self.open_segment_with_info(transport, &open_segment_name)?;
         let target_chunks = self.replica_target_chunks(replica)?;
         {
             let state = self.state.lock();
@@ -5432,10 +5429,7 @@ impl StoreClient {
             return Ok(false);
         }
         let open_segment_name = self.local_transport_open_segment_name(&replica.segment_name);
-        let (_, target_info) = {
-            let mut state = self.state.lock();
-            state.open_segment_with_info(transport, &open_segment_name)?
-        };
+        let (_, target_info) = self.open_segment_with_info(transport, &open_segment_name)?;
         let target_chunks = self.replica_target_chunks(replica)?;
         let base_target_offset =
             Self::replica_storage_target_offset(&target_info, &target_chunks, replica)?;
@@ -5477,11 +5471,8 @@ impl StoreClient {
             }
         }
         let target_chunks = self.replica_target_chunks(&resolved.replica)?;
-        let open_segment_name = self.replica_transport_open_segment_name(&resolved.replica)?;
-        let (segment, info) = {
-            let mut state = self.state.lock();
-            state.open_segment_with_info(transport, &open_segment_name)?
-        };
+        let open_segment = self.replica_transport_open_segment(&resolved.replica)?;
+        let (segment, info) = self.open_segment_with_info(transport, open_segment.as_str())?;
         let base_target_offset =
             Self::replica_storage_target_offset(&info, &target_chunks, &resolved.replica)?;
         let range_target_offset = base_target_offset

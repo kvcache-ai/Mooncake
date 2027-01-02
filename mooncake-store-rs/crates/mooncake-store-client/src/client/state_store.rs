@@ -24,6 +24,7 @@ use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info, trace, warn};
 
@@ -139,6 +140,7 @@ impl StoreState {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn open_segment(
         &mut self,
         transport: &dyn StoreTransport,
@@ -147,29 +149,38 @@ impl StoreState {
         if let Some(handle) = self.remote_segments.get(segment_name) {
             return Ok(*handle);
         }
-        self.preload_remote_segment_descriptor(transport, segment_name)?;
+        if let Some(metadata) = self.segment_open_metadata.get(segment_name) {
+            if let Some(descriptor) = metadata.transport_segment_descriptor.as_deref() {
+                transport.cache_remote_segment_descriptor(segment_name, descriptor)?;
+            }
+        }
         let handle = transport.open_segment(segment_name)?;
         self.remote_segments
             .insert(segment_name.to_string(), handle);
         Ok(handle)
     }
 
-    fn preload_remote_segment_descriptor(
-        &self,
-        transport: &dyn StoreTransport,
-        segment_name: &str,
-    ) -> Result<()> {
-        if let Some(metadata) = self.segment_open_metadata.get(segment_name) {
-            if let Some(descriptor) = metadata.transport_segment_descriptor.as_deref() {
-                transport.cache_remote_segment_descriptor(segment_name, descriptor)?;
-            }
-        }
-        Ok(())
+    pub(super) fn remote_segment_epoch(&self) -> u64 {
+        self.invalidation_epoch
     }
 
-    pub(super) fn invalidate_remote_segment(&mut self, segment_name: &str) {
+    fn bump_invalidation_epoch(&mut self) {
+        self.invalidation_epoch = self.invalidation_epoch.saturating_add(1);
+    }
+
+    pub(super) fn close_segment_handles(transport: &dyn StoreTransport, handles: Vec<u64>) {
+        for handle in handles {
+            let _ = transport.close_segment(handle);
+        }
+    }
+
+    pub(super) fn invalidate_remote_segment(&mut self, segment_name: &str) -> Vec<u64> {
         let mut open_names = vec![segment_name.to_string()];
-        for ((_, cached_segment), metadata) in &self.segment_target_metadata {
+        for (cached_segment, metadata) in self
+            .segment_target_metadata
+            .values()
+            .flat_map(|segments| segments.iter())
+        {
             if cached_segment.0 == segment_name {
                 if let Some(endpoint) = metadata.transport_endpoint.as_deref() {
                     let endpoint = endpoint.trim();
@@ -179,50 +190,35 @@ impl StoreState {
                 }
             }
         }
-        for open_name in open_names {
-            self.remote_segments.remove(&open_name);
-            self.remote_segment_infos.remove(&open_name);
-            self.segment_open_metadata.remove(&open_name);
+        let mut removed_handles = Vec::new();
+        for open_name in &open_names {
+            if let Some(handle) = self.remote_segments.remove(open_name) {
+                removed_handles.push(handle);
+            }
+            self.remote_segment_infos.remove(open_name);
+            self.segment_open_metadata.remove(open_name);
         }
-        self.segment_target_metadata
-            .retain(|(_, segment), _| segment.0 != segment_name);
+        self.segment_target_metadata.retain(|_, segments| {
+            segments.retain(|segment, _| segment.0 != segment_name);
+            !segments.is_empty()
+        });
+        self.bump_invalidation_epoch();
+        removed_handles
     }
 
-    fn reopen_segment(
-        &mut self,
-        transport: &dyn StoreTransport,
-        segment_name: &str,
-    ) -> Result<u64> {
-        self.remote_segment_infos.remove(segment_name);
-        self.segment_target_metadata
-            .retain(|(_, segment), _| segment.0 != segment_name);
-        if let Some(handle) = self.remote_segments.remove(segment_name) {
-            let _ = transport.close_segment(handle);
-        }
-        self.open_segment(transport, segment_name)
-    }
-
-    pub(super) fn cached_segment_info(&self, segment_name: &str) -> Option<SegmentInfo> {
-        self.remote_segment_infos.get(segment_name).cloned()
+    pub(super) fn cached_segment_info(&self, segment_name: &str) -> Option<Arc<SegmentInfo>> {
+        self.remote_segment_infos.get(segment_name).map(Arc::clone)
     }
 
     pub(super) fn cached_segment_target_metadata(
         &self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
-    ) -> Option<SegmentTransportMetadata> {
+    ) -> Option<Arc<SegmentTransportMetadata>> {
         self.segment_target_metadata
-            .get(&(owner.clone(), segment_name.clone()))
-            .cloned()
-    }
-
-    pub(super) fn cached_segment_target_chunks(
-        &self,
-        owner: &ClientRuntimeId,
-        segment_name: &SegmentName,
-    ) -> Option<Vec<SegmentTargetChunk>> {
-        self.cached_segment_target_metadata(owner, segment_name)
-            .map(|metadata| metadata.target_chunks)
+            .get(owner)
+            .and_then(|segments| segments.get(segment_name))
+            .map(Arc::clone)
     }
 
     pub(super) fn cache_segment_target_metadata(
@@ -232,23 +228,47 @@ impl StoreState {
         target_chunks: &[SegmentTargetChunk],
         transport_endpoint: Option<String>,
         transport_segment_descriptor: Option<String>,
-    ) {
-        let key = (owner.clone(), segment_name.clone());
-        if let Some(previous) = self.segment_target_metadata.remove(&key) {
-            for open_name in Self::segment_open_names(segment_name, &previous) {
-                self.segment_open_metadata.remove(&open_name);
+    ) -> Arc<SegmentTransportMetadata> {
+        if let Some(existing) = self
+            .segment_target_metadata
+            .get(owner)
+            .and_then(|segments| segments.get(segment_name))
+        {
+            if existing.target_chunks.as_slice() == target_chunks
+                && existing.transport_endpoint == transport_endpoint
+                && existing.transport_segment_descriptor == transport_segment_descriptor
+            {
+                return Arc::clone(existing);
             }
         }
-        let metadata = SegmentTransportMetadata {
+        let metadata = Arc::new(SegmentTransportMetadata {
             target_chunks: target_chunks.to_vec(),
             transport_endpoint,
             transport_segment_descriptor,
-        };
-        for open_name in Self::segment_open_names(segment_name, &metadata) {
-            self.segment_open_metadata
-                .insert(open_name, metadata.clone());
+        });
+        let new_open_names = Self::segment_open_names(segment_name, &metadata);
+        let previous = self
+            .segment_target_metadata
+            .get_mut(owner)
+            .and_then(|segments| segments.remove(segment_name));
+        if let Some(previous) = previous {
+            let prev_open_names = Self::segment_open_names(segment_name, &previous);
+            for open_name in &prev_open_names {
+                if !new_open_names.contains(open_name) {
+                    self.segment_open_metadata.remove(open_name);
+                }
+            }
+            self.bump_invalidation_epoch();
         }
-        self.segment_target_metadata.insert(key, metadata);
+        for open_name in new_open_names {
+            self.segment_open_metadata
+                .insert(open_name, Arc::clone(&metadata));
+        }
+        self.segment_target_metadata
+            .entry(owner.clone())
+            .or_default()
+            .insert(segment_name.clone(), Arc::clone(&metadata));
+        metadata
     }
 
     fn segment_open_names(
@@ -266,36 +286,125 @@ impl StoreState {
     }
 
     pub(super) fn open_segment_with_info(
-        &mut self,
+        state: &Mutex<StoreState>,
         transport: &dyn StoreTransport,
         segment_name: &str,
-    ) -> Result<(u64, SegmentInfo)> {
-        if let (Some(handle), Some(info)) = (
-            self.remote_segments.get(segment_name),
-            self.remote_segment_infos.get(segment_name),
-        ) {
-            return Ok((*handle, info.clone()));
-        }
+    ) -> Result<(u64, Arc<SegmentInfo>)> {
         let mut refreshed = false;
         loop {
-            let handle = if refreshed {
-                self.reopen_segment(transport, segment_name)?
-            } else {
-                self.open_segment(transport, segment_name)?
-            };
-            match transport.get_segment_info(handle) {
-                Ok(info) => {
-                    self.remote_segment_infos
-                        .insert(segment_name.to_string(), info.clone());
-                    return Ok((handle, info));
+            let (cached_handle, descriptor, epoch) = {
+                let guard = state.lock();
+                if let (Some(&handle), Some(info)) = (
+                    guard.remote_segments.get(segment_name),
+                    guard.remote_segment_infos.get(segment_name),
+                ) {
+                    return Ok((handle, Arc::clone(info)));
                 }
+                let handle = guard.remote_segments.get(segment_name).copied();
+                let descriptor = guard
+                    .segment_open_metadata
+                    .get(segment_name)
+                    .and_then(|metadata| metadata.transport_segment_descriptor.clone());
+                let epoch = guard.remote_segment_epoch();
+                (handle, descriptor, epoch)
+            };
+
+            if let Some(handle) = cached_handle {
+                match transport.get_segment_info(handle) {
+                    Ok(info) => {
+                        let info = Arc::new(info);
+                        let mut guard = state.lock();
+                        if guard.remote_segments.get(segment_name).copied() == Some(handle)
+                            && guard.remote_segment_epoch() == epoch
+                        {
+                            let shared = guard
+                                .remote_segment_infos
+                                .entry(segment_name.to_string())
+                                .or_insert_with(|| Arc::clone(&info))
+                                .clone();
+                            return Ok((handle, shared));
+                        }
+                        if guard.remote_segment_epoch() == epoch {
+                            if let (Some(&current_handle), Some(current_info)) = (
+                                guard.remote_segments.get(segment_name),
+                                guard.remote_segment_infos.get(segment_name),
+                            ) {
+                                return Ok((current_handle, Arc::clone(current_info)));
+                            }
+                        }
+                        continue;
+                    }
+                    Err(error) if remote_segment_cache_refreshable(&error) => {
+                        let stale_handle = {
+                            let mut guard = state.lock();
+                            if guard.remote_segments.get(segment_name).copied() == Some(handle) {
+                                guard.remote_segments.remove(segment_name);
+                                guard.remote_segment_infos.remove(segment_name);
+                                guard.bump_invalidation_epoch();
+                                Some(handle)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(stale_handle) = stale_handle {
+                            let _ = transport.close_segment(stale_handle);
+                        }
+                        refreshed = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+
+            if let Some(descriptor) = descriptor.as_deref() {
+                transport.cache_remote_segment_descriptor(segment_name, descriptor)?;
+            }
+            let handle = transport.open_segment(segment_name)?;
+            let info = match transport.get_segment_info(handle) {
+                Ok(info) => Arc::new(info),
                 Err(error) if !refreshed && remote_segment_cache_refreshable(&error) => {
-                    self.remote_segments.remove(segment_name);
-                    self.remote_segment_infos.remove(segment_name);
                     let _ = transport.close_segment(handle);
                     refreshed = true;
+                    continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    let _ = transport.close_segment(handle);
+                    return Err(error);
+                }
+            };
+
+            let mut handles_to_close = Vec::new();
+            let resolved = {
+                let mut guard = state.lock();
+                if guard.remote_segment_epoch() != epoch {
+                    handles_to_close.push(handle);
+                    None
+                } else if let (Some(&existing_handle), Some(existing_info)) = (
+                    guard.remote_segments.get(segment_name),
+                    guard.remote_segment_infos.get(segment_name),
+                ) {
+                    if existing_handle != handle {
+                        handles_to_close.push(handle);
+                    }
+                    Some((existing_handle, Arc::clone(existing_info)))
+                } else {
+                    if let Some(previous_handle) = guard
+                        .remote_segments
+                        .insert(segment_name.to_string(), handle)
+                    {
+                        if previous_handle != handle {
+                            handles_to_close.push(previous_handle);
+                        }
+                    }
+                    guard
+                        .remote_segment_infos
+                        .insert(segment_name.to_string(), Arc::clone(&info));
+                    Some((handle, info))
+                }
+            };
+            Self::close_segment_handles(transport, handles_to_close);
+            if let Some(resolved) = resolved {
+                return Ok(resolved);
             }
         }
     }
