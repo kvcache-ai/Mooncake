@@ -722,7 +722,7 @@ class Workers {
     std::string rail_topo_json_;
     // Separate from worker-owned dynamic rail state. Submitters only query
     // static compatibility, refreshing pinned snapshots under the write lock.
-    std::shared_mutex allocation_rails_mutex_;
+    alignas(64) std::shared_mutex allocation_rails_mutex_;
     std::unordered_map<std::string, std::unique_ptr<RailMonitor>>
         allocation_rails_;
     // MC_ENABLE_DEST_DEVICE_AFFINITY: pin the remote NIC to the same name.
