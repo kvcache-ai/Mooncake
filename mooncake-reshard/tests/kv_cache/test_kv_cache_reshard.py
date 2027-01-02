@@ -454,6 +454,36 @@ def test_arbitrary_dp_pp_tp_topologies_select_one_source_replica() -> None:
         )
 
 
+def test_source_rank_lookup_scales_with_writers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layers = (tuple(range(8)),)
+    source = _placement("source", layers, 2, dp_size=2)
+    target = _placement("target", layers, 1)
+    plan = _plan(source, target, "target-p0-t0", source_dp_rank=1)
+    calls: list[ParticipantId] = []
+    original = KVCachePlacementManifest.part
+
+    def count_lookup(
+        manifest: KVCachePlacementManifest, participant_id: ParticipantId
+    ) -> KVCachePlacementPart:
+        if manifest is source:
+            calls.append(participant_id)
+        return original(manifest, participant_id)
+
+    monkeypatch.setattr(KVCachePlacementManifest, "part", count_lookup)
+    assert plan.source_dp_rank == 1
+    assert sorted(calls) == list(plan.source_participant_ids)
+
+    calls.clear()
+    writer = plan.source_participant_ids[0]
+    subplan = plan.for_source(writer)
+    assert subplan.source_dp_rank == 1
+    assert subplan.expected_writer_ids == plan.expected_writer_ids
+    assert set(calls) == {writer}
+    assert len(calls) < len(subplan.edges)
+
+
 def test_role_agnostic_placement_assembly_supports_multiple_dp_replicas() -> None:
     placement = _placement("server-a", ((0,), (1,)), 2, dp_size=3)
     assembled = assemble_kv_cache_placement(
