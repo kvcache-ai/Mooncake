@@ -3554,9 +3554,11 @@ SelectionResult TransferEngineImpl::resolveRoute(const Request& req,
 
 std::shared_ptr<const StagedRoute> TransferEngineImpl::hopRoute(
     const SelectionResult& route, const Request& request) {
-    // Staging that findStagingPolicy adds after selection, rather than
-    // staging planned with the route, leaves each hop to route by itself.
-    if (route.staging_params.empty()) return nullptr;
+    // Late staging can select a faster transport between host buffers.
+    // A fresh chunk request would lose an explicit hint or named policy.
+    if (route.staging_params.empty() && request.transport_hint == UNSPEC &&
+        !request.policy_name)
+        return nullptr;
     auto hop = route;
     hop.staging_params.clear();
     return std::make_shared<const StagedRoute>(
