@@ -887,10 +887,13 @@ for example after the caller removes an object. Normal high-watermark
 eviction still applies.
 
 The field uses version 8 of the compatible RPC extensions.
-Use it with memory-only put requests. Single and batch upserts return
-`NOT_SUPPORTED` when `allowed_memory_segments` is set. So does
-`batch_piece_put`, including when joining an existing write. NoF, DFS,
-shared NVMe KV, and the dummy-client proxy do not support this option.
+Use it with memory-only put requests. NoF, DFS and shared NVMe KV replicas
+do not support this option. A KVCS client automatically adds a DFS replica
+even when the caller leaves `dfs_replica_num` at zero, so it returns
+`NOT_SUPPORTED` for puts with an allowlist. The dummy-client proxy also
+returns `NOT_SUPPORTED` before sending the request.
+Single and batch upserts and `batch_piece_put` return `NOT_SUPPORTED` when
+`allowed_memory_segments` is set, including when joining an existing piece write.
 A master without strict-placement RPC support returns an RPC error instead
 of silently placing the key elsewhere.
 

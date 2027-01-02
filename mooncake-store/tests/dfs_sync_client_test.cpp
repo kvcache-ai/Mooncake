@@ -21,6 +21,7 @@
 #include "../src/config/client_object_checksum_config.h"
 #include "storage/distributed/shard_allocator.h"
 #include "storage/distributed/distributed_storage_backend.h"
+#include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #include "test_server_helpers.h"
 #include "common/client_buffer_allocation.h"
@@ -51,6 +52,8 @@ class FailingPosixFsAdapter : public PosixFsAdapter {
 
 class DfsSyncClientTest : public ::testing::Test {
    protected:
+    static constexpr char kProviderName[] = "127.0.0.1:18102";
+
     void SetUp() override {
         root_ = (std::filesystem::temp_directory_path() /
                  ("dfs_sync_client_" + std::to_string(::getpid()) + "_" +
@@ -70,7 +73,7 @@ class DfsSyncClientTest : public ::testing::Test {
 
         ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
         writer_ = CreateClient("127.0.0.1:18101");
-        provider_ = CreateClient("127.0.0.1:18102");
+        provider_ = CreateClient(kProviderName);
         ASSERT_NE(writer_, nullptr);
         ASSERT_NE(provider_, nullptr);
 
@@ -237,6 +240,47 @@ class DfsSyncClientTest : public ::testing::Test {
     std::chrono::steady_clock::time_point last_read_lease_deadline_{};
     std::vector<std::pair<std::string, std::optional<std::string>>> saved_env_;
 };
+
+TEST_F(DfsSyncClientTest, KvcsRejectsStrictPutsBeforeAddingDfsReplica) {
+    auto client = CreateClient("127.0.0.1:18103");
+    ASSERT_NE(client, nullptr);
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = root_;
+    DistributedStorageConfig distributed_config;
+    distributed_config.fsdir = root_;
+    distributed_config.fs_adapter_type = kKvcsLowLevelAdapterName;
+    // Strict puts must fail before the adapter needs a live KVCS connection.
+    auto backend = std::make_shared<DistributedStorageBackend>(
+        file_config, distributed_config, nullptr,
+        std::make_unique<KvcsObjectStorageAdapter>());
+    ASSERT_TRUE(backend->UsesKvcs());
+    client->SetDfsStorageBackend(backend);
+
+    ReplicateConfig config;
+    config.allowed_memory_segments = std::vector<std::string>{kProviderName};
+    const std::vector<std::string> keys{"kvcs_0", "kvcs_1"};
+    std::vector<std::string> values{"a", "b"};
+    auto slices = MakeSlices(values);
+    ASSERT_TRUE(writer_->Put("control", slices[0], config).has_value());
+
+    auto put = client->Put(keys[0], slices[0], config);
+    ASSERT_FALSE(put.has_value());
+    EXPECT_EQ(put.error(), ErrorCode::NOT_SUPPORTED);
+
+    auto expect_unsupported = [&](const auto& results) {
+        ASSERT_EQ(results.size(), keys.size());
+        for (const auto& result : results) {
+            ASSERT_FALSE(result.has_value());
+            EXPECT_EQ(result.error(), ErrorCode::NOT_SUPPORTED);
+        }
+    };
+    expect_unsupported(client->BatchPut(keys, slices, config));
+    expect_unsupported(client->StartBatchPutForSizes(keys, {1, 1}, config));
+    for (const auto& key : keys) {
+        ExpectNotFound(key);
+    }
+}
 
 TEST_F(DfsSyncClientTest, PutAndUpsertReturnAfterDfsWrite) {
     const std::string key = "sync_put_upsert";

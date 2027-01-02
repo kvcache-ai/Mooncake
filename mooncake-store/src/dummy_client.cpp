@@ -195,7 +195,7 @@ static bool RequiresStrictPlacement(const Arg& arg) {
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
     if ((RequiresStrictPlacement(args) || ...)) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok()) {
@@ -238,7 +238,7 @@ template <auto ServiceMethod, typename ResultType, typename... Args>
 std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
     size_t input_size, Args&&... args) {
     if ((RequiresStrictPlacement(args) || ...)) {
-        return {input_size, tl::make_unexpected(ErrorCode::INVALID_PARAMS)};
+        return {input_size, tl::make_unexpected(ErrorCode::NOT_SUPPORTED)};
     }
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok()) {

@@ -422,6 +422,13 @@ bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
                config.shared_nvme_kv_replica_num;
 }
 
+bool IsStrictKvcsPut(
+    const ReplicateConfig& config,
+    const std::shared_ptr<DistributedStorageBackend>& backend) {
+    // AttachHostId adds a DFS replica for KVCS, even for memory-only puts.
+    return config.allowed_memory_segments && backend && backend->UsesKvcs();
+}
+
 std::optional<ErrorCode> ValidatePreferSameNodeWriteConfig(
     const ReplicateConfig& config) {
     if (config.nof_replica_num > 0 || config.shared_nvme_kv_replica_num > 0) {
@@ -2421,6 +2428,9 @@ tl::expected<void, ErrorCode> Client::Put(
     const ObjectKey& key, std::vector<Slice>& slices,
     const ReplicateConfig& config, const WriteBufferStager& prepare_memory,
     bool require_direct) {
+    if (IsStrictKvcsPut(config, dfs_storage_backend_)) {
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
     if (require_direct &&
         (object_checksum_enabled_ || !HasClassicTransport("rdma"))) {
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
@@ -4209,6 +4219,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
+    if (IsStrictKvcsPut(config, dfs_storage_backend_)) {
+        return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+    }
     ReplicateConfig client_cfg = AttachHostId(config);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -4362,6 +4375,11 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
     if (keys.size() != object_sizes.size()) {
         LOG(ERROR) << "StartBatchPutForSizes size mismatch: keys="
                    << keys.size() << ", sizes=" << object_sizes.size();
+        return results;
+    }
+    if (IsStrictKvcsPut(config, dfs_storage_backend_)) {
+        std::fill(results.begin(), results.end(),
+                  tl::unexpected(ErrorCode::NOT_SUPPORTED));
         return results;
     }
 

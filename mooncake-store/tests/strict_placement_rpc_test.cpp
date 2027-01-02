@@ -422,12 +422,13 @@ TEST(StrictPlacementProxy, RejectsBeforeContactingAnUnversionedProxy) {
     DummyClient proxy;
     ReplicateConfig config;
     config.allowed_memory_segments = std::vector<std::string>{"home"};
-    EXPECT_EQ(proxy.put("key", "value", config),
-              toInt(ErrorCode::INVALID_PARAMS));
+    const int unsupported = toInt(ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(proxy.put("key", "value", config), unsupported);
+    EXPECT_EQ(proxy.upsert("key", "value", config), unsupported);
     std::vector<CudaIpcWriteRequest> requests(2);
-    EXPECT_EQ(
-        proxy.batch_put_from_cuda_ipc(requests, config),
-        std::vector<int>(requests.size(), toInt(ErrorCode::INVALID_PARAMS)));
+    const std::vector<int> expected(requests.size(), unsupported);
+    EXPECT_EQ(proxy.batch_put_from_cuda_ipc(requests, config), expected);
+    EXPECT_EQ(proxy.batch_upsert_from_cuda_ipc(requests, config), expected);
 }
 
 }  // namespace
