@@ -92,8 +92,9 @@ class KVCacheLogicalTransferPlan:
             for edge in self.edges
         ):
             raise ValueError("logical plan contains a different target participant")
-        edge_writer_ids = tuple(
-            sorted({edge.source_participant_id for edge in self.edges})
+        # Keep the first unknown writer in edge order when validating the plan.
+        edge_writer_ids = dict.fromkeys(
+            edge.source_participant_id for edge in self.edges
         )
         expected = tuple(sorted(self.expected_writer_ids or edge_writer_ids))
         if not set(edge_writer_ids).issubset(expected):
@@ -101,8 +102,8 @@ class KVCacheLogicalTransferPlan:
         object.__setattr__(self, "expected_writer_ids", expected)
 
         source_dp_ranks = {
-            self.source_placement.part(edge.source_participant_id).rank.dp
-            for edge in self.edges
+            self.source_placement.part(writer_id).rank.dp
+            for writer_id in edge_writer_ids
         }
         if len(source_dp_ranks) != 1:
             raise ValueError(
@@ -139,8 +140,8 @@ class KVCacheLogicalTransferPlan:
     @property
     def source_dp_rank(self) -> int:
         source_dp_ranks = {
-            self.source_placement.part(edge.source_participant_id).rank.dp
-            for edge in self.edges
+            self.source_placement.part(writer_id).rank.dp
+            for writer_id in self.source_participant_ids
         }
         if len(source_dp_ranks) != 1:
             raise ValueError("logical transfer plan source DP replica is ambiguous")
