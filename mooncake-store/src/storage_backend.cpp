@@ -4064,6 +4064,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
                                 NotifyDiskError(err, op, disk_index);
                             });
         if (!result) {
+            // A write error may have fenced the disk synchronously; leave its
+            // files alone so the destructor does not unlink on a dead disk.
+            if (IsDiskFenced(disk_index)) file->SetDeleteOnWriteFail(false);
             CleanupOrphanedBucket(bucket_id, disk_index);
             return tl::make_unexpected(result.error());
         }
@@ -4147,6 +4150,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         }
         if (!write_result) {
             NotifyDiskError(write_errno, "pwritev", disk_index);
+            if (IsDiskFenced(disk_index)) file->SetDeleteOnWriteFail(false);
             LOG(ERROR) << "vector_write failed for: " << bucket_id
                        << ", error: " << write_result.error()
                        << ErrnoSuffix(write_errno);
@@ -4243,6 +4247,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
             uring_file->write_aligned(write_buffer, aligned_size, 0);
         if (!write_result) {
             NotifyDiskError(uring_file->sys_errno(), "write", disk_index);
+            if (IsDiskFenced(disk_index)) file->SetDeleteOnWriteFail(false);
             LOG(ERROR) << "write_aligned failed for: " << bucket_id
                        << ", error: " << write_result.error()
                        << ErrnoSuffix(uring_file->sys_errno());
@@ -4261,6 +4266,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         auto write_result = file->vector_write(iovs.data(), iovs.size(), 0);
         if (!write_result) {
             NotifyDiskError(file->sys_errno(), "pwritev", disk_index);
+            if (IsDiskFenced(disk_index)) file->SetDeleteOnWriteFail(false);
             LOG(ERROR) << "vector_write failed for: " << bucket_id
                        << ", error: " << write_result.error()
                        << ErrnoSuffix(file->sys_errno());
@@ -4289,6 +4295,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     }
     if (!sync_result) {
         NotifyDiskError(file->sys_errno(), "fdatasync", disk_index);
+        if (IsDiskFenced(disk_index)) file->SetDeleteOnWriteFail(false);
         LOG(ERROR) << "datasync failed for bucket: " << bucket_id;
         CleanupOrphanedBucket(bucket_id, disk_index);
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -5618,6 +5625,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::StoreBucketMetadata(
     auto write_result = file->write(serialized_meta, serialized_meta.size());
     if (!write_result) {
         NotifyDiskError(file->sys_errno(), "write", disk_index);
+        if (IsDiskFenced(disk_index)) file->SetDeleteOnWriteFail(false);
         LOG(ERROR) << "Write failed for: " << meta_path
                    << ", error: " << write_result.error();
         return tl::make_unexpected(write_result.error());
