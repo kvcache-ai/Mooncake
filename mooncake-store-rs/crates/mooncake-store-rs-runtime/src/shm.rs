@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 
 use mooncake_store_core::{HugePageConfig, PageMode, Result, StoreError};
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 const SHM_ALLOCATOR_NAME: &str = "mooncake_store_rs_shm";
 const SHM_REGISTER_MAGIC: u32 = 0x4d435348;
@@ -184,8 +184,8 @@ impl Drop for OwnedMappedRegion {
     }
 }
 
-static SHARED_REGISTRY: LazyLock<Mutex<BTreeMap<usize, SharedRegion>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static SHARED_REGISTRY: LazyLock<RwLock<BTreeMap<usize, SharedRegion>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
 static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn allocate_shared_region(size: usize) -> Result<usize> {
@@ -227,12 +227,12 @@ pub fn allocate_shared_region_with_mode(size: usize, page_mode: PageMode) -> Res
         transparent_hugepage,
         fd,
     };
-    SHARED_REGISTRY.lock().insert(base, region);
+    SHARED_REGISTRY.write().insert(base, region);
     Ok(base)
 }
 
 pub fn free_shared_region(ptr: usize) -> Result<()> {
-    let Some(region) = SHARED_REGISTRY.lock().remove(&ptr) else {
+    let Some(region) = SHARED_REGISTRY.write().remove(&ptr) else {
         return Err(StoreError::NotFound(format!(
             "shared region {ptr:#x} not found"
         )));
@@ -244,7 +244,7 @@ pub fn free_shared_region(ptr: usize) -> Result<()> {
 }
 
 pub fn shared_region_for_registration(ptr: usize, size: usize) -> Result<SharedRegionRegistration> {
-    let registry = SHARED_REGISTRY.lock();
+    let registry = SHARED_REGISTRY.read();
     let Some(region) = registry.get(&ptr) else {
         return Err(StoreError::NotFound(format!(
             "shared region base {ptr:#x} not found"
@@ -265,11 +265,14 @@ pub fn shared_region_for_registration(ptr: usize, size: usize) -> Result<SharedR
     })
 }
 
-pub fn resolve_shared_region(ptr: usize, size: usize) -> Result<ResolvedSharedRegion> {
+fn resolve_region_in_map(
+    registry: &BTreeMap<usize, SharedRegion>,
+    ptr: usize,
+    size: usize,
+) -> Result<(ResolvedSharedRegion, usize)> {
     let end = ptr
         .checked_add(size)
         .ok_or_else(|| StoreError::Allocator("shared region range overflow".to_string()))?;
-    let registry = SHARED_REGISTRY.lock();
     let Some((_, region)) = registry.range(..=ptr).next_back() else {
         return Err(StoreError::NotFound(format!(
             "shared region containing {ptr:#x} not found"
@@ -282,12 +285,58 @@ pub fn resolve_shared_region(ptr: usize, size: usize) -> Result<ResolvedSharedRe
             region.base, region_end
         )));
     }
-    Ok(ResolvedSharedRegion {
-        region_id: region.region_id,
-        base: region.base,
-        offset: ptr - region.base,
-        len: size,
-    })
+    Ok((
+        ResolvedSharedRegion {
+            region_id: region.region_id,
+            base: region.base,
+            offset: ptr - region.base,
+            len: size,
+        },
+        region_end,
+    ))
+}
+
+#[cfg(test)]
+pub fn resolve_shared_region(ptr: usize, size: usize) -> Result<ResolvedSharedRegion> {
+    let registry = SHARED_REGISTRY.read();
+    resolve_region_in_map(&registry, ptr, size).map(|(resolved, _)| resolved)
+}
+
+/// Resolves a batch of `(ptr, size)` shared-memory ranges under a single
+/// `SHARED_REGISTRY` read lock, caching the last matched region for contiguous
+/// multi-slice batches.
+pub(crate) fn resolve_shared_regions_batch<I>(ranges: I) -> Result<Vec<ResolvedSharedRegion>>
+where
+    I: IntoIterator<Item = (usize, usize)>,
+{
+    let iter = ranges.into_iter();
+    let (lower, upper) = iter.size_hint();
+    if upper == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut resolved = Vec::with_capacity(lower);
+    let registry = SHARED_REGISTRY.read();
+    let mut cached: Option<(usize, usize, u64)> = None;
+    for (ptr, size) in iter {
+        let end = ptr
+            .checked_add(size)
+            .ok_or_else(|| StoreError::Allocator("shared region range overflow".to_string()))?;
+        if let Some((base, region_end, region_id)) = cached {
+            if ptr >= base && end <= region_end {
+                resolved.push(ResolvedSharedRegion {
+                    region_id,
+                    base,
+                    offset: ptr - base,
+                    len: size,
+                });
+                continue;
+            }
+        }
+        let (region, region_end) = resolve_region_in_map(&registry, ptr, size)?;
+        cached = Some((region.base, region_end, region.region_id));
+        resolved.push(region);
+    }
+    Ok(resolved)
 }
 
 fn sanitize_scope_component(value: &str) -> String {
