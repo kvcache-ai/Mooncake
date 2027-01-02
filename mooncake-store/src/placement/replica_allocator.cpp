@@ -318,6 +318,7 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRequester(
     const auto& requirements = request.replicas;
     const auto& placement = request.placement;
     const auto& requester = *placement.requester;
+    const bool single_replica = requirements.count == 1;
     const auto active_entries = index.active_entries(target_kind);
 
     std::vector<Replica> result;
@@ -346,10 +347,19 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRequester(
         }
         const auto& physical = *entry->fabric.physical_placement;
         const bool same_rack = physical.rack == requester.rack;
+        const bool same_tray = same_rack && physical.tray == requester.tray;
         const bool same_gpu = physical.physical_gpu == requester.physical_gpu;
         size_t tier = 3;
-        if (same_rack && same_gpu) {
-            tier = physical.tray == requester.tray ? 0 : 1;
+        if (single_replica) {
+            // Prefer locality, but let a full GPU spill to other GPUs in its
+            // tray and rack before trying a different rack.
+            if (same_tray) {
+                tier = same_gpu ? 0 : 1;
+            } else if (same_rack) {
+                tier = 2;
+            }
+        } else if (same_rack && same_gpu) {
+            tier = same_tray ? 0 : 1;
         } else if (!same_rack && same_gpu) {
             tier = 2;
         }
@@ -358,7 +368,7 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRequester(
 
     for (size_t tier = 0; tier < 4 && result.size() < requirements.count;
          ++tier) {
-        if (tier == 2) {
+        if (!single_replica && tier == 2) {
             scratch.AddUsedRack(requester.rack);
         }
         auto& bucket = scratch.tier_entries[tier];

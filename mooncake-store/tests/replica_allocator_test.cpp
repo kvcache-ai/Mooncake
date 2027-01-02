@@ -76,6 +76,15 @@ class PlacementState {
         return result;
     }
 
+    void AddMnnvl(std::string name, std::string domain, std::string rack,
+                  std::string tray, int gpu, size_t used = 0) {
+        Add(name, name, used, false, {}, name, nullptr,
+            AllocationCandidateKind::NATIVE,
+            PlacementFabricMetadata{
+                true, PhysicalPlacement{std::move(domain), std::move(rack),
+                                        std::move(tray), gpu}});
+    }
+
     ScopedPlacementReadAccess Access() { return {index, mutex}; }
 
     PlacementIndex index;
@@ -567,22 +576,42 @@ TEST(ReplicaAllocatorTest, ThreeTierHcaAffinityOrdersLocalCandidates) {
     EXPECT_EQ(ReplicaEndpoint(miss->front()), "ep-miss");
 }
 
+TEST(ReplicaAllocatorTest, SingleMnnvlReplicaSpillsWithinTrayThenRack) {
+    PlacementState state;
+    auto req = Request();
+    req.placement.fabric_domain = "dom-a";
+    req.placement.requester = PhysicalPlacement{"dom-a", "r1", "t1", 0};
+    const size_t used = kCapacity - req.replicas.size;
+    state.AddMnnvl("local", "dom-a", "r1", "t1", 0, used);
+    state.AddMnnvl("tray", "dom-a", "r1", "t1", 1, used);
+    state.AddMnnvl("rack", "dom-a", "r1", "t2", 2, used);
+    state.AddMnnvl("remote", "dom-a", "r2", "t3", 0, used);
+    state.AddMnnvl("other-domain", "dom-b", "r1", "t1", 0);
+
+    auto access = state.Access();
+    ReplicaAllocator<RandomPlacementPolicy> allocator({});
+    // Keep each allocation live so the next request must spill to another pool.
+    std::vector<Replica> held;
+    for (const auto* expected : {"local", "tray", "rack", "remote"}) {
+        auto result = allocator.Allocate(access, req);
+        ASSERT_TRUE(result.has_value());
+        ASSERT_EQ(result->size(), 1U);
+        EXPECT_EQ(ReplicaEndpoint(result->front()), expected);
+        held.push_back(std::move(result->front()));
+    }
+    auto exhausted = allocator.Allocate(access, req);
+    ASSERT_FALSE(exhausted.has_value());
+    EXPECT_EQ(exhausted.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+}
+
 TEST(ReplicaAllocatorTest, MnnvlPlacementOrdersFourTiersAndIsolatesDomains) {
     PlacementState state;
-    auto add_mnnvl = [&](std::string name, std::string domain, std::string rack,
-                         std::string tray, int gpu) {
-        state.Add(
-            name, name, 0, false, {}, name, nullptr,
-            AllocationCandidateKind::NATIVE,
-            PlacementFabricMetadata{
-                true, PhysicalPlacement{std::move(domain), std::move(rack),
-                                        std::move(tray), gpu}});
-    };
-    add_mnnvl("tier0", "dom-a", "r1", "t1", 1);
-    add_mnnvl("tier1", "dom-a", "r1", "t2", 1);
-    add_mnnvl("tier2", "dom-a", "r2", "t9", 1);
-    add_mnnvl("tier3", "dom-a", "r3", "t9", 9);
-    add_mnnvl("other-dom", "dom-b", "r1", "t1", 1);
+    state.AddMnnvl("tier0", "dom-a", "r1", "t1", 1);
+    state.AddMnnvl("tier1", "dom-a", "r1", "t2", 1);
+    state.AddMnnvl("tier2", "dom-a", "r2", "t9", 1);
+    state.AddMnnvl("tier3", "dom-a", "r3", "t9", 9);
+    state.AddMnnvl("other-dom", "dom-b", "r1", "t1", 1);
+    state.AddMnnvl("same-rack-other-gpu", "dom-a", "r1", "t1", 2);
 
     auto access = state.Access();
     ReplicaAllocator<RandomPlacementPolicy> allocator({});

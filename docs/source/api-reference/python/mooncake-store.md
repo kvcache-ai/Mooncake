@@ -166,9 +166,12 @@ is attached to write requests. Overrides use `ReplicateConfig.requester_self_id`
 `fabric_domain`, `rack`, `tray`, `physical_gpu`, and optional `numa_node` (`-1`
 means unknown). The requester ID is not a TE endpoint.
 
-Placement first restricts candidates to the worker's fabric domain, then
-prefers the same tray/GPU, the same rack/GPU, and cross-rack candidates in
-that domain. Explicit preferences cannot escape the domain. Unscoped legacy
+Placement first restricts candidates to the worker's fabric domain and honors
+explicit segment preferences within that domain. For a single memory replica,
+the default order is the worker's GPU, other GPUs in the same tray, other trays
+in the same rack, then other racks. For multiple memory replicas, placement
+prefers the same GPU ordinal in the worker's tray and rack before considering
+other racks, with at most one replica per additional rack. Unscoped legacy
 requests do not allocate MNNVL segments. Same-size upsert rejects reuse across
 domains; copy/move cannot cross MNNVL fabric boundaries. Logical owner segment
 names include GPU and NUMA identity; returned transport endpoints remain
