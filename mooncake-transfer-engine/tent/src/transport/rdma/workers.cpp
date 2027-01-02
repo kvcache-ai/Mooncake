@@ -121,6 +121,7 @@ void cancelSliceProbe(RdmaSlice* slice) {
 Workers::Workers(RdmaTransport* transport)
     : transport_(transport),
       num_workers_(0),
+      placement_(transport->params_->workers.num_workers, readCpuTopology()),
       running_(false),
       accepting_submits_(true),
       worker_context_(nullptr) {
@@ -1884,7 +1885,7 @@ void Workers::showLatencyInfo() {
 }
 
 void Workers::workerThread(int thread_id) {
-    bindToSocket(thread_id % numa_num_configured_nodes());
+    bindToSocket(placement_.nodeOfWorker(thread_id));
     tl_wid = thread_id;
     auto& worker = worker_context_[thread_id];
 

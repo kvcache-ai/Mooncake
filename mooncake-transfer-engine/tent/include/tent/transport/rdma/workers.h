@@ -32,6 +32,7 @@
 #include "context.h"
 #include "quota.h"
 #include "rail_monitor.h"
+#include "worker_placement.h"
 #include "tent/common/utils/os.h"
 #include "tent/common/concurrent/bounded_mpsc_queue.h"
 #include "tent/common/types.h"
@@ -82,6 +83,8 @@ class Workers {
     Status submit(RdmaSliceList& slice_list, int worker_id = -1);
 
     int64_t inflightSlices(int worker_id) const;
+
+    const WorkerPlacement& placement() const { return placement_; }
 
     Status cancel(RdmaTask* task);
 
@@ -313,6 +316,7 @@ class Workers {
    private:
     RdmaTransport* transport_;
     size_t num_workers_;
+    WorkerPlacement placement_;
     std::thread monitor_;
 
     std::atomic<bool> running_;
