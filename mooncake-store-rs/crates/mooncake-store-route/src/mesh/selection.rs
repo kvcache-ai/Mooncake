@@ -1018,18 +1018,18 @@ mod tests {
 
         // Homogeneous fast-path must match exact weighted rendezvous scores.
         let homogeneous: Vec<_> = (0..24)
-            .map(|i| make_lease(&format!("hom-{i:02}")))
+            .map(|i| make_lease(&format!("uniform-{i:02}")))
             .collect();
-        let prepared_hom = PreparedAuthoritySet::new("ns-hom", &homogeneous);
+        let prepared_uniform = PreparedAuthoritySet::new("ns-uniform", &homogeneous);
         for k in 0..16 {
-            let key = ObjectKey::new(format!("hom-key-{k:02}"));
-            let actual = prepared_hom.ranked_all(&key);
+            let key = ObjectKey::new(format!("uniform-key-{k:02}"));
+            let actual = prepared_uniform.ranked_all(&key);
             let mut expected: Vec<(f64, &ClientLease)> = homogeneous
                 .iter()
                 .map(|lease| {
                     (
                         crate::util::weighted_rendezvous_score(
-                            "ns-hom",
+                            "ns-uniform",
                             &key.0,
                             &lease.runtime.stable_id.0,
                             route_weight(lease),
@@ -1053,7 +1053,7 @@ mod tests {
                 .collect();
             assert_eq!(actual_ids, expected_ids);
             assert_eq!(
-                prepared_hom.ranked_top(&key, 3),
+                prepared_uniform.ranked_top(&key, 3),
                 actual.into_iter().take(3).collect::<Vec<_>>()
             );
         }
