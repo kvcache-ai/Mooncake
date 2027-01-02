@@ -76,13 +76,19 @@ class KVBootstrapServer:
         # tolerated on loopback binds or with an explicit insecure opt-in;
         # run() refuses anything else.
         self.auth_token = os.environ.get("MC_METADATA_HTTP_TOKEN") or None
+        self._auth_token_bytes = (
+            self.auth_token.encode("utf-8") if self.auth_token is not None else None
+        )
         # Store quotas account for key and value payload bytes. A separate
         # semaphore bounds concurrent request-body reads so parallel PUTs
         # cannot multiply the per-body memory cap without bound.
         self.max_keys = _int_env("MC_METADATA_MAX_KEYS", 65536)
         self.max_total_bytes = _int_env("MC_METADATA_MAX_TOTAL_BYTES", 1 << 30)
         self._total_bytes = 0
+        self._state_lock = threading.Lock()
+        self._closed = False
         self._loop = None
+        self._stop_event = None
         self._runner = None
         self.thread = None
         self._setup_routes()
@@ -117,8 +123,13 @@ class KVBootstrapServer:
                 "loopback address, or export MC_METADATA_HTTP_ALLOW_INSECURE=1 "
                 "to keep the legacy open behavior."
             )
-        self.thread = threading.Thread(target=self._run_server, daemon=True)
-        self.thread.start()
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("HTTP Metadata Server is already closed")
+            if self.thread is not None and self.thread.is_alive():
+                return self.thread
+            self.thread = threading.Thread(target=self._run_server, daemon=True)
+            self.thread.start()
         logging.info(f"HTTP Metadata Server started on {self.host}:{self.port}")
         if self.auth_token is None and not _is_loopback(self.host):
             logging.warning(
@@ -135,7 +146,7 @@ class KVBootstrapServer:
         scheme, _, presented = header.partition(" ")
         if scheme.lower() != "bearer" or not presented:
             return False
-        return hmac.compare_digest(presented.encode(), self.auth_token.encode())
+        return hmac.compare_digest(presented.encode(), self._auth_token_bytes)
 
     def _setup_routes(self):
         """Set up the HTTP routes."""
@@ -143,7 +154,7 @@ class KVBootstrapServer:
 
     async def _handle_metadata(self, request: web.Request):
         """Handle metadata requests."""
-        if self.auth_token is not None and not self._token_ok(request):
+        if self._auth_token_bytes is not None and not self._token_ok(request):
             return web.Response(
                 text="unauthorized", status=401, content_type="application/json"
             )
@@ -177,8 +188,9 @@ class KVBootstrapServer:
 
     async def _handle_get(self, key):
         """Handle GET requests."""
-        async with self.lock:
-            value = self.store.get(key)
+        # Single-threaded asyncio event loop: synchronous dict lookup has no
+        # suspension points and is atomic with respect to PUT/DELETE commits.
+        value = self.store.get(key)
         if value is None:
             return web.Response(
                 text="metadata not found", status=404, content_type="application/json"
@@ -193,92 +205,151 @@ class KVBootstrapServer:
         """Handle PUT requests."""
         async with self._put_slots:
             data = await request.read()
-        async with self.lock:
-            if key.find("rpc_meta") != -1 and key in self.store:
-                # Re-publishing the same rpc_meta value is idempotent; only a
-                # conflicting value is rejected. Mirrors the C++ metadata server
-                # fix in #2311.
-                if self.store[key] == data:
-                    return web.Response(
-                        text="metadata unchanged",
-                        status=200,
-                        content_type="application/json",
-                    )
-                return web.Response(
-                    text="Duplicate rpc_meta key not allowed",
-                    status=400,
-                    content_type="application/json",
-                )
-            old = self.store.get(key)
-            if old is None and len(self.store) >= self.max_keys:
-                return web.Response(
-                    text="metadata key budget exhausted",
-                    status=507,
-                    content_type="application/json",
-                )
-            new_total = (
-                self._total_bytes
-                - (self._entry_bytes(key, old) if old is not None else 0)
-                + self._entry_bytes(key, data)
+        if len(data) > self.max_body_bytes:
+            return web.Response(
+                text="request body too large",
+                status=413,
+                content_type="application/json",
             )
-            if new_total > self.max_total_bytes:
+        # No await points below: check-and-commit executes atomically on the
+        # single asyncio event-loop thread without extra lock overhead.
+        if "rpc_meta" in key and key in self.store:
+            # Re-publishing the same rpc_meta value is idempotent; only a
+            # conflicting value is rejected. Mirrors the C++ metadata server
+            # fix in #2311.
+            if self.store[key] == data:
                 return web.Response(
-                    text="metadata size budget exhausted",
-                    status=507,
+                    text="metadata unchanged",
+                    status=200,
                     content_type="application/json",
                 )
-            self.store[key] = data
-            self._total_bytes = new_total
+            return web.Response(
+                text="Duplicate rpc_meta key not allowed",
+                status=400,
+                content_type="application/json",
+            )
+        old = self.store.get(key)
+        if old is None and len(self.store) >= self.max_keys:
+            return web.Response(
+                text="metadata key budget exhausted",
+                status=507,
+                content_type="application/json",
+            )
+        if old == data:
+            return web.Response(
+                text="metadata updated", status=200, content_type="application/json"
+            )
+        key_bytes = len(key.encode("utf-8"))
+        new_total = (
+            self._total_bytes
+            - (key_bytes + len(old) if old is not None else 0)
+            + key_bytes
+            + len(data)
+        )
+        if new_total > self.max_total_bytes:
+            return web.Response(
+                text="metadata size budget exhausted",
+                status=507,
+                content_type="application/json",
+            )
+        self.store[key] = data
+        self._total_bytes = new_total
         return web.Response(
             text="metadata updated", status=200, content_type="application/json"
         )
 
     async def _handle_delete(self, key):
         """Handle DELETE requests."""
-        async with self.lock:
-            if key not in self.store:
-                return web.Response(
-                    text="metadata not found",
-                    status=404,
-                    content_type="application/json",
-                )
-            self._total_bytes -= self._entry_bytes(key, self.store[key])
-            del self.store[key]
+        # No await points: lookup, accounting, and deletion execute atomically
+        # on the single asyncio event-loop thread.
+        value = self.store.get(key)
+        if value is None:
+            return web.Response(
+                text="metadata not found",
+                status=404,
+                content_type="application/json",
+            )
+        self._total_bytes -= len(key.encode("utf-8")) + len(value)
+        del self.store[key]
         return web.Response(
             text="metadata deleted", status=200, content_type="application/json"
         )
 
+    async def _serve(self):
+        """Run aiohttp setup, serve until stop_event is set, and clean up."""
+        with self._state_lock:
+            if self._closed:
+                return
+        runner = web.AppRunner(self.app)
+        with self._state_lock:
+            if self._closed:
+                return
+            self._runner = runner
+        try:
+            await runner.setup()
+            if self._closed:
+                return
+            site = web.TCPSite(runner, host=self.host, port=self.port)
+            await site.start()
+            if self._closed:
+                return
+            stop_event = self._stop_event
+            if stop_event is not None:
+                await stop_event.wait()
+        finally:
+            await runner.cleanup()
+            with self._state_lock:
+                if self._runner is runner:
+                    self._runner = None
+
     def _run_server(self):
         """Run the server in the current thread."""
+        loop = asyncio.new_event_loop()
+        stop_event = asyncio.Event()
+        with self._state_lock:
+            if self._closed:
+                loop.close()
+                return
+            self._loop = loop
+            self._stop_event = stop_event
         try:
-            # Event Loop
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-
-            self._runner = web.AppRunner(self.app)
-            self._loop.run_until_complete(self._runner.setup())
-
-            site = web.TCPSite(self._runner, host=self.host, port=self.port)
-            self._loop.run_until_complete(site.start())
-            self._loop.run_forever()
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(self._serve())
         except Exception as e:
             logging.error(f"Server error: {str(e)}")
         finally:
-            # Cleanup
-            if self._runner is not None:
-                self._loop.run_until_complete(self._runner.cleanup())
-            if self._loop is not None:
-                self._loop.close()
+            with self._state_lock:
+                if self._loop is loop:
+                    self._loop = None
+                if self._stop_event is stop_event:
+                    self._stop_event = None
+            loop.close()
 
     def close(self):
         """Shutdown the server."""
-        if self._loop is not None and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._loop.stop)
-            logging.info("Stopping server loop...")
+        with self._state_lock:
+            self._closed = True
+            loop = self._loop
+            stop_event = self._stop_event
+            thread = self.thread
 
-        if self.thread is not None and self.thread.is_alive():
-            self.thread.join(timeout=2)
-            logging.info("Server thread stopped")
+        if loop is not None and stop_event is not None:
+            logging.info("Stopping server loop...")
+            try:
+                loop.call_soon_threadsafe(stop_event.set)
+            except RuntimeError:
+                pass
+
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=5)
+            if thread.is_alive():
+                logging.warning("Server thread did not stop within timeout")
+            else:
+                logging.info("Server thread stopped")
 
     def poll(self) -> KVPoll:
         """Poll the server status."""

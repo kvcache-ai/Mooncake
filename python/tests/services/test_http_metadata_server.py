@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import asyncio
 import os
+import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from mooncake.http_metadata_server import KVBootstrapServer
 
@@ -312,6 +314,103 @@ class TestHttpMetadataServerBindGate(unittest.TestCase):
         env = {"MC_METADATA_HTTP_TOKEN": TOKEN, "MC_METADATA_HTTP_ALLOW_INSECURE": ""}
         thread = self._start("0.0.0.0", env)
         thread.return_value.start.assert_called_once()
+
+
+class TestHttpMetadataServerLifecycle(unittest.TestCase):
+    def test_close_before_loop_creation_stops_cleanly_without_leaking_thread(
+        self,
+    ) -> None:
+        orig_new_loop = asyncio.new_event_loop
+
+        def delayed_new_loop():
+            threading.Event().wait(0.03)
+            return orig_new_loop()
+
+        with patch(
+            "mooncake.http_metadata_server.asyncio.new_event_loop",
+            side_effect=delayed_new_loop,
+        ):
+            server = KVBootstrapServer(port=0, host="127.0.0.1")
+            thread = server.run()
+            server.close()
+
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(server._loop)
+        self.assertIsNone(server._runner)
+
+    def test_close_during_startup_cleans_up_without_error(self) -> None:
+        started_setup = threading.Event()
+        release_setup = threading.Event()
+        orig_start = web.TCPSite.start
+
+        async def slow_start(site_self):
+            started_setup.set()
+            await asyncio.to_thread(release_setup.wait, 2.0)
+            return await orig_start(site_self)
+
+        with (
+            patch.object(web.TCPSite, "start", slow_start),
+            patch("mooncake.http_metadata_server.logging.error") as log_error,
+        ):
+            server = KVBootstrapServer(port=0, host="127.0.0.1")
+            thread = server.run()
+            self.assertTrue(started_setup.wait(timeout=2.0))
+
+            closer = threading.Thread(target=server.close)
+            closer.start()
+            release_setup.set()
+            closer.join(timeout=5.0)
+            thread.join(timeout=5.0)
+
+        self.assertFalse(closer.is_alive())
+        self.assertFalse(thread.is_alive())
+        log_error.assert_not_called()
+
+    def test_duplicate_run_is_idempotent_and_close_is_thread_safe(self) -> None:
+        server = KVBootstrapServer(port=0, host="127.0.0.1")
+        t1 = server.run()
+        t2 = server.run()
+        self.assertIs(t1, t2)
+
+        closers = [threading.Thread(target=server.close) for _ in range(4)]
+        for closer in closers:
+            closer.start()
+        for closer in closers:
+            closer.join(timeout=5.0)
+
+        t1.join(timeout=5.0)
+        self.assertFalse(t1.is_alive())
+        with self.assertRaisesRegex(RuntimeError, "already closed"):
+            server.run()
+
+
+class TestHttpMetadataServerHotPath(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_put_rejects_oversized_body_without_content_length(
+        self,
+    ) -> None:
+        with patch.dict(os.environ, {"MC_METADATA_MAX_BODY_BYTES": "4"}):
+            server = KVBootstrapServer(port=0)
+
+        req = FakeRequest("PUT", key="k", body=b"12345")
+        req.content_length = None
+        resp = await server._handle_put("k", req)
+        self.assertEqual(resp.status, 413)
+        self.assertNotIn("k", server.store)
+
+    async def test_identical_overwrite_preserves_size_budget(self) -> None:
+        server = KVBootstrapServer(port=0)
+        resp1 = await server._handle_put("alpha", _request(b"payload"))
+        self.assertEqual(resp1.status, 200)
+        expected_bytes = len(b"alpha") + len(b"payload")
+        self.assertEqual(server._total_bytes, expected_bytes)
+
+        resp2 = await server._handle_put("alpha", _request(b"payload"))
+        self.assertEqual(resp2.status, 200)
+        self.assertEqual(server._total_bytes, expected_bytes)
+
+        del_resp = await server._handle_delete("alpha")
+        self.assertEqual(del_resp.status, 200)
+        self.assertEqual(server._total_bytes, 0)
 
 
 if __name__ == "__main__":
