@@ -107,6 +107,7 @@ TEST(OpLogBatchAuditorTest, ChecksRetainedSuffixDuringAndAfterPruning) {
         {BuildDurablePrefixKey(cluster), EncodeDurablePrefix({3, 7})},
         {ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster), "2"},
         {ha::BuildBatchOpLogSnapshotFallbackKey(cluster), SnapshotAt(2, 5)},
+        {ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster), "101"},
     };
     auto report = AuditOpLogNamespace(cluster, kvs, 100);
     EXPECT_TRUE(report.ok);

@@ -178,6 +178,8 @@ OpLogAuditReport AuditOpLogNamespace(const std::string& cluster_id,
         ha::BuildBatchOpLogSnapshotCompactionFloorKey(normalized);
     const auto fallback_key =
         ha::BuildBatchOpLogSnapshotFallbackKey(normalized);
+    const auto maintenance_key =
+        ha::BuildBatchOpLogSnapshotMaintenanceKey(normalized);
     uint64_t floor = 0;
     std::optional<std::string_view> fallback;
     std::map<uint64_t, OpLogBatchRecord> batches;
@@ -197,6 +199,8 @@ OpLogAuditReport AuditOpLogNamespace(const std::string& cluster_id,
             fallback = kv.value;
             continue;
         }
+        // "snapshot/maintenance" has the same width as a legacy key.
+        if (kv.key == maintenance_key) continue;
         if (kv.key == durable_key) {
             DurablePrefix durable;
             std::string reason;
