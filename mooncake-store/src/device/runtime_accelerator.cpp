@@ -143,5 +143,13 @@ bool RuntimeAccelerator::CopyAuto(std::span<const CopyRange> ranges) const {
     return true;
 }
 
+bool RuntimeAccelerator::SynchronizeEvent(void* event) const {
+    if (!event) return false;
+    for (auto* accelerator : devices_) {
+        if (accelerator->SynchronizeEvent(event)) return true;
+    }
+    return false;
+}
+
 }  // namespace device
 }  // namespace mooncake

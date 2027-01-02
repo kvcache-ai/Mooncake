@@ -32,6 +32,9 @@ class RuntimeAccelerator {
     // direction go out as one CopyBatch().
     bool CopyAuto(std::span<const CopyRange> ranges) const;
 
+    // Waits on the host for a runtime event; false when no runtime accepts it.
+    bool SynchronizeEvent(void* event) const;
+
    private:
     std::vector<const AcceleratorDevice*> devices_;
 };

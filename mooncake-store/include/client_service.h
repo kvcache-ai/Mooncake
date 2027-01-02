@@ -414,6 +414,10 @@ class Client {
      * with one transfer submission. A failed submission or transfer then
      * fails that replica for every key in the group. Defaults to false.
      * prefer_alloc_in_same_node also groups through this path.
+     * @param producer_event Optional runtime event (e.g. cudaEvent_t) that
+     * must complete before the source slices are read. It is waited on by the
+     * MNNVL copy stream when every replica is an MNNVL memory write, otherwise
+     * on the host. Must stay valid until the call returns.
      */
     std::vector<tl::expected<void, ErrorCode>> BatchPut(
         const std::vector<ObjectKey>& keys,
@@ -423,7 +427,7 @@ class Client {
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config, const WriteBufferStager& stager,
-        bool group_by_target = false);
+        bool group_by_target = false, void* producer_event = nullptr);
 
     /**
      * @brief Write slices into a memory replica at an object-byte offset.
@@ -503,7 +507,7 @@ class Client {
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config, const WriteBufferStager& stager,
-        bool group_by_target = false);
+        bool group_by_target = false, void* producer_event = nullptr);
 
     /**
      * @brief Removes an object and all its replicas
@@ -623,8 +627,13 @@ class Client {
 
     // Stop Store-owned submissions before removing EGM visibility/backing.
     void StopStoreWorkers();
+    // After stopping workers, retry any pending unmounts before releasing EGM.
+    tl::expected<void, ErrorCode> CleanupMnnvlSegments();
     std::shared_ptr<TransferEngine> GetTransferEngine() const {
         return transfer_engine_;
+    }
+    [[nodiscard]] bool OwnsTransferEngine() const {
+        return owns_transfer_engine_;
     }
 
     /**
@@ -1331,7 +1340,12 @@ class Client {
     void ComputeBatchObjectChecksums(std::vector<PutOperation>& ops);
     void StageWriteBuffersForRemoteReplicas(std::vector<PutOperation>& ops,
                                             const WriteBufferStager& stager);
-    void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
+    // Returns the event to forward to MNNVL submissions, or nullptr after
+    // waiting on the host; a failed wait fails the unresolved operations.
+    void* ResolveProducerEvent(std::vector<PutOperation>& ops,
+                               void* producer_event, bool host_only);
+    void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target,
+                         void* producer_event = nullptr);
     void WaitForTransfers(std::vector<PutOperation>& ops);
     void SubmitDfsWrites(std::vector<PutOperation>& ops);
     void FinalizeBatchPut(std::vector<PutOperation>& ops);
