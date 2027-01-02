@@ -58,3 +58,48 @@ if(BUILD_SHARED_LIBS)
   set_target_properties(mooncake_common PROPERTIES INSTALL_RPATH "$ORIGIN")
   install(TARGETS mooncake_common DESTINATION lib)
 endif()
+
+function(add_metrics_core)
+  include(FetchContent)
+  if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+  endif()
+
+  # Ensure prometheus-cpp option() calls honor these function-scoped variables
+  # without mutating project-wide cache entries (e.g. ENABLE_TESTING).
+  set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+  set(ENABLE_PULL OFF)
+  set(ENABLE_PUSH OFF)
+  set(ENABLE_COMPRESSION OFF)
+  set(ENABLE_TESTING OFF)
+  set(GENERATE_PKGCONFIG OFF)
+  set(OVERRIDE_CXX_STANDARD_FLAGS OFF)
+  set(BUILD_SHARED_LIBS OFF)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+  FetchContent_Declare(
+    prometheus_cpp
+    URL https://codeload.github.com/jupp0r/prometheus-cpp/tar.gz/refs/tags/v1.3.0
+    URL_HASH
+      SHA256=ac6e958405a29fbbea9db70b00fa3c420e16ad32e1baf941ab233ba031dd72ee)
+  FetchContent_MakeAvailable(prometheus_cpp)
+endfunction()
+
+if(WITH_PROMETHEUS_METRICS)
+  add_metrics_core()
+
+  add_library(mooncake_metrics SHARED metrics.cpp)
+  add_library(mooncake::metrics ALIAS mooncake_metrics)
+  target_include_directories(
+    mooncake_metrics
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>
+           $<INSTALL_INTERFACE:include>)
+  target_link_libraries(mooncake_metrics PRIVATE prometheus-cpp::core
+                                                 glog::glog)
+  set_target_properties(
+    mooncake_metrics
+    PROPERTIES POSITION_INDEPENDENT_CODE ON
+               INSTALL_RPATH "$ORIGIN"
+               BUILD_WITH_INSTALL_RPATH TRUE)
+  install(TARGETS mooncake_metrics DESTINATION lib)
+endif()
