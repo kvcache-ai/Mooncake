@@ -23,7 +23,6 @@ class SegmentPool::WriteAccess::RegionUnmountTxn final {
                      bool retain_name_registration = false);
 
     const Segment& segment() const noexcept { return segment_; }
-    uint64_t mount_generation() const noexcept { return mount_generation_; }
 
     RegionUnmountTxn(TransactionKey, SegmentPool::WriteAccess& access,
                      const MountedRegion& mounted, RegionResource& resource);
@@ -32,7 +31,6 @@ class SegmentPool::WriteAccess::RegionUnmountTxn final {
     Segment segment_;
     UUID client_id_;
     uint64_t generation_;
-    uint64_t mount_generation_{0};
     bool finished_{false};
 };
 

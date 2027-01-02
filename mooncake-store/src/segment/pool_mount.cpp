@@ -1,7 +1,6 @@
 #include "segment/pool_write_access.h"
 
 #include <algorithm>
-#include <limits>
 
 #include "master_metric_manager.h"
 #include "segment/pool.h"
@@ -167,14 +166,6 @@ ErrorCode SegmentPool::WriteAccess::AdoptSegment(
             return err;
         }
     }
-    if (mounted.mount_generation == 0) {
-        mounted.mount_generation = catalog_.AllocateMountGeneration();
-    } else {
-        catalog_.AdvanceMinMountGeneration(
-            mounted.mount_generation < std::numeric_limits<uint64_t>::max()
-                ? mounted.mount_generation + 1
-                : std::numeric_limits<uint64_t>::max());
-    }
     auto resource =
         driver->Adopt(MakeResourceSpec(mounted.segment, mounted.owner_session,
                                        mounted.mount_generation),
@@ -221,7 +212,8 @@ ErrorCode SegmentPool::WriteAccess::PublishNewRegion(
 }
 
 ErrorCode SegmentPool::WriteAccess::MountSegment(
-    const Segment& segment, ClientSessionSharedPtr owner_session) {
+    const Segment& segment, ClientSessionSharedPtr owner_session,
+    uint64_t mount_generation) {
     if (!owner_session) {
         return ErrorCode::INVALID_PARAMS;
     }
@@ -256,7 +248,6 @@ ErrorCode SegmentPool::WriteAccess::MountSegment(
     if (err != ErrorCode::OK) {
         return err;
     }
-    const uint64_t mount_generation = catalog_.AllocateMountGeneration();
     auto resource = driver->Open(
         MakeResourceSpec(segment, owner_session, mount_generation));
     if (!resource) {
@@ -332,12 +323,12 @@ ErrorCode SegmentPool::WriteAccess::ApplyRemountSegments(
                                   SegmentStatus::OK,
                                   ClassifyRegion(segment),
                                   0,
-                                  owner_session};
-            mounted.mount_generation = spec.inherited_mount_generation;
+                                  owner_session,
+                                  spec.mount_generation};
             err =
                 AdoptSegment(std::move(mounted), spec.prebuilt_allocator, true);
         } else {
-            err = MountSegment(segment, owner_session);
+            err = MountSegment(segment, owner_session, spec.mount_generation);
         }
 
         if (err == ErrorCode::OK) {

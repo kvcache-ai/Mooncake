@@ -158,6 +158,7 @@ BatchOpLogSnapshotWriter::Stage(const BatchOpLogSnapshotSource& source,
         manifest.snapshot_format = ha::kBatchOpLogObjectSnapshotFormat;
     }
     manifest.snapshot_id = snapshot_id;
+    manifest.segment_history = source.segment_history;
     manifest.last_included_seq = source.cursor.last_seq;
     manifest.last_included_batch_id = source.cursor.batch_id;
     manifest.producer_view_version = source.producer_view_version;

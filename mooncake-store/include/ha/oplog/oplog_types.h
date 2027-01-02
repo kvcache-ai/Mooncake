@@ -81,15 +81,18 @@ struct SegmentMountOp {
     uint64_t capacity{0};
     bool is_memory_segment{false};
     std::string file_path;
-    struct_pack::compatible<uint64_t, 1> segment_generation;
+    struct_pack::compatible<uint64_t, 1> segment_generation{};
+    struct_pack::compatible<UUID, 2> segment_id{};
+    struct_pack::compatible<uint64_t, 3> base{};
 
     YLT_REFL(SegmentMountOp, segment_name, transport_endpoint, capacity,
-             is_memory_segment, file_path, segment_generation);
+             is_memory_segment, file_path, segment_generation, segment_id,
+             base);
 };
 
 struct SegmentUnmountOp {
     std::string transport_endpoint;
-    struct_pack::compatible<uint64_t, 1> segment_generation;
+    struct_pack::compatible<uint64_t, 1> segment_generation{};
 
     YLT_REFL(SegmentUnmountOp, transport_endpoint, segment_generation);
 };
@@ -100,7 +103,7 @@ struct SegmentUpdateOp {
     uint64_t capacity{0};
     bool is_memory_segment{false};
     std::string file_path;
-    struct_pack::compatible<uint64_t, 1> segment_generation;
+    struct_pack::compatible<uint64_t, 1> segment_generation{};
 
     YLT_REFL(SegmentUpdateOp, segment_name, transport_endpoint, capacity,
              is_memory_segment, file_path, segment_generation);

@@ -70,14 +70,12 @@ RegionUnmountTxn::RegionUnmountTxn(TransactionKey,
         access.TransitionRegion(mounted, resource, SegmentStatus::UNMOUNTING);
     DCHECK(result == ErrorCode::OK);
     generation_ = mounted.generation;
-    mount_generation_ = mounted.mount_generation;
 }
 
 RegionUnmountTxn::RegionUnmountTxn(RegionUnmountTxn&& other) noexcept
     : segment_(std::move(other.segment_)),
       client_id_(other.client_id_),
       generation_(other.generation_),
-      mount_generation_(other.mount_generation_),
       finished_(std::exchange(other.finished_, true)) {}
 
 RegionUnmountTxn& RegionUnmountTxn::operator=(
@@ -86,7 +84,6 @@ RegionUnmountTxn& RegionUnmountTxn::operator=(
         segment_ = std::move(other.segment_);
         client_id_ = other.client_id_;
         generation_ = other.generation_;
-        mount_generation_ = other.mount_generation_;
         finished_ = std::exchange(other.finished_, true);
     }
     return *this;

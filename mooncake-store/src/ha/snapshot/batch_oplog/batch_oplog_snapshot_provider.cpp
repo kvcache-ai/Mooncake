@@ -4,8 +4,10 @@
 #include <chrono>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -114,11 +116,21 @@ AttemptResult ReadDescriptorObject(SnapshotObjectStore& object_store,
     return {AttemptDisposition::kSuccess, ErrorCode::OK, {}};
 }
 
-bool ValidateSegments(const std::vector<StandbySegmentInfo>& segments) {
-    std::unordered_set<std::string> endpoints;
+bool ValidateSegments(const std::vector<StandbySegmentInfo>& segments,
+                      const SegmentGenerationHistory& history) {
+    std::unordered_map<std::string, bool> chunked;
+    std::unordered_set<uint64_t> generations;
+    std::set<UUID> ids;
     for (const auto& segment : segments) {
+        const auto generation = segment.segment_generation.value_or(0);
+        const auto [it, inserted] = chunked.emplace(
+            segment.transport_endpoint, segment.segment_id.has_value());
         if (segment.transport_endpoint.empty() ||
-            !endpoints.insert(segment.transport_endpoint).second) {
+            (!inserted && (!it->second || !segment.segment_id)) ||
+            (generation && (!generations.insert(generation).second ||
+                            history.IsRetired(generation))) ||
+            (segment.segment_id && (!generation || !segment.base ||
+                                    !ids.insert(*segment.segment_id).second))) {
             return false;
         }
     }
@@ -127,8 +139,10 @@ bool ValidateSegments(const std::vector<StandbySegmentInfo>& segments) {
 
 void CopyRegistry(const StandbySegmentRegistry& source,
                   StandbySegmentRegistry& destination) {
-    destination.Clear();
-    for (const auto& segment : source.GetAllSegments()) {
+    SegmentGenerationHistory history;
+    auto segments = source.GetAllSegments(&history);
+    destination.Clear(history);
+    for (const auto& segment : segments) {
         destination.OnSegmentMount(segment);
     }
 }
@@ -313,7 +327,8 @@ AttemptResult RestorePointer(
     }
     auto decoded_segments = DecodeBatchOpLogSnapshotSegments(segments_bytes);
     std::vector<uint8_t>().swap(segments_bytes);
-    if (!decoded_segments || !ValidateSegments(*decoded_segments)) {
+    if (!decoded_segments ||
+        !ValidateSegments(*decoded_segments, manifest.segment_history)) {
         return Invalid();
     }
 
@@ -360,7 +375,7 @@ AttemptResult RestorePointer(
         owned_applier = std::make_unique<OpLogApplier>(&metadata, cluster_id);
         applier = owned_applier.get();
     }
-    applier->LoadSegmentRegistry(*decoded_segments);
+    applier->LoadSegmentRegistry(*decoded_segments, manifest.segment_history);
     const DurablePrefix baseline{.batch_id = descriptor.last_included_batch_id,
                                  .last_seq = descriptor.last_included_seq};
     applier->Recover(baseline.last_seq);

@@ -317,6 +317,18 @@ std::string EncodeBatchOpLogSnapshotManifest(
     Json::Value root(Json::objectValue);
     EncodeIdentity(manifest, root);
     root["segments"] = EncodeObjectDescriptor(manifest.segments);
+    const auto& history = manifest.segment_history;
+    if (history.max_generation != 0) {
+        root["max_segment_generation"] = Json::UInt64(history.max_generation);
+        Json::Value ranges(Json::arrayValue);
+        for (const auto& [first, last] : history.retired) {
+            Json::Value range(Json::arrayValue);
+            range.append(Json::UInt64(first));
+            range.append(Json::UInt64(last));
+            ranges.append(std::move(range));
+        }
+        root["retired_segment_generations"] = std::move(ranges);
+    }
     if (manifest.object_storage) {
         root["object_storage"] =
             EncodeObjectDescriptor(*manifest.object_storage);
@@ -348,6 +360,29 @@ DecodeBatchOpLogSnapshotManifest(std::string_view value) {
     }
     if (!DecodeObjectDescriptor(root["segments"], decoded.segments, &reason)) {
         return tl::make_unexpected(std::move(reason));
+    }
+    if (root.isMember("max_segment_generation") ||
+        root.isMember("retired_segment_generations")) {
+        auto& history = decoded.segment_history;
+        const auto& ranges = root["retired_segment_generations"];
+        if (!GetUInt64(root, "max_segment_generation", history.max_generation,
+                       &reason) ||
+            !ranges.isArray()) {
+            return tl::make_unexpected(std::string("Invalid segment history"));
+        }
+        uint64_t previous = 0;
+        for (const auto& range : ranges) {
+            if (!range.isArray() || range.size() != 2 || !range[0].isUInt64() ||
+                !range[1].isUInt64() || range[0].asUInt64() <= previous ||
+                range[1].asUInt64() < range[0].asUInt64() ||
+                range[1].asUInt64() > history.max_generation) {
+                return tl::make_unexpected(
+                    std::string("Invalid retired segment range"));
+            }
+            previous = range[1].asUInt64();
+            history.retired.emplace_hint(history.retired.end(),
+                                         range[0].asUInt64(), previous);
+        }
     }
     if (decoded.schema_version >= kBatchOpLogWeightSnapshotSchemaVersion) {
         BatchOpLogSnapshotObjectDescriptor weights;

@@ -211,29 +211,12 @@ void OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
 
     // Convert to StandbyObjectMetadata and store
     StandbyObjectMetadata metadata = payload.ToStandbyMetadata();
-    std::vector<Replica::Descriptor> filtered_replicas;
-    filtered_replicas.reserve(metadata.replicas.size());
-    bool dropped_stale_replica = false;
-    for (const auto& replica : metadata.replicas) {
-        if (!replica.is_memory_replica()) {
-            filtered_replicas.push_back(replica);
-            continue;
-        }
-        const auto& memory = replica.get_memory_descriptor();
-        if (segment_registry_.IsReplicaGenerationStale(
-                memory.buffer_descriptor.transport_endpoint_,
-                memory.segment_generation.value_or(0))) {
-            dropped_stale_replica = true;
-            continue;
-        }
-        filtered_replicas.push_back(replica);
-    }
-    metadata.replicas = std::move(filtered_replicas);
-    if (dropped_stale_replica && metadata.replicas.empty()) {
-        (void)metadata_store_->Remove(entry.tenant_id, entry.object_key);
+    if (segment_registry_.FilterRetiredReplicas(metadata.replicas) &&
+        metadata.replicas.empty()) {
+        // PUT_END replaces the whole object. Do not leave the old value
+        // visible when every replica in the replacement is gone.
+        metadata_store_->Remove(entry.tenant_id, entry.object_key);
         HAMetricManager::instance().inc_oplog_dropped_put_end();
-        VLOG(1) << "OpLogApplier: dropped stale PUT_END, key="
-                << entry.object_key << ", sequence_id=" << entry.sequence_id;
         return;
     }
 
@@ -619,8 +602,9 @@ const StandbySegmentRegistry& OpLogApplier::GetSegmentRegistry() const {
 }
 
 void OpLogApplier::LoadSegmentRegistry(
-    const std::vector<StandbySegmentInfo>& segments) {
-    segment_registry_.Clear();
+    const std::vector<StandbySegmentInfo>& segments,
+    const SegmentGenerationHistory& history) {
+    segment_registry_.Clear(history);
     for (const auto& seg : segments) {
         segment_registry_.OnSegmentMount(seg);
     }
@@ -641,6 +625,8 @@ void OpLogApplier::ApplySegmentMount(const OpLogEntry& entry) {
     info.is_memory_segment = op.is_memory_segment;
     info.file_path = op.file_path;
     info.segment_generation = op.segment_generation;
+    info.segment_id = op.segment_id;
+    info.base = op.base;
     segment_registry_.OnSegmentMount(info);
 }
 

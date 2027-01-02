@@ -1,110 +1,80 @@
 #include "metadata_store.h"
 
 #include <algorithm>
+#include <iterator>
 
 namespace mooncake {
 
-void StandbySegmentRegistry::OnSegmentMount(const StandbySegmentInfo& info) {
-    std::lock_guard<std::shared_mutex> lock(mutex_);
-    const uint64_t incoming_gen = info.segment_generation.value_or(0);
-    if (incoming_gen > 0) {
-        const auto unmounted =
-            unmounted_generation_by_endpoint_.find(info.transport_endpoint);
-        if (unmounted != unmounted_generation_by_endpoint_.end() &&
-            unmounted->second >= incoming_gen) {
-            return;
-        }
-        const auto existing =
-            segments_by_endpoint_.find(info.transport_endpoint);
-        if (existing != segments_by_endpoint_.end() &&
-            existing->second.segment_generation.value_or(0) > incoming_gen) {
-            return;
-        }
+bool SegmentGenerationHistory::IsRetired(uint64_t generation) const {
+    auto next = retired.upper_bound(generation);
+    return next != retired.begin() && std::prev(next)->second >= generation;
+}
+
+void SegmentGenerationHistory::Retire(uint64_t generation) {
+    if (generation == 0 || IsRetired(generation)) return;
+    max_generation = std::max(max_generation, generation);
+    auto it = retired.emplace(generation, generation).first;
+    auto next = std::next(it);
+    if (next != retired.end() && next->first - generation == 1) {
+        it->second = next->second;
+        retired.erase(next);
     }
-    segments_by_endpoint_[info.transport_endpoint] = info;
-    if (!info.segment_name.empty()) {
-        endpoint_by_segment_name_[info.segment_name] = info.transport_endpoint;
+    if (it != retired.begin() && generation - std::prev(it)->second == 1) {
+        std::prev(it)->second = it->second;
+        retired.erase(it);
     }
 }
 
-void StandbySegmentRegistry::OnSegmentUnmount(
-    const std::string& transport_endpoint, uint64_t segment_generation) {
+void StandbySegmentRegistry::OnSegmentMount(const StandbySegmentInfo& info) {
     std::lock_guard<std::shared_mutex> lock(mutex_);
-    if (segment_generation > 0) {
-        auto& unmounted_generation =
-            unmounted_generation_by_endpoint_[transport_endpoint];
-        unmounted_generation =
-            std::max(unmounted_generation, segment_generation);
-        const auto existing = segments_by_endpoint_.find(transport_endpoint);
-        if (existing != segments_by_endpoint_.end()) {
-            const uint64_t active_gen =
-                existing->second.segment_generation.value_or(0);
-            if (active_gen == 0 || active_gen <= segment_generation) {
-                segments_by_endpoint_.erase(existing);
-            }
-        }
-        return;
-    }
+    const auto generation = info.segment_generation.value_or(0);
+    if (history_.IsRetired(generation)) return;
+    history_.max_generation = std::max(history_.max_generation, generation);
+    auto& mounts = segments_by_endpoint_[info.transport_endpoint];
+    // A versioned remount supersedes the legacy endpoint description.
+    if (generation == 0 && !mounts.empty() && !mounts.contains(0)) return;
+    if (generation != 0) mounts.erase(0);
+    mounts[generation] = info;
+}
 
-    const auto existing = segments_by_endpoint_.find(transport_endpoint);
-    if (existing != segments_by_endpoint_.end()) {
-        const uint64_t active_gen =
-            existing->second.segment_generation.value_or(0);
-        if (active_gen > 0) {
-            auto& unmounted_generation =
-                unmounted_generation_by_endpoint_[transport_endpoint];
-            unmounted_generation = std::max(unmounted_generation, active_gen);
-        }
-        segments_by_endpoint_.erase(existing);
-    }
+void StandbySegmentRegistry::OnSegmentUnmount(const std::string& endpoint,
+                                              uint64_t generation) {
+    std::lock_guard<std::shared_mutex> lock(mutex_);
+    history_.Retire(generation);
+    auto it = segments_by_endpoint_.find(endpoint);
+    if (it == segments_by_endpoint_.end()) return;
+    it->second.erase(generation);
+    if (it->second.empty()) segments_by_endpoint_.erase(it);
 }
 
 void StandbySegmentRegistry::OnSegmentUpdate(const StandbySegmentInfo& info) {
+    if (!info.segment_generation.value_or(0)) {
+        OnSegmentMount(info);
+        return;
+    }
     std::lock_guard<std::shared_mutex> lock(mutex_);
-    const uint64_t incoming_gen = info.segment_generation.value_or(0);
-    if (incoming_gen > 0) {
-        const auto unmounted =
-            unmounted_generation_by_endpoint_.find(info.transport_endpoint);
-        if (unmounted != unmounted_generation_by_endpoint_.end() &&
-            unmounted->second >= incoming_gen) {
-            return;
-        }
-        const auto existing =
-            segments_by_endpoint_.find(info.transport_endpoint);
-        if (existing != segments_by_endpoint_.end() &&
-            existing->second.segment_generation.value_or(0) > incoming_gen) {
-            return;
-        }
-    }
-    segments_by_endpoint_[info.transport_endpoint] = info;
-    if (!info.segment_name.empty()) {
-        endpoint_by_segment_name_[info.segment_name] = info.transport_endpoint;
-    }
+    history_.max_generation =
+        std::max(history_.max_generation, *info.segment_generation);
+    const auto it = segments_by_endpoint_.find(info.transport_endpoint);
+    if (it == segments_by_endpoint_.end()) return;
+    const auto chunk = it->second.find(*info.segment_generation);
+    if (chunk == it->second.end()) return;
+    chunk->second.capacity = info.capacity;
+    chunk->second.file_path = info.file_path;
 }
 
-bool StandbySegmentRegistry::IsReplicaGenerationStale(
-    const std::string& endpoint_or_name, uint64_t replica_generation) const {
-    if (replica_generation == 0) {
-        return false;
-    }
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    std::string endpoint = endpoint_or_name;
-    if (!segments_by_endpoint_.contains(endpoint) &&
-        !unmounted_generation_by_endpoint_.contains(endpoint)) {
-        const auto alias = endpoint_by_segment_name_.find(endpoint_or_name);
-        if (alias != endpoint_by_segment_name_.end()) {
-            endpoint = alias->second;
-        }
-    }
-    const auto unmounted = unmounted_generation_by_endpoint_.find(endpoint);
-    if (unmounted != unmounted_generation_by_endpoint_.end() &&
-        replica_generation <= unmounted->second) {
-        return true;
-    }
-    const auto active = segments_by_endpoint_.find(endpoint);
-    return active != segments_by_endpoint_.end() &&
-           active->second.segment_generation.value_or(0) > 0 &&
-           replica_generation < active->second.segment_generation.value_or(0);
+bool StandbySegmentRegistry::FilterRetiredReplicas(
+    std::vector<Replica::Descriptor>& replicas) {
+    std::lock_guard<std::shared_mutex> lock(mutex_);
+    return std::erase_if(replicas, [this](const auto& desc) {
+               if (!desc.is_memory_replica()) return false;
+               const auto& memory = desc.get_memory_descriptor();
+               const auto generation = memory.segment_generation.value_or(0);
+               history_.max_generation =
+                   std::max(history_.max_generation, generation);
+               return memory.buffer_descriptor.transport_endpoint_.empty() ||
+                      history_.IsRetired(generation);
+           }) != 0;
 }
 
 bool StandbySegmentRegistry::HasSegment(
@@ -121,24 +91,27 @@ std::optional<StandbySegmentInfo> StandbySegmentRegistry::GetSegment(
     if (it == segments_by_endpoint_.end()) {
         return std::nullopt;
     }
-    return it->second;
+    return it->second.rbegin()->second;
 }
 
-std::vector<StandbySegmentInfo> StandbySegmentRegistry::GetAllSegments() const {
+std::vector<StandbySegmentInfo> StandbySegmentRegistry::GetAllSegments(
+    SegmentGenerationHistory* history) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     std::vector<StandbySegmentInfo> result;
     result.reserve(segments_by_endpoint_.size());
-    for (const auto& [endpoint, info] : segments_by_endpoint_) {
-        result.push_back(info);
+    if (history) *history = history_;
+    for (const auto& [endpoint, mounts] : segments_by_endpoint_) {
+        for (const auto& [generation, info] : mounts) {
+            result.push_back(info);
+        }
     }
     return result;
 }
 
-void StandbySegmentRegistry::Clear() {
+void StandbySegmentRegistry::Clear(const SegmentGenerationHistory& history) {
     std::lock_guard<std::shared_mutex> lock(mutex_);
     segments_by_endpoint_.clear();
-    unmounted_generation_by_endpoint_.clear();
-    endpoint_by_segment_name_.clear();
+    history_ = history;
 }
 
 }  // namespace mooncake

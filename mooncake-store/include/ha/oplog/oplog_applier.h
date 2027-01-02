@@ -63,7 +63,8 @@ class OpLogApplier {
      * @brief Load segment registry from snapshot baseline.
      * Clears existing registry and replaces with given segments.
      */
-    void LoadSegmentRegistry(const std::vector<StandbySegmentInfo>& segments);
+    void LoadSegmentRegistry(const std::vector<StandbySegmentInfo>& segments,
+                             const SegmentGenerationHistory& history = {});
 
    private:
     /**

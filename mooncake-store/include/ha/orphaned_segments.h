@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -47,23 +48,33 @@ struct OrphanedSegment {
 // Callers hold the master's state lock: shared to read, exclusive to change.
 class OrphanedSegments {
    public:
-    // Replaces every orphan with `orphans`, whose names and endpoints are
-    // unique.
+    // Versioned mounts retain the client's segment ID across failover.
+    // Legacy snapshots only have the endpoint and name aliases.
     void Reset(std::vector<OrphanedSegment> orphans) {
+        by_id_.clear();
         by_name_.clear();
         name_by_endpoint_.clear();
         for (auto& orphan : orphans) {
+            if (orphan.info.segment_id) {
+                by_id_.emplace(*orphan.info.segment_id, std::move(orphan));
+                continue;
+            }
             const std::string name = orphan.info.segment_name;
             name_by_endpoint_[orphan.info.transport_endpoint] = name;
             by_name_[name] = std::move(orphan);
         }
     }
 
-    bool empty() const { return by_name_.empty(); }
+    bool empty() const { return by_name_.empty() && by_id_.empty(); }
 
     // Visits each orphaned segment that still accounts for non-zero memory.
     template <typename Func>
     void ForEachChargedSegment(Func&& fn) const {
+        for (const auto& [id, orphan] : by_id_) {
+            if (orphan.charged_bytes > 0) {
+                fn(orphan.info.segment_name, orphan.charged_bytes);
+            }
+        }
         for (const auto& [name, orphan] : by_name_) {
             if (orphan.charged_bytes > 0) {
                 fn(name, orphan.charged_bytes);
@@ -71,17 +82,37 @@ class OrphanedSegments {
         }
     }
 
-    // The orphan at exactly `endpoint`, or nullptr. A later restore onto the
-    // same endpoint takes over its allocator, lifetime, charge, and replicas,
-    // so the buffers restored before stay alive and are still re-adopted.
+    // Legacy snapshots have only the endpoint to identify a previous mount.
     const OrphanedSegment* FindAtEndpoint(const std::string& endpoint) const {
         auto it = name_by_endpoint_.find(endpoint);
         return it == name_by_endpoint_.end() ? nullptr : FindByName(it->second);
     }
 
+    // Only an unchanged mount can keep an earlier restore's allocator and
+    // replica index. A reused address may refer to entirely different bytes.
+    const OrphanedSegment* FindPrevious(const StandbySegmentInfo& info) const {
+        const auto* previous = info.segment_id
+                                   ? FindById(*info.segment_id)
+                                   : FindAtEndpoint(info.transport_endpoint);
+        if (!previous) return nullptr;
+        const auto& prior = previous->info;
+        if (prior.transport_endpoint != info.transport_endpoint ||
+            prior.segment_generation.value_or(0) !=
+                info.segment_generation.value_or(0) ||
+            (info.segment_id &&
+             (prior.base != info.base || prior.capacity != info.capacity ||
+              prior.segment_name != info.segment_name))) {
+            return nullptr;
+        }
+        return previous;
+    }
+
     // Validates that a client presenting `segment` does not contradict an
     // orphan it names, or name two different ones.
     ErrorCode Validate(const Segment& segment) const {
+        if (const auto* chunk = FindById(segment.id)) {
+            return CheckMatch(*chunk, segment);
+        }
         const OrphanedSegment* by_endpoint =
             FindAtEndpoint(segment.te_endpoint);
         const OrphanedSegment* by_name = FindByName(segment.name);
@@ -96,7 +127,8 @@ class OrphanedSegments {
 
     // The orphan matching `segment`, or nullptr when none matches.
     const OrphanedSegment* Find(const Segment& segment) const {
-        const OrphanedSegment* orphan = FindByName(segment.name);
+        const OrphanedSegment* orphan = FindById(segment.id);
+        if (!orphan) orphan = FindByName(segment.name);
         return orphan != nullptr &&
                        CheckMatch(*orphan, segment) == ErrorCode::OK
                    ? orphan
@@ -109,6 +141,7 @@ class OrphanedSegments {
         if (Find(segment) == nullptr) {
             return;
         }
+        if (by_id_.erase(segment.id)) return;
         OrphanedSegment orphan = std::move(by_name_.at(segment.name));
         name_by_endpoint_.erase(orphan.info.transport_endpoint);
         by_name_.erase(segment.name);
@@ -122,7 +155,8 @@ class OrphanedSegments {
         }
         if (orphan.info.segment_name != segment.name ||
             orphan.info.transport_endpoint != segment.te_endpoint ||
-            orphan.info.capacity != segment.size) {
+            orphan.info.capacity != segment.size ||
+            (orphan.info.base && *orphan.info.base != segment.base)) {
             return ErrorCode::INVALID_PARAMS;
         }
         return ErrorCode::OK;
@@ -133,6 +167,12 @@ class OrphanedSegments {
         return it == by_name_.end() ? nullptr : &it->second;
     }
 
+    const OrphanedSegment* FindById(const UUID& id) const {
+        auto it = by_id_.find(id);
+        return it == by_id_.end() ? nullptr : &it->second;
+    }
+
+    std::map<UUID, OrphanedSegment> by_id_;
     std::unordered_map<std::string, OrphanedSegment> by_name_;
     std::unordered_map<std::string, std::string> name_by_endpoint_;
 };

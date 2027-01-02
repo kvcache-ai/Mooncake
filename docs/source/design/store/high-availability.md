@@ -81,6 +81,10 @@ sequenceDiagram
 
 The candidate renews its lease during recovery so a long catch-up does not silently outlive the session. The serving transition is gated against concurrent shutdown or lease-loss handling. Invalid replica endpoints whose segments are absent from the restored registry are filtered during restoration. Master serving readiness does not mean every restored memory replica is already readable: even when its segment is present in the registry, the owning client must successfully call `ReMountSegment` to refresh its segment and memory-handle state. Until then, replica lookup can return `REPLICA_IS_NOT_READY`.
 
+Each logged memory mount has a generation. Several chunks can share a transport endpoint, so unmounting one generation leaves the others available. A standby accepts a `PUT_END` that arrives before its `SEGMENT_MOUNT` and filters replicas whose generation has already been unmounted. At promotion, only replicas matching a live mount can be restored. Snapshots preserve retired generations and the highest generation seen, even when no keys or segments remain.
+
+Upgrade standbys before the primary. Records without a generation retain legacy endpoint matching and cannot distinguish reuse of the same address. Older masters cannot enforce generation checks and may reject snapshots with multiple chunks on one endpoint. Keep a compatible recovery baseline if rollback is required.
+
 (store-ha-client-failover)=
 ### Client failover and replica readiness
 

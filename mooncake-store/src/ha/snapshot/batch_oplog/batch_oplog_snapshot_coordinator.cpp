@@ -487,8 +487,9 @@ BatchOpLogSnapshotCoordinator::RunPhase2Stage(
             .cursor = view.applied_prefix,
             .producer_view_version = producer_view_version,
             .metadata_store = view.metadata_store,
-            .segments = view.segment_registry.GetAllSegments(),
         };
+        source.segments =
+            view.segment_registry.GetAllSegments(&source.segment_history);
 
         active_candidate_prefix = artifact_prefix;
         const auto stage_start = std::chrono::steady_clock::now();
