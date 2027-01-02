@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -8,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ha/segment_generation.h"
 #include "replica.h"
 #include "types.h"
 #include "weight_metadata_store.h"
@@ -66,8 +68,15 @@ struct StandbySegmentInfo {
     bool is_memory_segment{false};
     std::string file_path;  // empty for memory segments
 
+    // Zero/absent is the legacy endpoint-only format. Preserve the original
+    // chunk identity so a reconnect can adopt the correct generation.
+    struct_pack::compatible<uint64_t, 7> segment_generation{};
+    struct_pack::compatible<UUID, 8> segment_id{};
+    struct_pack::compatible<uint64_t, 9> base{};
+
     YLT_REFL(StandbySegmentInfo, segment_name, transport_endpoint, capacity,
-             is_memory_segment, file_path);
+             is_memory_segment, file_path, segment_generation, segment_id,
+             base);
 };
 
 /**
@@ -96,8 +105,10 @@ struct StandbySnapshot {
     struct_pack::compatible<WeightMetadataSnapshot, 1> weight_metadata;
     struct_pack::compatible<ObjectReplicaSnapshot, 2> object_storage;
 
+    struct_pack::compatible<SegmentGenerationHistory, 10> segment_history{};
+
     YLT_REFL(StandbySnapshot, oplog_sequence_id, segments, objects,
-             weight_metadata, object_storage);
+             weight_metadata, object_storage, segment_history);
 };
 
 /**
@@ -151,19 +162,28 @@ class StandbySegmentRegistry {
 
     // Segment lifecycle events
     void OnSegmentMount(const StandbySegmentInfo& info);
-    void OnSegmentUnmount(const std::string& transport_endpoint);
+    void OnSegmentUnmount(const std::string& transport_endpoint,
+                          uint64_t generation = 0);
+    // A PUT_END can precede its MOUNT. Only an observed UNMOUNT proves
+    // the replica stale while replay is still in progress.
+    bool FilterRetiredReplicas(std::vector<Replica::Descriptor>& replicas);
     void OnSegmentUpdate(const StandbySegmentInfo& info);
 
     // Queries
     bool HasSegment(const std::string& transport_endpoint) const;
+    // For single-segment callers. Promotion and snapshots need every chunk.
     std::optional<StandbySegmentInfo> GetSegment(
         const std::string& transport_endpoint) const;
-    std::vector<StandbySegmentInfo> GetAllSegments() const;
-    void Clear();
+    // A recoverable cursor needs both the live mounts and their history.
+    std::vector<StandbySegmentInfo> GetAllSegments(
+        SegmentGenerationHistory* history = nullptr) const;
+    void Clear(const SegmentGenerationHistory& history = {});
 
    private:
     mutable std::shared_mutex mutex_;
-    std::unordered_map<std::string, StandbySegmentInfo> segments_by_endpoint_;
+    std::unordered_map<std::string, std::map<uint64_t, StandbySegmentInfo>>
+        segments_by_endpoint_;
+    SegmentGenerationHistory history_;
 };
 
 /**

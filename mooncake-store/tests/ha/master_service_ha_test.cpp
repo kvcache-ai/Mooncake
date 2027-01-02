@@ -2487,8 +2487,8 @@ TEST_F(MasterServiceHATest,
                       .set_cluster_id("offboarding_retry_unmount_oplog")
                       .build();
     MasterService service(config);
-    auto writer = InstallRejectOnceWriter(
-        service, std::make_shared<FakeBatchHaKvBackend>());
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto writer = InstallRejectOnceWriter(service, backend);
     ASSERT_NE(writer, nullptr);
 
     auto& metrics = MasterMetricManager::instance();
@@ -2498,6 +2498,14 @@ TEST_F(MasterServiceHATest,
     ASSERT_TRUE(service.MountSegment(segment, client_id).has_value());
     ASSERT_EQ(metrics.get_total_mem_capacity(),
               baseline_capacity + static_cast<int64_t>(segment.size));
+
+    OpLogBatchStorage storage("offboarding_retry_unmount_oplog", *backend);
+    OpLogBatchRecord batch;
+    ASSERT_NO_FATAL_FAILURE(ReadBatchEventually(storage, 1, batch));
+    auto mount =
+        struct_pack::deserialize<SegmentMountOp>(batch.entries.at(0).payload);
+    ASSERT_TRUE(mount);
+    ASSERT_GT(mount->segment_generation.value_or(0), 0u);
 
     const auto liveness = ClientRecordForTesting(service, client_id);
     ASSERT_TRUE(liveness);
@@ -2526,6 +2534,11 @@ TEST_F(MasterServiceHATest,
     EXPECT_EQ(blocked_mount.error(), ErrorCode::INVALID_PARAMS);
 
     ASSERT_TRUE(ProcessClientOffboardingForTesting(service, job));
+    ASSERT_NO_FATAL_FAILURE(ReadBatchEventually(storage, 2, batch));
+    auto unmount =
+        struct_pack::deserialize<SegmentUnmountOp>(batch.entries.at(0).payload);
+    ASSERT_TRUE(unmount);
+    EXPECT_EQ(unmount->segment_generation, mount->segment_generation);
     EXPECT_EQ(metrics.get_total_mem_capacity(), baseline_capacity);
     ASSERT_TRUE(
         service.MountSegment(replacement, replacement_client).has_value());
@@ -2865,6 +2878,319 @@ TEST_F(MasterServiceHATest, RemountMakesRestoredMemoryReplicaReady) {
                   .buffer_descriptor.buffer_address_,
               kDefaultSegmentBase);
     EXPECT_EQ(ProjectedAllocatedMem(service) - metric_before, 3072);
+}
+
+TEST_F(MasterServiceHATest, LatePutEndCannotReviveUnmountedMemory) {
+    const std::string cluster = "late_put";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService primary(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster)
+                              .set_oplog_batch_max_entries(1)
+                              .build());
+    MasterServiceTestPeer::PauseReplicaCleanup(primary);
+    auto* writer = InstallGatedWriter(primary, backend);
+    ASSERT_NE(nullptr, writer);
+    const auto old = MakeSegment("shared");
+    const auto owner = generate_uuid();
+    ASSERT_TRUE(primary.MountSegment(old, owner));
+    ASSERT_TRUE(writer->RunCallbacksThrough(1));
+    PutObjectOnSegment(primary, owner, "old", old.name);
+    ASSERT_TRUE(writer->RunCallbacksThrough(2));
+    ASSERT_TRUE(primary.UnmountSegment(old.id, owner));
+    ASSERT_TRUE(writer->RunCallbacksThrough(3));
+    const auto next = MakeSegment(old.name, old.base);
+    const auto new_owner = generate_uuid();
+    ASSERT_TRUE(primary.MountSegment(next, new_owner));
+    ASSERT_TRUE(writer->RunCallbacksThrough(4));
+    PutObjectOnSegment(primary, new_owner, "live", next.name);
+
+    // Re-sequence real journal payloads to exercise both sides of the race.
+    OpLogBatchStorage storage(cluster, *backend);
+    std::vector<OpLogEntry> entries;
+    for (uint64_t id = 1; id <= 5; ++id) {
+        OpLogBatchRecord batch;
+        ASSERT_NO_FATAL_FAILURE(ReadBatchEventually(storage, id, batch));
+        ASSERT_EQ(batch.entries.size(), 1u);
+        entries.push_back(std::move(batch.entries.front()));
+    }
+    ASSERT_EQ(entries[1].op_type, OpType::PUT_END);
+    ASSERT_EQ(entries[2].op_type, OpType::SEGMENT_UNMOUNT);
+    for (size_t put_index : {1u, 2u, 3u}) {
+        SCOPED_TRACE(put_index);
+        StandbyMetadataStore standby;
+        OpLogApplier applier(&standby, cluster);
+        auto replay = entries;
+        std::rotate(replay.begin() + 1, replay.begin() + 2,
+                    replay.begin() + put_index + 1);
+        for (auto& entry : replay) {
+            entry.sequence_id = applier.GetExpectedSequenceId();
+            ASSERT_TRUE(applier.ApplyOpLogEntry(entry));
+        }
+        if (put_index > 1) {
+            EXPECT_FALSE(standby.Exists("default", "old"));
+        }
+        ASSERT_TRUE(standby.Exists("default", "live"));
+        MasterService promoted(
+            MasterServiceConfig::builder().set_enable_ha(false).build());
+        ReplicaID max_id = 0;
+        ASSERT_TRUE(standby.ValidateReplicaIds(max_id));
+        EXPECT_TRUE(promoted.RestoreFromBatchOpLogPromotion(
+            standby, {.batch_id = 5, .last_seq = 5},
+            applier.GetSegmentRegistry().GetAllSegments(), max_id, 1));
+        EXPECT_EQ(ReplicaCountForTesting(promoted, kDefaultTenant, "old"), 0);
+        EXPECT_EQ(ReplicaCountForTesting(promoted, kDefaultTenant, "live"), 1);
+    }
+}
+
+TEST_F(MasterServiceHATest, LegacyPromotionUsesCursorWithoutGenerationHistory) {
+    const std::string cluster = "legacy_cursor";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService promoted(MasterServiceConfig::builder()
+                               .set_enable_ha(true)
+                               .set_enable_oplog(true)
+                               .set_cluster_id(cluster)
+                               .set_oplog_batch_max_entries(1)
+                               .build());
+    ASSERT_NE(InstallGatedWriter(promoted, backend), nullptr);
+    StandbyMetadataStore empty;
+    ASSERT_TRUE(promoted.RestoreFromBatchOpLogPromotion(
+        empty, {.batch_id = 5, .last_seq = 5}, {}, 0));
+    PrepareSimpleSegment(promoted);
+    OpLogBatchStorage storage(cluster, *backend);
+    OpLogBatchRecord batch;
+    ASSERT_NO_FATAL_FAILURE(ReadBatchEventually(storage, 1, batch));
+    ASSERT_EQ(1u, batch.entries.size());
+    ASSERT_EQ(OpType::SEGMENT_MOUNT, batch.entries[0].op_type);
+    auto mount =
+        struct_pack::deserialize<SegmentMountOp>(batch.entries[0].payload);
+    ASSERT_TRUE(mount);
+    EXPECT_GT(mount->segment_generation.value_or(0), 5u);
+}
+
+TEST_F(MasterServiceHATest, PromotionDoesNotReuseAnUnmountedGeneration) {
+    const std::string cluster = "generation_gaps";
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    BatchOpLogPromotionHandoff handoff;
+    handoff.metadata_store = std::make_unique<StandbyMetadataStore>();
+    OpLogApplier standby(handoff.metadata_store.get(), cluster);
+    auto replay = [&](const auto& backend) {
+        OpLogBatchStorage storage(cluster, *backend);
+        for (uint64_t id : {1u, 2u}) {
+            OpLogBatchRecord batch;
+            ASSERT_NO_FATAL_FAILURE(ReadBatchEventually(storage, id, batch));
+            ASSERT_EQ(batch.entries.size(), 1u);
+            auto& entry = batch.entries.front();
+            entry.sequence_id = standby.GetExpectedSequenceId();
+            ASSERT_TRUE(standby.ApplyOpLogEntry(entry));
+        }
+    };
+    {
+        auto backend = std::make_shared<FakeBatchHaKvBackend>();
+        MasterService primary(config);
+        auto* writer = InstallGatedWriter(primary, backend);
+        ASSERT_NE(writer, nullptr);
+        // Failed opens consume generations without advancing the cursor.
+        for (int i = 0; i < 2; ++i) {
+            EXPECT_FALSE(
+                primary.MountSegment(MakeSegment("bad", 0), generate_uuid()));
+        }
+        auto old = PrepareSimpleSegment(primary, "shared");
+        ASSERT_TRUE(writer->RunCallbacksThrough(1));
+        ASSERT_TRUE(primary.UnmountSegment(old.segment_id, old.client_id));
+        ASSERT_NO_FATAL_FAILURE(replay(backend));
+    }
+    handoff.applied_cursor = {.batch_id = 2, .last_seq = 2};
+    handoff.segments =
+        standby.GetSegmentRegistry().GetAllSegments(&handoff.segment_history);
+    ASSERT_TRUE(handoff.segments.empty());
+    const auto retired = handoff.segment_history.max_generation;
+    ASSERT_GT(retired, handoff.applied_cursor.last_seq);
+    ASSERT_TRUE(handoff.segment_history.IsRetired(retired));
+
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService promoted(config);
+    auto* writer = InstallGatedWriter(promoted, backend);
+    ASSERT_NE(writer, nullptr);
+    ASSERT_TRUE(promoted.RestoreFromBatchOpLogPromotion(handoff));
+    auto next = PrepareSimpleSegment(promoted, "shared");
+    ASSERT_TRUE(writer->RunCallbacksThrough(1));
+    PutObject(promoted, next.client_id, "after");
+    ASSERT_NO_FATAL_FAILURE(replay(backend));
+    auto mounted = standby.GetSegmentRegistry().GetSegment("shared");
+    ASSERT_TRUE(mounted);
+    EXPECT_GT(mounted->segment_generation.value_or(0), retired);
+    EXPECT_TRUE(handoff.metadata_store->Exists("default", "after"));
+}
+
+TEST_F(MasterServiceHATest, MountRetryAfterPromotionPreservesGeneration) {
+    const std::string cluster = "mount_retry_after_promotion";
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster)
+                      .build();
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    const auto segment = MakeSegment("retry");
+    const auto owner = generate_uuid();
+    BatchOpLogPromotionHandoff handoff;
+    handoff.metadata_store = std::make_unique<StandbyMetadataStore>();
+    OpLogApplier standby(handoff.metadata_store.get(), cluster);
+    OpLogBatchStandbyReader reader(cluster, *backend, standby);
+    auto replay_mount = [&] {
+        const auto poll = reader.PollOnce();
+        ASSERT_EQ(ErrorCode::OK, poll.error);
+        ASSERT_EQ(1u, poll.applied_entries);
+        handoff.applied_cursor = poll.durable_prefix;
+        handoff.segments = standby.GetSegmentRegistry().GetAllSegments(
+            &handoff.segment_history);
+    };
+    {
+        MasterService primary(config);
+        auto* writer = InstallGatedWriter(primary, backend);
+        ASSERT_NE(nullptr, writer);
+        ASSERT_TRUE(primary.MountSegment(segment, owner));
+        ASSERT_TRUE(writer->RunCallbacksThrough(1));
+        ASSERT_NO_FATAL_FAILURE(replay_mount());
+    }
+    ASSERT_EQ(1u, handoff.segments.size());
+    const auto generation = handoff.segments.front().segment_generation;
+    ASSERT_NE(0u, generation.value_or(0));
+    {
+        MasterService promoted(config);
+        auto* writer = InstallGatedWriter(promoted, backend);
+        ASSERT_NE(nullptr, writer);
+        ASSERT_TRUE(promoted.RestoreFromBatchOpLogPromotion(handoff));
+
+        // The first mount was durable, but its reply was lost before failover.
+        EXPECT_EQ(tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS),
+                  promoted.MountSegment(segment, owner));
+        EXPECT_TRUE(promoted.ReMountSegment({segment}, owner));
+        ASSERT_TRUE(writer->RunCallbacksThrough(2));
+        ASSERT_NO_FATAL_FAILURE(replay_mount());
+    }
+    MasterService next(config);
+    EXPECT_TRUE(next.RestoreFromBatchOpLogPromotion(handoff));
+    ASSERT_EQ(1u, handoff.segments.size());
+    EXPECT_EQ(segment.id, handoff.segments.front().segment_id);
+    EXPECT_EQ(generation, handoff.segments.front().segment_generation);
+}
+
+TEST_F(MasterServiceHATest, SharedEndpointRemountPreservesBothChunks) {
+    auto first = MakeSegment("shared");
+    auto second = MakeSegment("shared", first.base + first.size, 12 << 20);
+    std::vector<StandbySegmentInfo> segments;
+    std::vector<StandbyObjectEntry> objects;
+    for (const auto& chunk : {first, second}) {
+        const uint64_t gen = segments.size() + 1;
+        auto info = MakeStandbyMemorySegment(chunk.te_endpoint, chunk.size);
+        info.segment_generation = gen;
+        info.segment_id = chunk.id;
+        info.base = chunk.base;
+        segments.push_back(info);
+        // Combined usage exceeds the capacity of either individual chunk.
+        auto object =
+            MakeStandbyObject(std::to_string(gen), chunk.te_endpoint, 9 << 20);
+        auto& replica = object.metadata.replicas.front();
+        replica.id = gen;
+        replica.get_memory_descriptor().segment_generation = gen;
+        replica.get_memory_descriptor().buffer_descriptor.buffer_address_ =
+            chunk.base;
+        objects.push_back(std::move(object));
+    }
+    for (bool batch : {false, true}) {
+        SCOPED_TRACE(batch);
+        const std::string cluster = "remount_chunks";
+        auto backend = std::make_shared<FakeBatchHaKvBackend>();
+        MasterService promoted(MasterServiceConfig::builder()
+                                   .set_enable_ha(true)
+                                   .set_enable_oplog(true)
+                                   .set_cluster_id(cluster)
+                                   .set_oplog_batch_max_entries(2)
+                                   .build());
+        ASSERT_NE(InstallGatedWriter(promoted, backend), nullptr);
+        if (batch) {
+            StandbyMetadataStore store;
+            for (const auto& object : objects) {
+                ASSERT_TRUE(store.PutMetadata(object.tenant_id, object.key,
+                                              object.metadata));
+            }
+            ASSERT_TRUE(promoted.RestoreFromBatchOpLogPromotion(
+                store, {.batch_id = 4, .last_seq = 4}, segments, 2, 1));
+        } else {
+            ASSERT_TRUE(
+                promoted.RestoreFromStandbySnapshot(objects, 4, segments));
+        }
+        const UUID owner = generate_uuid();
+        EXPECT_FALSE(promoted.GetReplicaList("1", kDefaultTenant));
+        auto wrong = second;
+        wrong.base = first.base;
+        EXPECT_FALSE(promoted.ReMountSegment({first, wrong}, owner));
+        ASSERT_TRUE(promoted.ReMountSegment({second, first}, owner));
+        OpLogBatchStorage storage(cluster, *backend);
+        OpLogBatchRecord remount;
+        ASSERT_NO_FATAL_FAILURE(ReadBatchEventually(storage, 1, remount));
+        ASSERT_EQ(remount.entries.size(), 2u);
+        for (size_t i = 0; i < 2; ++i) {
+            auto op = struct_pack::deserialize<SegmentMountOp>(
+                remount.entries[i].payload);
+            ASSERT_TRUE(op);
+            EXPECT_EQ(op->segment_id, segments[1 - i].segment_id);
+            EXPECT_EQ(op->segment_generation,
+                      segments[1 - i].segment_generation);
+        }
+        for (const auto& object : objects) {
+            ASSERT_TRUE(promoted.GetReplicaList(object.key, kDefaultTenant));
+            auto replicas = ReplicaDescriptorsForTesting(
+                promoted, kDefaultTenant, object.key);
+            ASSERT_EQ(replicas.size(), 1u);
+            EXPECT_EQ(replicas[0].get_memory_descriptor().segment_generation,
+                      object.metadata.replicas[0]
+                          .get_memory_descriptor()
+                          .segment_generation);
+        }
+        ASSERT_TRUE(promoted.UnmountSegment(second.id, owner));
+        EXPECT_TRUE(promoted.GetReplicaList("1", kDefaultTenant));
+        EXPECT_FALSE(promoted.GetReplicaList("2", kDefaultTenant));
+    }
+}
+
+TEST_F(MasterServiceHATest, RetiredReplicasNeedNoAdditionalRepairBatch) {
+    // A durable unmount can cover more keys than fit in one atomic repair.
+    std::vector<StandbyObjectEntry> objects;
+    for (uint64_t i = 1; i <= 1025; ++i) {
+        auto object = MakeStandbyObject(std::to_string(i), "retired");
+        auto& replica = object.metadata.replicas[0];
+        replica.id = i;
+        replica.get_memory_descriptor().segment_generation = 1;
+        objects.push_back(std::move(object));
+    }
+    MasterService promoted(MasterServiceConfig::builder()
+                               .set_enable_ha(true)
+                               .set_enable_oplog(true)
+                               .build());
+    SegmentGenerationHistory history;
+    history.Retire(1);
+    ASSERT_TRUE(
+        promoted.RestoreFromStandbySnapshot(objects, 1027, {}, {}, history));
+    EXPECT_EQ(ReplicaCountForTesting(promoted, kDefaultTenant, "1"), 0);
+
+    auto mixed = objects.front();
+    auto peer = MakeStandbyMemoryReplica("peer");
+    peer.id = 1026;
+    mixed.metadata.replicas.push_back(peer);
+    ASSERT_TRUE(promoted.RestoreFromStandbySnapshot(
+        {mixed}, 1028, {MakeStandbyMemorySegment("peer")}, {}, history));
+    auto survivors =
+        ReplicaDescriptorsForTesting(promoted, kDefaultTenant, "1");
+    ASSERT_EQ(1u, survivors.size());
+    EXPECT_EQ(peer.id, survivors.front().id);
 }
 
 TEST_F(MasterServiceHATest, RemountMatchesSharedEndpointRangesByAddress) {

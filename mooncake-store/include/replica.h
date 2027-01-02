@@ -538,7 +538,10 @@ struct DfsReplicaData {
 struct MemoryDescriptor {
     AllocatedBuffer::Descriptor buffer_descriptor;
     struct_pack::compatible<SegmentLocality, 1> locality;
-    YLT_REFL(MemoryDescriptor, buffer_descriptor, locality);
+    // Version 6 stays strictly above all existing compatible versions (1..5) in
+    // enclosing MetadataPayload, StandbyObjectMetadata, and StandbySnapshot.
+    struct_pack::compatible<uint64_t, 6> segment_generation{};
+    YLT_REFL(MemoryDescriptor, buffer_descriptor, locality, segment_generation);
 };
 
 struct NoFDescriptor {
@@ -1405,6 +1408,10 @@ inline Replica::Descriptor Replica::get_descriptor() const {
         if (mem_data.buffer) {
             mem_desc.buffer_descriptor =
                 mem_data.buffer->get_descriptor(&mem_desc.locality);
+            const uint64_t gen = mem_data.buffer->getSegmentGeneration();
+            if (gen != 0) {
+                mem_desc.segment_generation = gen;
+            }
         } else {
             mem_desc.buffer_descriptor.size_ = 0;
             mem_desc.buffer_descriptor.buffer_address_ = 0;

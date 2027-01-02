@@ -41,6 +41,7 @@ struct PromotionContext {
     DurablePrefix applied_cursor;
     ViewVersionId producer_view_version{0};
     ReplicaID max_replica_id{0};
+    SegmentGenerationHistory segment_history{};
 
     bool HasObjectReplicaState() const {
         return metadata_store ? metadata_store->HasObjectReplicaState()

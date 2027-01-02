@@ -19,7 +19,8 @@ RegionKind ClassifyRegion(const Segment& segment) {
 }
 
 RegionResourceSpec MakeResourceSpec(
-    const Segment& segment, ClientSessionSharedPtr owner_session = nullptr) {
+    const Segment& segment, ClientSessionSharedPtr owner_session = nullptr,
+    uint64_t mount_generation = 0) {
     return RegionResourceSpec{segment.id,
                               segment.name,
                               segment.base,
@@ -27,7 +28,8 @@ RegionResourceSpec MakeResourceSpec(
                               segment.te_endpoint,
                               segment.protocol,
                               std::move(owner_session),
-                              segment.locality};
+                              segment.locality,
+                              mount_generation};
 }
 
 bool LocalityConflict(const std::optional<SegmentLocality>& existing,
@@ -165,7 +167,8 @@ ErrorCode SegmentPool::WriteAccess::AdoptSegment(
         }
     }
     auto resource =
-        driver->Adopt(MakeResourceSpec(mounted.segment, mounted.owner_session),
+        driver->Adopt(MakeResourceSpec(mounted.segment, mounted.owner_session,
+                                       mounted.mount_generation),
                       std::move(allocator));
     if (!resource) {
         return resource.error();
@@ -209,7 +212,8 @@ ErrorCode SegmentPool::WriteAccess::PublishNewRegion(
 }
 
 ErrorCode SegmentPool::WriteAccess::MountSegment(
-    const Segment& segment, ClientSessionSharedPtr owner_session) {
+    const Segment& segment, ClientSessionSharedPtr owner_session,
+    uint64_t mount_generation) {
     if (!owner_session) {
         return ErrorCode::INVALID_PARAMS;
     }
@@ -244,13 +248,14 @@ ErrorCode SegmentPool::WriteAccess::MountSegment(
     if (err != ErrorCode::OK) {
         return err;
     }
-    auto resource = driver->Open(MakeResourceSpec(segment, owner_session));
+    auto resource = driver->Open(
+        MakeResourceSpec(segment, owner_session, mount_generation));
     if (!resource) {
         return resource.error();
     }
     MountedRegion mounted{
         segment, owner_session->ClientId(), SegmentStatus::OK, kind,
-        0,       std::move(owner_session)};
+        0,       std::move(owner_session),  mount_generation};
     return PublishNewRegion(mounted, **resource,
                             /*account_capacity_metrics=*/true);
 }
@@ -318,11 +323,12 @@ ErrorCode SegmentPool::WriteAccess::ApplyRemountSegments(
                                   SegmentStatus::OK,
                                   ClassifyRegion(segment),
                                   0,
-                                  owner_session};
+                                  owner_session,
+                                  spec.mount_generation};
             err =
                 AdoptSegment(std::move(mounted), spec.prebuilt_allocator, true);
         } else {
-            err = MountSegment(segment, owner_session);
+            err = MountSegment(segment, owner_session, spec.mount_generation);
         }
 
         if (err == ErrorCode::OK) {

@@ -19,6 +19,7 @@
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/snapshot/batch_oplog/codec.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/batch_oplog/writer.h"
 #include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
 
 namespace mooncake::test {
@@ -439,6 +440,74 @@ TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(0u, result->last_included_seq);
     EXPECT_EQ(0u, metadata.GetKeyCount());
+}
+
+TEST_F(BatchOpLogSnapshotProviderTest,
+       ReplaysSuffixAgainstAllLiveAndRetiredMounts) {
+    LocalFileSnapshotObjectStore objects(root_);
+    EmptyBackend backend;
+    StandbyMetadataStore baseline;
+    BatchOpLogSnapshotSource source{.cursor = {1, 5},
+                                    .metadata_store = baseline};
+    for (uint64_t gen : {1u, 2u}) {
+        StandbySegmentInfo chunk;
+        chunk.segment_name = chunk.transport_endpoint = "ep";
+        chunk.capacity = 4096;
+        chunk.is_memory_segment = true;
+        chunk.segment_generation = gen;
+        chunk.segment_id = UUID{1, gen};
+        chunk.base = gen * chunk.capacity;
+        source.segments.push_back(chunk);
+    }
+    for (uint64_t gen : {7u, 9u, 8u}) source.segment_history.Retire(gen);
+    auto descriptor = BatchOpLogSnapshotWriter(objects).Write(
+        source, "snapshots", "1-7", 1, 42);
+    ASSERT_TRUE(descriptor);
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
+                          *descriptor));
+
+    MetadataPayload put;
+    put.size = 1024;
+    for (uint64_t gen : {1u, 8u}) {
+        auto& replica = put.replicas.emplace_back();
+        replica.id = gen;
+        replica.status = ReplicaStatus::COMPLETE;
+        auto& memory = replica.get_memory_descriptor();
+        memory.segment_generation = gen;
+        memory.buffer_descriptor = {1024, 4096, "tcp", "ep"};
+    }
+    OpLogBatchRecord suffix;
+    suffix.batch_id = 2;
+    suffix.first_seq = suffix.last_seq = 6;
+    auto& entry = suffix.entries.emplace_back();
+    entry.sequence_id = 6;
+    entry.op_type = OpType::PUT_END;
+    entry.object_key = "key";
+    entry.payload = struct_pack::serialize<std::string>(put);
+    entry.checksum = ComputeOpLogChecksum(entry.payload);
+    ASSERT_EQ(ErrorCode::OK, backend.Put(BuildBatchRecordKey("clusterA", 2),
+                                         EncodeOpLogBatchRecord(suffix)));
+    ASSERT_EQ(ErrorCode::OK, backend.Put(BuildDurablePrefixKey("clusterA"),
+                                         EncodeDurablePrefix({2, 6})));
+    BatchOpLogSnapshotProvider provider("clusterA", backend, objects,
+                                        "snapshots");
+    StandbyMetadataStore restored;
+    StandbySegmentRegistry registry;
+    auto result = provider.RestoreBaseline(restored, registry);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(5u, result->last_included_seq);
+    ASSERT_EQ(6u, result->last_applied_seq);
+    SegmentGenerationHistory history;
+    auto chunks = registry.GetAllSegments(&history);
+    ASSERT_EQ(2u, chunks.size());
+    EXPECT_EQ(9u, history.max_generation);
+    EXPECT_EQ(1u, history.retired.size());
+    EXPECT_TRUE(history.IsRetired(8));
+    auto value = restored.GetMetadata("default", "key");
+    ASSERT_TRUE(value);
+    ASSERT_EQ(1u, value->replicas.size());
+    EXPECT_EQ(1u, value->replicas[0].id);
 }
 
 TEST_F(BatchOpLogSnapshotProviderTest, ReturnsFinalCursorAfterSuffixReplay) {

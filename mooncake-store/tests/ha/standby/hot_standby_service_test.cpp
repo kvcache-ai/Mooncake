@@ -684,6 +684,48 @@ TEST_F(HotStandbyServiceTest, TestWarmStart_WithLocalState) {
     EXPECT_EQ(1, metrics.get_oplog_applied_sequence_id());
 }
 
+TEST_F(HotStandbyServiceTest, RestartPreservesRetirementsEvenWithNoKeys) {
+    config_.enable_snapshot_bootstrap = false;
+    config_.oplog_poll_interval_ms = 1;
+    for (bool preserve_cursor : {false, true}) {
+        SCOPED_TRACE(preserve_cursor);
+        auto backend = std::make_shared<FakeHaKvBackend>();
+        auto append = [&](uint64_t id, OpType type, const auto& op) {
+            auto batch = MakeCaptureBatch(
+                id, id, type, "key", struct_pack::serialize<std::string>(op));
+            ASSERT_EQ(ErrorCode::OK,
+                      backend->Put(BuildBatchRecordKey(cluster_id_, id),
+                                   EncodeOpLogBatchRecord(batch)));
+            ASSERT_EQ(ErrorCode::OK,
+                      backend->Put(BuildDurablePrefixKey(cluster_id_),
+                                   EncodeDurablePrefix({id, id})));
+        };
+        append(1, OpType::SEGMENT_UNMOUNT, SegmentUnmountOp{"ep", 7});
+        service_ = CreateOplogFollowingStandby(config_, cluster_id_, backend);
+        ASSERT_EQ(ErrorCode::OK,
+                  service_->Start("primary", oplog_endpoints_, cluster_id_));
+        ASSERT_TRUE(WaitForAppliedSequence(*service_, 1));
+        service_->Stop();
+        if (preserve_cursor) service_->MarkAppliedCursorForRestart();
+
+        SegmentMountOp delayed;
+        delayed.segment_name = delayed.transport_endpoint = "ep";
+        delayed.capacity = 4096;
+        delayed.is_memory_segment = true;
+        delayed.segment_generation = 7;
+        append(2, OpType::SEGMENT_MOUNT, delayed);
+        ASSERT_EQ(ErrorCode::OK,
+                  service_->Start("primary", oplog_endpoints_, cluster_id_));
+        ASSERT_TRUE(WaitForAppliedSequence(*service_, 2));
+        StandbySnapshot out;
+        ASSERT_EQ(ErrorCode::OK, service_->PromoteAndExportSnapshot(out));
+        EXPECT_TRUE(out.segments.empty());
+        ASSERT_TRUE(out.segment_history);
+        EXPECT_EQ(7u, out.segment_history->max_generation);
+        EXPECT_TRUE(out.segment_history->IsRetired(7));
+    }
+}
+
 TEST_F(HotStandbyServiceTest, TestWarmStart_WithoutLocalState) {
     auto backend = std::make_shared<FakeHaKvBackend>();
     ASSERT_EQ(

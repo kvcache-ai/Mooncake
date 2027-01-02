@@ -211,6 +211,14 @@ void OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
 
     // Convert to StandbyObjectMetadata and store
     StandbyObjectMetadata metadata = payload.ToStandbyMetadata();
+    if (segment_registry_.FilterRetiredReplicas(metadata.replicas) &&
+        metadata.replicas.empty()) {
+        // PUT_END replaces the whole object. Do not leave the old value
+        // visible when every replica in the replacement is gone.
+        metadata_store_->Remove(entry.tenant_id, entry.object_key);
+        HAMetricManager::instance().inc_oplog_dropped_put_end();
+        return;
+    }
 
     if (!metadata_store_->PutMetadata(entry.tenant_id, entry.object_key,
                                       metadata)) {
@@ -594,8 +602,9 @@ const StandbySegmentRegistry& OpLogApplier::GetSegmentRegistry() const {
 }
 
 void OpLogApplier::LoadSegmentRegistry(
-    const std::vector<StandbySegmentInfo>& segments) {
-    segment_registry_.Clear();
+    const std::vector<StandbySegmentInfo>& segments,
+    const SegmentGenerationHistory& history) {
+    segment_registry_.Clear(history);
     for (const auto& seg : segments) {
         segment_registry_.OnSegmentMount(seg);
     }
@@ -615,6 +624,9 @@ void OpLogApplier::ApplySegmentMount(const OpLogEntry& entry) {
     info.capacity = op.capacity;
     info.is_memory_segment = op.is_memory_segment;
     info.file_path = op.file_path;
+    info.segment_generation = op.segment_generation;
+    info.segment_id = op.segment_id;
+    info.base = op.base;
     segment_registry_.OnSegmentMount(info);
 }
 
@@ -626,7 +638,8 @@ void OpLogApplier::ApplySegmentUnmount(const OpLogEntry& entry) {
                    << entry.object_key;
         return;
     }
-    segment_registry_.OnSegmentUnmount(op.transport_endpoint);
+    segment_registry_.OnSegmentUnmount(op.transport_endpoint,
+                                       op.segment_generation.value_or(0));
 }
 
 void OpLogApplier::ApplySegmentUpdate(const OpLogEntry& entry) {
@@ -643,6 +656,7 @@ void OpLogApplier::ApplySegmentUpdate(const OpLogEntry& entry) {
     info.capacity = op.capacity;
     info.is_memory_segment = op.is_memory_segment;
     info.file_path = op.file_path;
+    info.segment_generation = op.segment_generation;
     segment_registry_.OnSegmentUpdate(info);
 }
 

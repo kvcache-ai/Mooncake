@@ -81,7 +81,8 @@ std::unique_ptr<RegionResource> MakeNativeResource(
     const RegionResourceSpec& spec,
     std::shared_ptr<BufferAllocatorBase> allocator) {
     auto candidate = std::make_unique<NativeAllocationCandidate>(
-        std::move(allocator), SegmentLifetime(spec.owner_session));
+        std::move(allocator),
+        SegmentLifetime(spec.owner_session, spec.mount_generation));
     return std::make_unique<RegionResource>(std::move(candidate));
 }
 
@@ -89,7 +90,8 @@ std::unique_ptr<RegionResource> MakeCxlResource(
     const RegionResourceSpec& spec,
     std::shared_ptr<BufferAllocatorBase> allocator) {
     auto candidate = std::make_unique<CxlAllocationCandidate>(
-        std::move(allocator), spec.name, SegmentLifetime(spec.owner_session));
+        std::move(allocator), spec.name,
+        SegmentLifetime(spec.owner_session, spec.mount_generation));
     return std::make_unique<RegionResource>(std::move(candidate));
 }
 

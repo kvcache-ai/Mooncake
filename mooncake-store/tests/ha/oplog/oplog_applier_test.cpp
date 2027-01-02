@@ -1428,6 +1428,75 @@ std::string MakeSegmentUpdatePayload(const std::string& segment_name,
     return std::string(result.begin(), result.end());
 }
 
+TEST_F(OpLogApplierTest, UnmountRetiresOnlyItsOwnChunk) {
+    auto apply = [&](OpType type, const auto& op) {
+        return applier_->ApplyOpLogEntry(
+            MakeEntry(applier_->GetExpectedSequenceId(), type, "key",
+                      struct_pack::serialize<std::string>(op)));
+    };
+    auto mount = [](uint64_t gen) {
+        SegmentMountOp op;
+        op.segment_name = op.transport_endpoint = "shared";
+        op.capacity = 4096;
+        op.is_memory_segment = true;
+        op.segment_generation = gen;
+        op.segment_id = UUID{1, gen};
+        op.base = gen * op.capacity;
+        return op;
+    };
+    auto replica = [](uint64_t gen) {
+        Replica::Descriptor desc;
+        desc.id = gen;
+        desc.status = ReplicaStatus::COMPLETE;
+        auto& memory = desc.get_memory_descriptor();
+        memory.buffer_descriptor = {1024, gen * 4096, "tcp", "shared"};
+        memory.segment_generation = gen;
+        return desc;
+    };
+    MetadataPayload put;
+    put.size = 1024;
+    put.replicas = {replica(1)};
+    // A PUT_END may be sequenced even before the first MOUNT.
+    ASSERT_TRUE(apply(OpType::PUT_END, put));
+    EXPECT_TRUE(mock_metadata_store_->Exists("key"));
+    ASSERT_TRUE(apply(OpType::SEGMENT_MOUNT, mount(1)));
+    ASSERT_TRUE(apply(OpType::SEGMENT_MOUNT, mount(2)));
+    const auto& registry = applier_->GetSegmentRegistry();
+    EXPECT_EQ(2u, registry.GetAllSegments().size());
+    ASSERT_TRUE(apply(OpType::PUT_END, put));
+    EXPECT_TRUE(mock_metadata_store_->Exists("key"));
+
+    ASSERT_TRUE(apply(OpType::SEGMENT_UNMOUNT, SegmentUnmountOp{"shared", 2}));
+    ASSERT_TRUE(apply(OpType::SEGMENT_MOUNT, mount(2)));
+    ASSERT_TRUE(apply(OpType::SEGMENT_UPDATE,
+                      SegmentUpdateOp{"shared", "shared", 8192, true, "", 2}));
+    ASSERT_EQ(1u, registry.GetAllSegments().size());
+    EXPECT_EQ(1u,
+              registry.GetAllSegments().front().segment_generation.value_or(0));
+    put.replicas = {replica(2), replica(1), replica(3)};
+    put.replicas.back()
+        .get_memory_descriptor()
+        .buffer_descriptor.transport_endpoint_.clear();
+    ASSERT_TRUE(apply(OpType::PUT_END, put));
+    auto result = mock_metadata_store_->GetMetadata("key");
+    ASSERT_TRUE(result);
+    ASSERT_EQ(1u, result->replicas.size());
+    EXPECT_EQ(1u, result->replicas.front().id);
+    put.replicas = {replica(2)};
+    // CXL uses the segment name as a transport alias.
+    auto& alias =
+        put.replicas.front().get_memory_descriptor().buffer_descriptor;
+    alias.protocol_ = "cxl";
+    alias.transport_endpoint_ = "chunk-name";
+    ASSERT_TRUE(apply(OpType::PUT_END, put));
+    EXPECT_FALSE(mock_metadata_store_->Exists("key"));
+
+    auto& legacy = put.replicas.front().get_memory_descriptor();
+    legacy.segment_generation.reset();
+    ASSERT_TRUE(apply(OpType::PUT_END, put));
+    EXPECT_TRUE(mock_metadata_store_->Exists("key"));
+}
+
 TEST_F(OpLogApplierTest, TestApplySegmentMount) {
     std::string payload =
         MakeSegmentMountPayload("seg1", "192.168.1.1:12345", 1024, true);

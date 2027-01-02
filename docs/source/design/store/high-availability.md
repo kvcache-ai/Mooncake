@@ -81,6 +81,10 @@ sequenceDiagram
 
 The candidate renews its lease during recovery so a long catch-up does not silently outlive the session. The serving transition is gated against concurrent shutdown or lease-loss handling. Invalid replica endpoints whose segments are absent from the restored registry are filtered during restoration. Master serving readiness does not mean every restored memory replica is already readable: even when its segment is present in the registry, the owning client must successfully call `ReMountSegment` to refresh its segment and memory-handle state. Until then, replica lookup can return `REPLICA_IS_NOT_READY`.
 
+Each logged memory mount has a generation. Several chunks can share a transport endpoint, so unmounting one generation leaves the others available. A standby accepts a `PUT_END` that arrives before its `SEGMENT_MOUNT` and filters replicas whose generation has already been unmounted. At promotion, only replicas matching a live mount can be restored. Snapshots preserve retired generations and the highest generation seen, even when no keys or segments remain.
+
+Upgrade standbys before the primary. Records without a generation retain legacy endpoint matching and cannot distinguish reuse of the same address. Older masters cannot enforce generation checks and may reject snapshots with multiple chunks on one endpoint. Keep a compatible recovery baseline if rollback is required.
+
 (store-ha-client-failover)=
 ### Client failover and replica readiness
 
@@ -89,6 +93,8 @@ For etcd HA, clients use an `etcd://` master address and discover the ready lead
 After initial discovery, the client monitors leader view changes through a backend watch, with periodic resynchronization. Before switching to a new endpoint, its master RPC client calls `ServiceReady` and checks the RPC protocol version. The storage heartbeat also rereads the current view and attempts reconnection after repeated ping failures.
 
 The storage-owning client triggers memory-segment recovery automatically: when the new master's heartbeat response reports `NEED_REMOUNT`, the client asynchronously calls `ReMountSegment` for its mounted segments. `LOCAL_DISK` SSD offload uses a separate `FileStorage` heartbeat path: if the master reports `SEGMENT_NOT_FOUND`, it registers the local-disk segment again and starts a metadata scan to re-register offloaded objects. Recovery still depends on the owning client and storage backend; see [SSD metadata recovery](ssd-offload.md#metadata-recovery-on-restart).
+
+If a mount was durable but its reply was lost, retrying `MountSegment` with the same UUID returns `UNAVAILABLE_IN_CURRENT_STATUS` while the restored segment awaits adoption. To preserve its generation and buffers, the owner must retain the original memory and include the segment in its first `ReMountSegment` request to the new primary. Later remount requests in the same session do not add omitted segments.
 
 Requests can fail while election, recovery, or reconnection is in progress. Master readiness, client reconnection, and payload replica readability are separate milestones. End-to-end reads can require additional time after the master becomes ready while owners remount segments or scan disk metadata.
 

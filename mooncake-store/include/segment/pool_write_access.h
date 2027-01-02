@@ -25,12 +25,14 @@ class SegmentPool::WriteAccess final {
         const Segment* segment = nullptr;
         std::shared_ptr<BufferAllocatorBase> prebuilt_allocator;
         std::vector<std::unique_ptr<AllocatedBuffer>>* buffers = nullptr;
+        uint64_t mount_generation{0};
     };
 
     WriteAccess(AccessKey, SegmentPool& segment_pool);
 
     ErrorCode MountSegment(const Segment& segment,
-                           ClientSessionSharedPtr owner_session);
+                           ClientSessionSharedPtr owner_session,
+                           uint64_t mount_generation = 0);
     ErrorCode AdoptSegment(MountedRegion mounted,
                            std::shared_ptr<BufferAllocatorBase> allocator,
                            bool account_capacity_metrics);

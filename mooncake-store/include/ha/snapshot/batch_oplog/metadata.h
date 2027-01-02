@@ -8,6 +8,7 @@
 
 #include <ylt/util/tl/expected.hpp>
 
+#include "ha/segment_generation.h"
 #include "types.h"
 
 namespace mooncake::ha {
@@ -61,6 +62,7 @@ struct BatchOpLogSnapshotManifest {
     std::vector<BatchOpLogSnapshotChunkDescriptor> object_chunks;
     std::optional<BatchOpLogSnapshotObjectDescriptor> weight_metadata;
     std::optional<BatchOpLogSnapshotObjectDescriptor> object_storage;
+    SegmentGenerationHistory segment_history{};
 };
 
 std::string EncodeBatchOpLogSnapshotDescriptor(

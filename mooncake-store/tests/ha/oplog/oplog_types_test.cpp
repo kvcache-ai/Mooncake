@@ -2,9 +2,75 @@
 
 #include <gtest/gtest.h>
 
+#include "metadata_store.h"
 #include "weight_management.h"
 
 namespace mooncake::test {
+
+TEST(OpLogTypesTest, GenerationAppendsAfterExistingNestedWireFields) {
+    // Freeze the old nested shapes. Using today's Replica::Descriptor on both
+    // sides would miss a collision with payload versions 1 through 5.
+    struct OldMemory {
+        AllocatedBuffer::Descriptor buffer;
+        struct_pack::compatible<SegmentLocality, 1> locality;
+    };
+    struct OldReplica {
+        ReplicaID id;
+        std::variant<OldMemory, NoFDescriptor, DiskDescriptor,
+                     LocalDiskDescriptor, DistributedFSDescriptor,
+                     SharedKvDescriptor>
+            data;
+        ReplicaStatus status;
+    };
+    struct OldPayload {
+        UUID client_id;
+        uint64_t size;
+        std::vector<OldReplica> replicas;
+        struct_pack::compatible<std::string, 1> group;
+        struct_pack::compatible<ObjectDataType, 1> type;
+        struct_pack::compatible<bool, 1> pinned;
+        struct_pack::compatible<std::string, 2> session;
+        struct_pack::compatible<uint64_t, 3> checksum;
+        struct_pack::compatible<std::string, 4> affinity;
+        struct_pack::compatible<KVCacheKind, 5> kind;
+    };
+    OldMemory memory{{1024, 8192, "tcp", "ep"}, SegmentLocality{1, {"hca"}}};
+    OldPayload old{{3, 4},
+                   1024,
+                   {{7, memory, ReplicaStatus::COMPLETE}},
+                   "group",
+                   ObjectDataType::KVCACHE,
+                   true,
+                   "session",
+                   42,
+                   "affinity",
+                   KVCacheKind::SWA};
+    auto current =
+        struct_pack::deserialize<MetadataPayload>(struct_pack::serialize(old));
+    ASSERT_TRUE(current);
+    ASSERT_EQ(1u, current->replicas.size());
+    auto& descriptor = current->replicas.front().get_memory_descriptor();
+    EXPECT_FALSE(descriptor.segment_generation);
+    descriptor.segment_generation = 17;
+    auto reader =
+        struct_pack::deserialize<OldPayload>(struct_pack::serialize(*current));
+    ASSERT_TRUE(reader);
+    EXPECT_EQ(struct_pack::serialize(old), struct_pack::serialize(*reader));
+
+    StandbySnapshot snapshot;
+    snapshot.objects.push_back(
+        {"default", "key", current->ToStandbyMetadata()});
+    snapshot.segment_history.emplace().Retire(16);
+    auto restored = struct_pack::deserialize<StandbySnapshot>(
+        struct_pack::serialize(snapshot));
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(restored->segment_history);
+    EXPECT_TRUE(restored->segment_history->IsRetired(16));
+    const auto& meta = restored->objects.at(0).metadata;
+    EXPECT_EQ(meta.kv_cache_kind, KVCacheKind::SWA);
+    EXPECT_EQ(meta.replicas.at(0).get_memory_descriptor().segment_generation,
+              17u);
+}
 
 TEST(OpLogTypesTest, ChecksumRoundTrips) {
     OpLogEntry entry;

@@ -1073,7 +1073,8 @@ class MasterService {
         const std::vector<StandbyObjectEntry>& objects,
         uint64_t initial_oplog_sequence_id,
         const std::vector<StandbySegmentInfo>& segments,
-        const WeightMetadataSnapshot& weight_metadata = {});
+        const WeightMetadataSnapshot& weight_metadata = {},
+        const SegmentGenerationHistory& segment_history = {});
     // Copies objects out of the handoff. The caller keeps ownership so a
     // failed restore or a later lease loss can still PreservePromotionBaseline.
     tl::expected<void, ErrorCode> RestoreFromBatchOpLogPromotion(
@@ -1084,7 +1085,8 @@ class MasterService {
         DurablePrefix applied_cursor,
         const std::vector<StandbySegmentInfo>& segments,
         ReplicaID max_replica_id,
-        size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
+        size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects,
+        const SegmentGenerationHistory& segment_history = {});
 
     /**
      * @brief Query the status of a task
@@ -1146,7 +1148,8 @@ class MasterService {
         const std::vector<StandbySegmentInfo>& segments,
         size_t chunk_object_count,
         std::optional<ReplicaID> expected_max_replica_id,
-        const WeightMetadataSnapshot* legacy_weight_metadata);
+        const WeightMetadataSnapshot* legacy_weight_metadata,
+        const SegmentGenerationHistory& segment_history);
 
     // The restore implementation itself; entered only through
     // RestoreFromStandbyState above.
@@ -1157,10 +1160,12 @@ class MasterService {
         const std::vector<StandbySegmentInfo>& segments,
         size_t chunk_object_count,
         std::optional<ReplicaID> expected_max_replica_id,
-        const WeightMetadataSnapshot* legacy_weight_metadata);
+        const WeightMetadataSnapshot* legacy_weight_metadata,
+        const SegmentGenerationHistory& segment_history);
 
     // Tolerant legacy snapshot restore (#3760), one phase per method so each
     // stays single-purpose.
+    struct RestoreSegments;
     struct LegacyRestoreContext;
     void NoteLegacyStandbyRejection(LegacyRestoreContext& ctx,
                                     const StandbyObjectEntry& entry,
@@ -1181,8 +1186,7 @@ class MasterService {
     tl::expected<void, ErrorCode> PublishRestoredObjects(
         std::vector<PreparedObject>& objects,
         std::vector<std::pair<TenantId, route::ObjectRef>>& installed,
-        const std::unordered_map<std::string, OrphanedSegment*>&
-            orphan_by_alias);
+        const RestoreSegments& segments);
 
     // Shared lookup path for ExistKey/ProbeKey (and their batch variants).
     // When grant_lease is false, the check acquires no read lease and is a
@@ -2325,6 +2329,9 @@ class MasterService {
     const OffloadConfig offload_config_;
     bool direct_ssd_mode_{false};
     SegmentPool segment_pool_;
+    // Serialized by segment pool write access. Restore runs with the master
+    // state lock held exclusively, before any client can register.
+    uint64_t last_mount_generation_{0};
     LocalSsdMountLock local_ssd_mount_lock_;
     LocalSsdManager local_ssd_manager_;
     LocalSsdTaskDispatcher local_ssd_task_dispatcher_;
@@ -2553,6 +2560,7 @@ class MasterService {
         Segment segment;
         std::shared_ptr<BufferAllocatorBase> old_allocator;
         bool expects_orphan = false;
+        uint64_t mount_generation{0};
         std::vector<ReplicaTarget> targets;
         std::vector<AllocatedBuffer::Descriptor> descriptors;
         // Declared before `buffers` so unwinding destroys buffers (returning
@@ -2574,7 +2582,8 @@ class MasterService {
     tl::expected<RemountPrepareStatus, ErrorCode> PrepareRemountPlans(
         const std::vector<Segment>& segments, const UUID& client_id,
         ClientSessionRegistry::Registration& remount,
-        std::vector<RemountSegmentPlan>& plans);
+        std::vector<RemountSegmentPlan>& plans,
+        std::vector<OpLogEntry>* entries = nullptr);
     // Phase 3 of ReMountSegment under exclusive master_state_mutex_: returns
     // true once committed, or false if concurrent state changes require a
     // retry from Phase 1.

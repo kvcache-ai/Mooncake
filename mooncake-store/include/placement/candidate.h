@@ -47,8 +47,9 @@ class AllocationCandidate {
     void InvalidateLifetime() noexcept { lifetime_.Invalidate(); }
     void ReplaceClientSession(ClientSessionSharedPtr session) {
         const bool was_valid = lifetime_.isValid();
+        const uint64_t generation = lifetime_.segment_generation();
         lifetime_.Invalidate();
-        lifetime_ = SegmentLifetime(std::move(session));
+        lifetime_ = SegmentLifetime(std::move(session), generation);
         if (!was_valid) {
             lifetime_.Invalidate();
         }

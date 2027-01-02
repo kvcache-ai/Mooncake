@@ -17,6 +17,7 @@ struct MountedRegion {
     // Assigned by Catalog on registration and each lifecycle transition.
     uint64_t generation{0};
     ClientSessionSharedPtr owner_session;
+    uint64_t mount_generation{0};
 };
 
 struct MountedNoFSegmentSnapshot {

@@ -92,6 +92,10 @@ ErrorCode HotStandbyService::Start(const std::string& primary_address,
     if (!metadata_store_) {
         metadata_store_ = std::make_unique<StandbyMetadataStore>();
     }
+    if (!cluster_id_.empty() && cluster_id_ != cluster_id) {
+        oplog_applier_.reset();
+        preserve_promotion_baseline_ = false;
+    }
     const bool preserve_baseline = preserve_promotion_baseline_;
     batch_standby_reader_.reset();
     if (!preserve_baseline) {
@@ -99,6 +103,7 @@ ErrorCode HotStandbyService::Start(const std::string& primary_address,
         batch_snapshot_baseline_.reset();
         batch_snapshot_producer_view_version_ = 0;
         preserved_segments_.clear();
+        preserved_history_ = {};
     }
 
     last_error_.store(ErrorCode::OK, std::memory_order_release);
@@ -182,44 +187,29 @@ uint64_t HotStandbyService::GetLocalLastAppliedSequenceIdLocked() const {
 ErrorCode HotStandbyService::PrepareBootstrapBaselineLocked(
     uint64_t& baseline_seq_id, const std::function<bool()>& cancelled) {
     const uint64_t local_last_seq_id = GetLocalLastAppliedSequenceIdLocked();
-    const bool has_local_metadata =
-        metadata_store_ && metadata_store_->GetKeyCount() > 0;
+    // An empty object table can still have live mounts or retired generations.
+    // A warm start must reuse the registry covered by the same cursor.
     const bool has_recoverable_local_state =
-        has_local_metadata && local_last_seq_id > 0;
-
-    if (!has_recoverable_local_state && has_local_metadata) {
-        LOG(WARNING)
-            << "Discarding local metadata without recoverable sequence "
-            << "boundary before standby bootstrap";
-        metadata_store_ = std::make_unique<StandbyMetadataStore>();
+        oplog_applier_ && local_last_seq_id > 0;
+    if (!has_recoverable_local_state || preserve_promotion_baseline_) {
+        oplog_applier_ =
+            std::make_unique<OpLogApplier>(metadata_store_.get(), cluster_id_);
     }
-
-    oplog_applier_ =
-        std::make_unique<OpLogApplier>(metadata_store_.get(), cluster_id_);
-    if (batch_oplog_snapshot_provider_ && config_.enable_snapshot_bootstrap) {
-        if (preserve_promotion_baseline_ && metadata_store_ &&
-            batch_snapshot_baseline_) {
-            const uint64_t preserved_seq = batch_snapshot_baseline_->last_seq;
-            oplog_applier_->Recover(preserved_seq);
-            if (!preserved_segments_.empty()) {
-                oplog_applier_->LoadSegmentRegistry(preserved_segments_);
-            }
-            preserved_segments_.clear();
-            preserve_promotion_baseline_ = false;
-            applied_seq_id_.store(preserved_seq, std::memory_order_release);
-            primary_seq_id_.store(preserved_seq, std::memory_order_release);
-            HAMetricManager::instance().set_oplog_applied_sequence_id(
-                static_cast<int64_t>(preserved_seq));
-            baseline_seq_id = preserved_seq;
-            LOG(INFO) << "Standby restart resumes preserved promotion cursor, "
-                      << "applied_seq=" << preserved_seq
-                      << ", batch_id=" << batch_snapshot_baseline_->batch_id;
-            return ErrorCode::OK;
-        }
+    if (preserve_promotion_baseline_ && batch_snapshot_baseline_) {
+        baseline_seq_id = batch_snapshot_baseline_->last_seq;
+        oplog_applier_->Recover(baseline_seq_id);
+        oplog_applier_->LoadSegmentRegistry(preserved_segments_,
+                                            preserved_history_);
+        preserved_segments_.clear();
+        preserved_history_ = {};
         preserve_promotion_baseline_ = false;
+        LOG(INFO) << "Standby restart resumes preserved promotion cursor, "
+                  << "applied_seq=" << baseline_seq_id
+                  << ", batch_id=" << batch_snapshot_baseline_->batch_id;
+    } else if (batch_oplog_snapshot_provider_ &&
+               config_.enable_snapshot_bootstrap) {
         return LoadBatchOpLogSnapshotBaselineLocked(baseline_seq_id, cancelled);
-    }
-    if (has_recoverable_local_state) {
+    } else if (has_recoverable_local_state) {
         LOG(INFO) << "Standby warm start: reuse local metadata (keys="
                   << metadata_store_->GetKeyCount()
                   << "), recover last_seq_id=" << local_last_seq_id;
@@ -669,7 +659,8 @@ void HotStandbyService::MarkAppliedCursorForRestart() {
         return;
     }
     batch_snapshot_baseline_ = *cursor;
-    preserved_segments_ = oplog_applier_->GetSegmentRegistry().GetAllSegments();
+    preserved_segments_ = oplog_applier_->GetSegmentRegistry().GetAllSegments(
+        &preserved_history_);
     preserve_promotion_baseline_ = true;
     LOG(INFO) << "Preserving standby cursor across restart, applied_seq="
               << applied_seq << ", batch_id=" << cursor->batch_id;
@@ -678,7 +669,8 @@ void HotStandbyService::MarkAppliedCursorForRestart() {
 ErrorCode HotStandbyService::PreservePromotionBaseline(
     std::unique_ptr<StandbyMetadataStore> metadata_store,
     DurablePrefix applied_cursor, ViewVersionId producer_view_version,
-    std::vector<StandbySegmentInfo> segments) {
+    std::vector<StandbySegmentInfo> segments,
+    SegmentGenerationHistory segment_history) {
     std::lock_guard<std::mutex> lock(mutex_);
     const StandbyState state = GetState();
     if (state != StandbyState::STOPPED && state != StandbyState::FAILED) {
@@ -693,6 +685,7 @@ ErrorCode HotStandbyService::PreservePromotionBaseline(
     batch_snapshot_baseline_ = applied_cursor;
     batch_snapshot_producer_view_version_ = producer_view_version;
     preserved_segments_ = std::move(segments);
+    preserved_history_ = std::move(segment_history);
     applied_seq_id_.store(applied_cursor.last_seq, std::memory_order_release);
     primary_seq_id_.store(applied_cursor.last_seq, std::memory_order_release);
     preserve_promotion_baseline_ = true;
@@ -827,9 +820,11 @@ ErrorCode HotStandbyService::PromoteAndExportSnapshot(StandbySnapshot& out) {
         out.object_storage = ObjectReplicaSnapshot{};
     }
     if (oplog_applier_) {
-        out.segments = oplog_applier_->GetSegmentRegistry().GetAllSegments();
+        out.segments = oplog_applier_->GetSegmentRegistry().GetAllSegments(
+            &out.segment_history.emplace());
     } else {
         out.segments.clear();
+        out.segment_history.reset();
     }
 
     lock.unlock();
@@ -903,7 +898,9 @@ HotStandbyService::PromoteAndDetachBatchOpLogStore() {
         producer_view_version = current_producer_view;
     }
 
-    auto segments = oplog_applier_->GetSegmentRegistry().GetAllSegments();
+    SegmentGenerationHistory history;
+    auto segments =
+        oplog_applier_->GetSegmentRegistry().GetAllSegments(&history);
     err = CompletePromotionLocked();
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
@@ -915,6 +912,7 @@ HotStandbyService::PromoteAndDetachBatchOpLogStore() {
         .applied_cursor = *applied_cursor,
         .producer_view_version = producer_view_version,
         .max_replica_id = max_replica_id,
+        .segment_history = std::move(history),
     };
     batch_standby_reader_.reset();
     oplog_applier_.reset();
@@ -978,9 +976,11 @@ bool HotStandbyService::ExportStandbySnapshot(StandbySnapshot& out) const {
 
     // Export segments from OpLogApplier's registry (Patch B)
     if (oplog_applier_) {
-        out.segments = oplog_applier_->GetSegmentRegistry().GetAllSegments();
+        out.segments = oplog_applier_->GetSegmentRegistry().GetAllSegments(
+            &out.segment_history.emplace());
     } else {
         out.segments.clear();
+        out.segment_history.reset();
     }
 
     return true;
