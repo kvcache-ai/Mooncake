@@ -1111,5 +1111,57 @@ TEST_F(BatchCounterWait, RejectsInvalidBatchHandles) {
         EXPECT_TRUE(multi.freeBatchID(bad).IsInvalidArgument());
     }
 }
+
+#ifndef USE_EVENT_DRIVEN_COMPLETION
+TEST_F(BatchCounterWait,
+       CompletionWaiterWakesOnSuccessAndFailureAndPollSkipsMutex) {
+    // 1. Waiter parked via waitForCompletionCounter wakes on both success and
+    // failure terminal completion.
+    for (bool fail_last : {false, true}) {
+        auto b = batch(2);
+        ASSERT_TRUE(submit(b, {1, 1}).ok());
+        const size_t base = rdma->tasks.size() - 2;
+        auto& desc = Transport::toBatchDesc(b);
+        std::atomic<bool> woke{false};
+        std::thread waiter([&] {
+            desc.waitForCompletionCounter(2000);
+            woke.store(true, std::memory_order_release);
+        });
+        while (desc.completion_waiters.load(std::memory_order_acquire) == 0) {
+            std::this_thread::yield();
+        }
+        rdma->finish(base, false);
+        EXPECT_FALSE(woke.load(std::memory_order_acquire));
+        rdma->finish(base + 1, fail_last);
+        waiter.join();
+        EXPECT_TRUE(woke.load(std::memory_order_acquire));
+        EXPECT_EQ(query(b).s,
+                  fail_last ? Transport::FAILED : Transport::COMPLETED);
+    }
+
+    // 2. Poll-only batch (completion_waiters == 0) must not acquire
+    // completion_mutex on completion (verified via another thread holding it).
+    auto p = batch(1);
+    ASSERT_TRUE(submit(p, {1}).ok());
+    const size_t poll_task = rdma->tasks.size() - 1;
+    auto& poll_desc = Transport::toBatchDesc(p);
+    std::atomic<bool> lock_held{false};
+    std::atomic<bool> release_lock{false};
+    std::thread holder([&] {
+        std::lock_guard<std::mutex> held(poll_desc.completion_mutex);
+        lock_held.store(true, std::memory_order_release);
+        while (!release_lock.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    });
+    while (!lock_held.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    rdma->finish(poll_task);
+    release_lock.store(true, std::memory_order_release);
+    holder.join();
+    EXPECT_EQ(poll_desc.finished_task_count.load(), 1u);
+    EXPECT_EQ(query(p).s, Transport::COMPLETED);
+}
+#endif
 }  // namespace
 }  // namespace mooncake

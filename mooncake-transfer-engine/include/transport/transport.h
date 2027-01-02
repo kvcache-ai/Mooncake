@@ -482,8 +482,7 @@ class Transport {
             }
             if (batch_completed > 0) {
 #ifndef USE_EVENT_DRIVEN_COMPLETION
-                batch_desc.finished_task_count.fetch_add(
-                    batch_completed, std::memory_order_acq_rel);
+                batch_desc.recordFinishedTasks(batch_completed);
 #else
                 const auto prev = batch_desc.finished_task_count.fetch_add(
                     batch_completed, std::memory_order_acq_rel);
@@ -590,8 +589,7 @@ class Transport {
             // Metrics still need the callback time. A later free or status
             // query would otherwise time the task until that call.
             if (batch_desc.event_enabled) stampMetricsOutcome(task);
-            batch_desc.finished_task_count.fetch_add(1,
-                                                     std::memory_order_acq_rel);
+            batch_desc.recordFinishedTasks(1);
             batch_desc.releaseCompletionLatchToken();
 #else
             // EDC waiters can freeBatchID after the CV without a walk.
@@ -956,11 +954,49 @@ class Transport {
             }
         }
 
-#ifdef USE_EVENT_DRIVEN_COMPLETION
-        // Synchronization primitives for direct notification
+#ifndef USE_EVENT_DRIVEN_COMPLETION
+        uint64_t completionThreshold() const {
+            return event_enabled ? static_cast<uint64_t>(task_list.size())
+                                 : static_cast<uint64_t>(batch_size);
+        }
+
+        void recordFinishedTasks(uint64_t count) {
+            const auto prev =
+                finished_task_count.fetch_add(count, std::memory_order_seq_cst);
+            const uint64_t wake_at = completionThreshold();
+            if (prev < wake_at && prev + count >= wake_at &&
+                completion_waiters.load(std::memory_order_seq_cst) > 0) {
+                {
+                    std::lock_guard<std::mutex> lock(completion_mutex);
+                }
+                completion_cv.notify_all();
+            }
+        }
+
+        void waitForCompletionCounter(int64_t remaining_ms) {
+            const uint64_t wake_at = static_cast<uint64_t>(batch_size);
+            if (!counter_eligible || wake_at == 0 ||
+                task_list.size() != wake_at || remaining_ms <= 0 ||
+                finished_task_count.load(std::memory_order_acquire) >=
+                    wake_at) {
+                return;
+            }
+            std::unique_lock<std::mutex> lock(completion_mutex);
+            completion_waiters.fetch_add(1, std::memory_order_seq_cst);
+            completion_cv.wait_for(
+                lock, std::chrono::milliseconds(remaining_ms), [this, wake_at] {
+                    return finished_task_count.load(
+                               std::memory_order_seq_cst) >= wake_at;
+                });
+            completion_waiters.fetch_sub(1, std::memory_order_relaxed);
+        }
+
+        // Waiter count avoids taking completion_mutex on poll-only batches.
+        std::atomic<uint32_t> completion_waiters{0};
+#endif
+        // Synchronization primitives for completion notification.
         std::mutex completion_mutex;
         std::condition_variable completion_cv;
-#endif
     };
 
    public:

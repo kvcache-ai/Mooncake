@@ -1884,8 +1884,7 @@ void WorkerPool::processCompletions(int thread_id, const ibv_wc *wc_arr,
             if (!pinned_batch_id) return;
             auto &bd = Transport::toBatchDesc(pinned_batch_id);
             if (batch_completed) {
-                bd.finished_task_count.fetch_add(batch_completed,
-                                                 std::memory_order_acq_rel);
+                bd.recordFinishedTasks(batch_completed);
             }
             bd.active_completion_callbacks.fetch_sub(1,
                                                      std::memory_order_acq_rel);
