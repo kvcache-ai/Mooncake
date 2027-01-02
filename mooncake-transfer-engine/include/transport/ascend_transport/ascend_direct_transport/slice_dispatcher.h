@@ -69,10 +69,10 @@ class DefaultSliceDispatcher : public ISliceDispatcher {
     void enqueuePerDevice(std::vector<Transport::Slice*> slice_list);
 
     TransferExecutorBase* transfer_executor_;
-    std::unique_ptr<AscendThreadPool> thread_pool_;
+    std::shared_ptr<AscendThreadPool> thread_pool_;
     std::unique_ptr<AscendThreadPool> memcpy_thread_pool_;
     // Standalone, one entry per logic device. Empty means the shared pools.
-    std::vector<std::unique_ptr<AscendThreadPool>> device_thread_pools_;
+    std::vector<std::shared_ptr<AscendThreadPool>> device_thread_pools_;
     std::vector<std::unique_ptr<AscendThreadPool>> device_memcpy_pools_;
     std::vector<aclrtContext> local_engine_contexts_;
 };

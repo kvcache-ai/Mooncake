@@ -199,18 +199,18 @@ std::vector<std::vector<int>> EngineCpuSets(
 // publish one runner per allocator device slot.
 AllocationAffinityPools BuildAllocationPools(
     const std::vector<std::vector<int>>& engine_cpus,
-    const std::vector<std::unique_ptr<AscendThreadPool>>& pools) {
+    const std::vector<std::shared_ptr<AscendThreadPool>>& pools) {
     AllocationAffinityPools out;
     if (engine_cpus.size() <= 1) {
         if (!engine_cpus.empty() && !engine_cpus.front().empty() &&
             !pools.empty()) {
-            out.shared = MakeAllocationRunner(pools.front().get());
+            out.shared = MakeAllocationRunner(pools.front());
         }
         return out;
     }
     out.per_device.reserve(pools.size());
     for (const auto& pool : pools) {
-        out.per_device.push_back(MakeAllocationRunner(pool.get()));
+        out.per_device.push_back(MakeAllocationRunner(pool));
     }
     return out;
 }
@@ -518,7 +518,7 @@ void AscendDirectTransport::startPools(
             cpus = engine_cpus[i];
         }
         const std::string index = std::to_string(i);
-        transfer_pools_.push_back(std::make_unique<AscendThreadPool>(
+        transfer_pools_.push_back(std::make_shared<AscendThreadPool>(
             options_.thread_pool_size, "tw" + index + "-", cpus));
         copy_pools_.push_back(std::make_unique<AscendThreadPool>(
             kCopyThreadsPerEngine, "tc" + index + "-", cpus));
@@ -593,8 +593,8 @@ void AscendDirectTransport::releaseAllHostPins() {
 }
 
 void AscendDirectTransport::finalizeEngines() {
-    stopPools();
     ClearAllocationAffinityPools(this);
+    stopPools();
     // Local copy streams may still have ACL work queued, so tear them down
     // before dropping the HIXL engines and their contexts, and release host
     // pins only after all ACL streams and HIXL sessions are finalized.

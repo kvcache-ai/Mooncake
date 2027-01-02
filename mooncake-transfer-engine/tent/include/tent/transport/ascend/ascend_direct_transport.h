@@ -297,7 +297,7 @@ class AscendDirectTransport : public Transport {
     std::vector<std::unique_ptr<LocalCopyEngine>> local_copies_;
     // Indexed like engines_: workers that hand remote groups to HIXL, and the
     // workers a local copy spreads its streams over.
-    std::vector<std::unique_ptr<AscendThreadPool>> transfer_pools_;
+    std::vector<std::shared_ptr<AscendThreadPool>> transfer_pools_;
     std::vector<std::unique_ptr<AscendThreadPool>> copy_pools_;
 
     // Maps peer shared host segments on demand. Mutable because
