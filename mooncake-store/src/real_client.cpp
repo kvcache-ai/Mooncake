@@ -9944,10 +9944,28 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
         const auto replica = *best_replica;
         uint64_t total_size = calculate_total_size(replica);
+        const auto &buffers = all_buffers[i];
         const auto &sizes = all_sizes[i];
+        if (buffers.size() != sizes.size()) {
+            LOG(ERROR) << "Mismatched buffers and sizes for key '" << key
+                       << "': buffers=" << buffers.size()
+                       << ", sizes=" << sizes.size();
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            continue;
+        }
         uint64_t dst_total_size = 0;
-        for (auto &size : sizes) {
+        bool size_overflow = false;
+        for (const auto size : sizes) {
+            if (size > std::numeric_limits<uint64_t>::max() - dst_total_size) {
+                size_overflow = true;
+                break;
+            }
             dst_total_size += size;
+        }
+        if (size_overflow) {
+            LOG(ERROR) << "Total buffer size overflow for key '" << key << "'";
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            continue;
         }
         if (dst_total_size < total_size) {
             LOG(ERROR) << "Buffer too small for key '" << key
@@ -9957,7 +9975,6 @@ RealClient::batch_get_into_multi_buffers_internal(
             continue;
         }
         // Create slices for this key's buffer
-        const auto &buffers = all_buffers[i];
         std::vector<Slice> key_slices;
         key_slices.reserve(buffers.size());
         if (replica.is_memory_replica() || replica.is_nof_replica() ||
@@ -10090,16 +10107,31 @@ RealClient::batch_get_into_multi_buffers_internal(
                         tl::make_unexpected(ErrorCode::INVALID_REPLICA);
                     continue;
                 }
+                if (op.buffers.size() != op.sizes.size()) {
+                    LOG(ERROR) << "Mismatched buffers and sizes for key " << key
+                               << ": buffers=" << op.buffers.size()
+                               << ", sizes=" << op.sizes.size();
+                    results[op.original_index] =
+                        tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                    continue;
+                }
                 std::vector<Slice> user_slices;
                 user_slices.reserve(op.buffers.size());
                 size_t slice_total = 0;
+                bool slice_overflow = false;
                 for (size_t j = 0; j < op.buffers.size(); ++j) {
+                    if (op.sizes[j] >
+                        std::numeric_limits<size_t>::max() - slice_total) {
+                        slice_overflow = true;
+                        break;
+                    }
                     user_slices.push_back(Slice{op.buffers[j], op.sizes[j]});
                     slice_total += op.sizes[j];
                 }
-                if (slice_total < op.total_size) {
-                    LOG(ERROR) << "Slice size too small for key " << key
-                               << ": slices=" << slice_total
+                if (slice_overflow || slice_total < op.total_size) {
+                    LOG(ERROR) << "Invalid slice sizes for key " << key
+                               << ": overflow=" << slice_overflow
+                               << ", slices=" << slice_total
                                << ", total=" << op.total_size;
                     results[op.original_index] =
                         tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -10180,6 +10212,11 @@ RealClient::batch_get_into_multi_buffers_internal(
             // Returns false and sets results[original_index] on error.
             auto scatter_to_buffers = [&](const std::string &key, char *src,
                                           const DiskKeyInfo &op) -> bool {
+                if (op.buffers.size() != op.sizes.size()) {
+                    results[op.original_index] =
+                        tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                    return false;
+                }
                 size_t offset = 0;
                 for (size_t j = 0; j < op.buffers.size(); ++j) {
                     if (offset >= op.total_size) break;
@@ -10199,6 +10236,14 @@ RealClient::batch_get_into_multi_buffers_internal(
                         return false;
                     }
                     offset += sz;
+                }
+                if (offset < op.total_size) {
+                    LOG(ERROR) << "Scatter buffers too small for key '" << key
+                               << "': copied=" << offset
+                               << ", required=" << op.total_size;
+                    results[op.original_index] =
+                        tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                    return false;
                 }
                 return true;
             };
