@@ -5,7 +5,8 @@ use super::membership_sync::refresh_live_client_cache;
 use super::publication::Publication;
 use super::state_core::{
     cached_live_client_snapshot, PreferredSegmentSource, ReplicaPlacementCandidate,
-    ReplicaPlacementTarget, ReplicaWriteTarget, StorageRuntimeReservationRequest, WriteMode,
+    ReplicaPlacementTarget, ReplicaWriteTarget, StorageRuntimeReservationRequest, StoreState,
+    WriteMode,
 };
 use super::types::{ObjectRef, ReplicationPolicy};
 use super::MooncakeCompatibilityFacade;
@@ -15,12 +16,15 @@ use super::{
 };
 use crate::observability::{registry, OperationTracker};
 use crate::placement::PlacementPlanner;
+use crate::transport::StoreTransport;
 use mooncake_store_core::{
     ClientLease, ClientLifecycleState, ClientRuntimeId, HandoffPlan, ObjectKey, ObjectRoute,
     ReplicaRoute, Result, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
 };
 use mooncake_store_route::placement::ResolvedReplicationPolicy;
+use mooncake_store_rs_transport::SegmentInfo;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, info_span, warn};
 
@@ -576,32 +580,39 @@ impl StoreClient {
             .unwrap_or(&segment_name.0)
     }
 
-    pub(super) fn replica_transport_open_segment_name(
+    pub(super) fn open_segment_with_info(
         &self,
-        replica: &ReplicaRoute,
-    ) -> Result<String> {
-        self.remote_transport_open_segment_name(&replica.owner, &replica.segment_name)
+        transport: &dyn StoreTransport,
+        segment_name: &str,
+    ) -> Result<(u64, Arc<SegmentInfo>)> {
+        StoreState::open_segment_with_info(&self.state, transport, segment_name)
     }
 
-    pub(super) fn remote_transport_open_segment_name(
+    pub(super) fn replica_transport_open_segment(
+        &self,
+        replica: &ReplicaRoute,
+    ) -> Result<super::state_core::RemoteOpenSegment> {
+        self.remote_transport_open_segment(&replica.owner, &replica.segment_name)
+    }
+
+    pub(super) fn remote_transport_open_segment(
         &self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
-    ) -> Result<String> {
+    ) -> Result<super::state_core::RemoteOpenSegment> {
         if let Some(segment) = self.allocator.lock().announcement(segment_name) {
             if segment.owner == *owner {
-                self.state.lock().cache_segment_target_metadata(
+                let metadata = self.state.lock().cache_segment_target_metadata(
                     owner,
                     segment_name,
                     &segment.target_chunks,
                     segment.transport_endpoint.clone(),
                     segment.transport_segment_descriptor.clone(),
                 );
-                return Ok(Self::transport_open_segment_name(
+                return Ok(super::state_core::RemoteOpenSegment::from_metadata(
                     segment_name,
-                    segment.transport_endpoint.as_deref(),
-                )
-                .to_string());
+                    metadata,
+                ));
             }
         }
         if let Some(metadata) = self
@@ -609,29 +620,28 @@ impl StoreClient {
             .lock()
             .cached_segment_target_metadata(owner, segment_name)
         {
-            return Ok(Self::transport_open_segment_name(
+            return Ok(super::state_core::RemoteOpenSegment::from_metadata(
                 segment_name,
-                metadata.transport_endpoint.as_deref(),
-            )
-            .to_string());
+                metadata,
+            ));
         }
         let segment = self.nodes.get_segment(owner, segment_name)?;
         if let Some(segment) = segment.as_ref() {
-            self.state.lock().cache_segment_target_metadata(
+            let metadata = self.state.lock().cache_segment_target_metadata(
                 owner,
                 segment_name,
                 &segment.target_chunks,
                 segment.transport_endpoint.clone(),
                 segment.transport_segment_descriptor.clone(),
             );
+            return Ok(super::state_core::RemoteOpenSegment::from_metadata(
+                segment_name,
+                metadata,
+            ));
         }
-        Ok(Self::transport_open_segment_name(
-            segment_name,
-            segment
-                .as_ref()
-                .and_then(|segment| segment.transport_endpoint.as_deref()),
-        )
-        .to_string())
+        Ok(super::state_core::RemoteOpenSegment::Fallback(
+            segment_name.0.clone(),
+        ))
     }
 
     pub(super) fn local_transport_open_segment_name(&self, segment_name: &SegmentName) -> String {

@@ -55,9 +55,9 @@ impl StoreClient {
                 state.cached_segment_target_metadata(storage_runtime, segment_name)
             {
                 return Ok((
-                    metadata.target_chunks,
-                    metadata.transport_endpoint,
-                    metadata.transport_segment_descriptor,
+                    metadata.target_chunks.clone(),
+                    metadata.transport_endpoint.clone(),
+                    metadata.transport_segment_descriptor.clone(),
                 ));
             }
         }

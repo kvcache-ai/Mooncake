@@ -125,34 +125,33 @@ impl StoreTransport for CountingTransport {
 #[test]
 fn open_segment_with_info_reuses_cached_segment_info() {
     let transport = CountingTransport::default();
-    let mut state = StoreState::default();
+    let state = Mutex::new(StoreState::default());
 
-    let (handle_a, info_a) = state
-        .open_segment_with_info(&transport, "remote-a")
+    let (handle_a, info_a) = StoreState::open_segment_with_info(&state, &transport, "remote-a")
         .expect("first open should succeed");
-    let (handle_b, info_b) = state
-        .open_segment_with_info(&transport, "remote-a")
+    let (handle_b, info_b) = StoreState::open_segment_with_info(&state, &transport, "remote-a")
         .expect("cached open should succeed");
 
     assert_eq!(handle_a, handle_b);
-    assert_eq!(info_a, info_b);
+    assert!(Arc::ptr_eq(&info_a, &info_b));
     assert_eq!(transport.counts(), (1, 0, 1));
 
-    state.invalidate_remote_segment("remote-a");
-    let (_handle_c, _info_c) = state
-        .open_segment_with_info(&transport, "remote-a")
+    let removed = state.lock().invalidate_remote_segment("remote-a");
+    assert_eq!(removed, vec![handle_a]);
+    StoreState::close_segment_handles(&transport, removed);
+    let (_handle_c, _info_c) = StoreState::open_segment_with_info(&state, &transport, "remote-a")
         .expect("reopen after invalidation should succeed");
 
-    assert_eq!(transport.counts(), (2, 0, 2));
+    assert_eq!(transport.counts(), (2, 1, 2));
 }
 
 #[test]
 fn invalidate_remote_segment_clears_cached_transport_endpoint_handle() {
     let transport = CountingTransport::default();
-    let mut state = StoreState::default();
+    let state = Mutex::new(StoreState::default());
     let owner = ClientRuntimeId::new("remote-owner", ClientEpoch(1));
     let segment_name = SegmentName::new("logical-segment");
-    state.cache_segment_target_metadata(
+    state.lock().cache_segment_target_metadata(
         &owner,
         &segment_name,
         &[],
@@ -160,50 +159,408 @@ fn invalidate_remote_segment_clears_cached_transport_endpoint_handle() {
         None,
     );
 
-    state
-        .open_segment_with_info(&transport, "10.0.0.8:12001")
+    StoreState::open_segment_with_info(&state, &transport, "10.0.0.8:12001")
         .expect("endpoint open should succeed");
-    state.invalidate_remote_segment(&segment_name.0);
+    let removed = state.lock().invalidate_remote_segment(&segment_name.0);
+    StoreState::close_segment_handles(&transport, removed);
     assert!(state
+        .lock()
         .cached_segment_target_metadata(&owner, &segment_name)
         .is_none());
-    state
-        .open_segment_with_info(&transport, "10.0.0.8:12001")
+    StoreState::open_segment_with_info(&state, &transport, "10.0.0.8:12001")
         .expect("endpoint should reopen after logical invalidation");
 
-    assert_eq!(transport.counts(), (2, 0, 2));
+    assert_eq!(transport.counts(), (2, 1, 2));
 }
 
 #[test]
 fn preload_remote_segment_descriptor_uses_exact_transport_endpoint_metadata() {
     let transport = CountingTransport::default();
-    let mut state = StoreState::default();
+    let state = Mutex::new(StoreState::default());
     let owner = ClientRuntimeId::new("remote-owner", ClientEpoch(1));
     let primary = SegmentName::new("logical-segment");
     let extra = SegmentName::new("logical-segment-ext-1");
-    state.cache_segment_target_metadata(
-        &owner,
-        &primary,
-        &[],
-        Some("10.0.0.8:12001".to_string()),
-        Some("primary-descriptor".to_string()),
-    );
-    state.cache_segment_target_metadata(
-        &owner,
-        &extra,
-        &[],
-        Some("10.0.0.8:12002".to_string()),
-        Some("extra-descriptor".to_string()),
-    );
+    {
+        let mut guard = state.lock();
+        guard.cache_segment_target_metadata(
+            &owner,
+            &primary,
+            &[],
+            Some("10.0.0.8:12001".to_string()),
+            Some("primary-descriptor".to_string()),
+        );
+        guard.cache_segment_target_metadata(
+            &owner,
+            &extra,
+            &[],
+            Some("10.0.0.8:12002".to_string()),
+            Some("extra-descriptor".to_string()),
+        );
+    }
 
-    state
-        .open_segment_with_info(&transport, "10.0.0.8:12002")
+    StoreState::open_segment_with_info(&state, &transport, "10.0.0.8:12002")
         .expect("endpoint open should succeed");
 
     assert_eq!(
         transport.cached_descriptors(),
         vec![("10.0.0.8:12002".to_string(), "extra-descriptor".to_string())]
     );
+}
+
+#[test]
+fn cache_segment_target_metadata_and_segment_info_share_arc_without_cloning() {
+    let transport = CountingTransport::default();
+    let state = Mutex::new(StoreState::default());
+    let owner = ClientRuntimeId::new("remote-owner", ClientEpoch(1));
+    let segment_name = SegmentName::new("shared-seg");
+    let chunks = vec![SegmentTargetChunk {
+        logical_offset: 0,
+        target_offset: 4096,
+        length_bytes: 8192,
+    }];
+
+    let cached = {
+        let mut guard = state.lock();
+        guard.cache_segment_target_metadata(
+            &owner,
+            &segment_name,
+            &chunks,
+            Some("10.0.0.9:13001".to_string()),
+            Some("desc-v1".to_string()),
+        )
+    };
+    let looked_up = state
+        .lock()
+        .cached_segment_target_metadata(&owner, &segment_name)
+        .expect("metadata should be cached");
+    let open_alias = state
+        .lock()
+        .segment_open_metadata
+        .get("10.0.0.9:13001")
+        .expect("endpoint alias should be cached")
+        .clone();
+    let logical_alias = state
+        .lock()
+        .segment_open_metadata
+        .get("shared-seg")
+        .expect("logical alias should be cached")
+        .clone();
+    assert!(Arc::ptr_eq(&cached, &looked_up));
+    assert!(Arc::ptr_eq(&cached, &open_alias));
+    assert!(Arc::ptr_eq(&cached, &logical_alias));
+
+    let (_, info_first) =
+        StoreState::open_segment_with_info(&state, &transport, "10.0.0.9:13001").unwrap();
+    let (_, info_second) =
+        StoreState::open_segment_with_info(&state, &transport, "10.0.0.9:13001").unwrap();
+    let info_cached = state
+        .lock()
+        .cached_segment_info("10.0.0.9:13001")
+        .expect("segment info should be cached");
+    assert!(Arc::ptr_eq(&info_first, &info_second));
+    assert!(Arc::ptr_eq(&info_first, &info_cached));
+}
+
+#[derive(Default)]
+struct ProbeTestTransport {
+    next_handle: std::sync::atomic::AtomicU64,
+    open_delay_ms: u64,
+    block_open_name: Option<String>,
+    fail_info_handle: Option<u64>,
+    opened_handles: Mutex<Vec<u64>>,
+    closed_handles: Mutex<Vec<u64>>,
+    probe_entered: Arc<(Mutex<usize>, parking_lot::Condvar)>,
+    allow_probe: Arc<(Mutex<bool>, parking_lot::Condvar)>,
+}
+
+impl ProbeTestTransport {
+    fn new(start_handle: u64) -> Self {
+        Self {
+            next_handle: std::sync::atomic::AtomicU64::new(start_handle),
+            ..Self::default()
+        }
+    }
+}
+
+impl StoreTransport for ProbeTestTransport {
+    fn segment_name(&self) -> Result<String> {
+        Ok("probe-test-seg".to_string())
+    }
+    fn rpc_server_address(&self) -> Result<(String, u16)> {
+        Ok(("127.0.0.1".to_string(), 0))
+    }
+    fn open_segment(&self, segment_name: &str) -> Result<u64> {
+        let handle = self
+            .next_handle
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.opened_handles.lock().push(handle);
+        if self.open_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.open_delay_ms));
+        }
+        if self.block_open_name.as_deref() == Some(segment_name)
+            || self.block_open_name.as_deref() == Some("*")
+        {
+            let (lock, cv) = &*self.probe_entered;
+            *lock.lock() += 1;
+            cv.notify_all();
+            let (done_lock, done_cv) = &*self.allow_probe;
+            let mut done = done_lock.lock();
+            done_cv.wait_while(&mut done, |ready| !*ready);
+        }
+        Ok(handle)
+    }
+    fn close_segment(&self, handle: u64) -> Result<()> {
+        self.closed_handles.lock().push(handle);
+        Ok(())
+    }
+    fn get_segment_info(&self, handle: u64) -> Result<SegmentInfo> {
+        if self.fail_info_handle == Some(handle) {
+            let (lock, cv) = &*self.probe_entered;
+            *lock.lock() += 1;
+            cv.notify_all();
+            let (done_lock, done_cv) = &*self.allow_probe;
+            let mut ready = done_lock.lock();
+            done_cv.wait_while(&mut ready, |flag| !*flag);
+            return Err(StoreError::Transport("stale segment handle".to_string()));
+        }
+        Ok(SegmentInfo {
+            kind: SegmentKind::Memory,
+            buffers: vec![SegmentBuffer {
+                base: handle * 4096,
+                length: 4096,
+                location: "cpu:0".to_string(),
+            }],
+        })
+    }
+    fn allocate_memory(&self, _size: usize, _location: &str) -> Result<*mut c_void> {
+        Err(StoreError::Unsupported("unused".to_string()))
+    }
+    fn free_memory(&self, _addr: *mut c_void) -> Result<()> {
+        Ok(())
+    }
+    fn register_memory(&self, _addr: *mut c_void, _size: usize) -> Result<()> {
+        Ok(())
+    }
+    fn unregister_memory(&self, _addr: *mut c_void, _size: usize) -> Result<()> {
+        Ok(())
+    }
+    fn allocate_batch(&self, _batch_size: usize) -> Result<u64> {
+        Err(StoreError::Unsupported("unused".to_string()))
+    }
+    fn free_batch(&self, _batch_id: u64) -> Result<()> {
+        Ok(())
+    }
+    fn submit(&self, _batch_id: u64, _requests: &[TransferRequest]) -> Result<()> {
+        Err(StoreError::Unsupported("unused".to_string()))
+    }
+    fn task_status(&self, _batch_id: u64, _task_id: usize) -> Result<TransferProgress> {
+        Err(StoreError::Unsupported("unused".to_string()))
+    }
+    fn overall_status(&self, _batch_id: u64) -> Result<TransferProgress> {
+        Err(StoreError::Unsupported("unused".to_string()))
+    }
+}
+
+#[test]
+fn open_segment_with_info_does_not_block_state_lock_during_slow_probe() {
+    let transport = Arc::new(ProbeTestTransport {
+        block_open_name: Some("slow-seg".to_string()),
+        ..ProbeTestTransport::new(1)
+    });
+    let state = Arc::new(Mutex::new(StoreState::default()));
+    let owner = ClientRuntimeId::new("fast-owner", ClientEpoch(1));
+    let fast_seg = SegmentName::new("fast-seg");
+    state.lock().cache_segment_target_metadata(
+        &owner,
+        &fast_seg,
+        &[],
+        Some("fast-endpoint".to_string()),
+        None,
+    );
+    let (fast_handle, fast_info) =
+        StoreState::open_segment_with_info(&state, transport.as_ref(), "fast-endpoint")
+            .expect("pre-warm fast segment");
+
+    let slow_state = Arc::clone(&state);
+    let slow_transport = Arc::clone(&transport);
+    let slow_thread = std::thread::spawn(move || {
+        StoreState::open_segment_with_info(&slow_state, slow_transport.as_ref(), "slow-seg")
+    });
+
+    {
+        let (lock, cv) = &*transport.probe_entered;
+        let mut entered = lock.lock();
+        cv.wait_while(&mut entered, |count| *count == 0);
+    }
+
+    let (got_handle, got_info) =
+        StoreState::open_segment_with_info(&state, transport.as_ref(), "fast-endpoint")
+            .expect("unrelated fast segment must open without waiting for slow probe");
+    assert_eq!(got_handle, fast_handle);
+    assert!(Arc::ptr_eq(&got_info, &fast_info));
+    assert!(state
+        .lock()
+        .cached_segment_target_metadata(&owner, &fast_seg)
+        .is_some());
+
+    {
+        let (done_lock, done_cv) = &*transport.allow_probe;
+        *done_lock.lock() = true;
+        done_cv.notify_all();
+    }
+    assert!(slow_thread.join().expect("slow probe should join").is_ok());
+}
+
+#[test]
+fn open_segment_with_info_deduplicates_concurrent_cold_opens_without_handle_leaks() {
+    let transport = Arc::new(ProbeTestTransport {
+        open_delay_ms: 15,
+        ..ProbeTestTransport::new(100)
+    });
+    let state = Arc::new(Mutex::new(StoreState::default()));
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+
+    let mut handles = Vec::new();
+    std::thread::scope(|scope| {
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let state = Arc::clone(&state);
+            let transport = Arc::clone(&transport);
+            let barrier = Arc::clone(&barrier);
+            joins.push(scope.spawn(move || {
+                barrier.wait();
+                StoreState::open_segment_with_info(&state, transport.as_ref(), "cold-seg")
+                    .expect("concurrent cold open should succeed")
+            }));
+        }
+        for join in joins {
+            handles.push(join.join().expect("worker should not panic"));
+        }
+    });
+
+    let (winning_handle, winning_info) = &handles[0];
+    for (handle, info) in &handles {
+        assert_eq!(handle, winning_handle);
+        assert!(Arc::ptr_eq(info, winning_info));
+    }
+    let opened = transport.opened_handles.lock().clone();
+    let closed = transport.closed_handles.lock().clone();
+    assert!(!closed.contains(winning_handle));
+    assert_eq!(closed.len() + 1, opened.len());
+    assert_eq!(
+        state.lock().remote_segments.get("cold-seg").copied(),
+        Some(*winning_handle)
+    );
+}
+
+#[test]
+fn open_segment_with_info_retries_cleanly_when_invalidated_mid_probe() {
+    let transport = Arc::new(ProbeTestTransport {
+        block_open_name: Some("*".to_string()),
+        ..ProbeTestTransport::new(1)
+    });
+    let state = Arc::new(Mutex::new(StoreState::default()));
+
+    let probe_state = Arc::clone(&state);
+    let probe_transport = Arc::clone(&transport);
+    let probe_thread = std::thread::spawn(move || {
+        StoreState::open_segment_with_info(&probe_state, probe_transport.as_ref(), "10.0.0.1:9000")
+    });
+
+    {
+        let (lock, cv) = &*transport.probe_entered;
+        let mut entered = lock.lock();
+        cv.wait_while(&mut entered, |count| *count == 0);
+    }
+
+    {
+        let mut guard = state.lock();
+        let removed = guard.invalidate_remote_segment("logical-race-seg");
+        StoreState::close_segment_handles(transport.as_ref(), removed);
+    }
+
+    {
+        let (done_lock, done_cv) = &*transport.allow_probe;
+        *done_lock.lock() = true;
+        done_cv.notify_all();
+    }
+
+    let (final_handle, _) = probe_thread
+        .join()
+        .expect("probe thread should join")
+        .expect("probe should retry cleanly after invalidation");
+    assert_eq!(final_handle, 2);
+    assert!(transport.closed_handles.lock().contains(&1));
+    assert_eq!(
+        state.lock().remote_segments.get("10.0.0.1:9000").copied(),
+        Some(2)
+    );
+}
+
+#[test]
+fn open_segment_with_info_refreshes_stale_cached_handle_without_double_close() {
+    let transport = Arc::new(ProbeTestTransport {
+        fail_info_handle: Some(1),
+        ..ProbeTestTransport::new(2)
+    });
+    let state = Arc::new(Mutex::new(StoreState::default()));
+    state
+        .lock()
+        .remote_segments
+        .insert("stale-ep".to_string(), 1);
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    std::thread::scope(|scope| {
+        let mut joins = Vec::new();
+        for _ in 0..2 {
+            let state = Arc::clone(&state);
+            let transport = Arc::clone(&transport);
+            let barrier = Arc::clone(&barrier);
+            joins.push(scope.spawn(move || {
+                barrier.wait();
+                StoreState::open_segment_with_info(&state, transport.as_ref(), "stale-ep")
+                    .expect("refresh after stale handle should succeed")
+            }));
+        }
+        {
+            let (lock, cv) = &*transport.probe_entered;
+            let mut count = lock.lock();
+            cv.wait_while(&mut count, |n| *n < 2);
+        }
+        {
+            let (done_lock, done_cv) = &*transport.allow_probe;
+            *done_lock.lock() = true;
+            done_cv.notify_all();
+        }
+        for join in joins {
+            handles.push(join.join().expect("worker should not panic"));
+        }
+    });
+
+    let winning_handle = handles[0].0;
+    assert!(winning_handle >= 2);
+    assert_eq!(handles[1].0, winning_handle);
+    assert!(Arc::ptr_eq(&handles[0].1, &handles[1].1));
+    assert_eq!(
+        state.lock().remote_segments.get("stale-ep").copied(),
+        Some(winning_handle)
+    );
+    let opened = transport.opened_handles.lock().clone();
+    let closed = transport.closed_handles.lock().clone();
+    assert_eq!(closed.iter().filter(|&&handle| handle == 1).count(), 1);
+    assert!(closed.iter().all(|&handle| handle != winning_handle));
+    for handle in opened {
+        if handle != winning_handle {
+            assert_eq!(
+                closed
+                    .iter()
+                    .filter(|&&closed_handle| closed_handle == handle)
+                    .count(),
+                1
+            );
+        }
+    }
 }
 
 #[test]

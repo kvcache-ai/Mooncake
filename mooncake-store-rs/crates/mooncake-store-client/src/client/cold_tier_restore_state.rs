@@ -285,18 +285,24 @@ impl StoreState {
     ///
     /// For normal DRAM reads, all target_chunks are already within the
     /// existing SegmentInfo buffers, so this is a no-op.
-    pub(super) fn augment_segment_info_from_target_metadata(
-        &self,
-        info: &mut SegmentInfo,
-        owner: &ClientRuntimeId,
-        segment_name: &SegmentName,
+    pub(super) fn augment_segment_info_from_metadata(
+        info: &mut std::sync::Arc<SegmentInfo>,
+        metadata: Option<&super::state_core::SegmentTransportMetadata>,
     ) {
-        let Some(metadata) = self
-            .segment_target_metadata
-            .get(&(owner.clone(), segment_name.clone()))
-        else {
+        let Some(metadata) = metadata else {
             return;
         };
+        let needs_augmentation = metadata.target_chunks.iter().any(|chunk| {
+            let chunk_end = chunk.target_offset.saturating_add(chunk.length_bytes);
+            !info.buffers.iter().any(|buf| {
+                let buf_end = buf.base.saturating_add(buf.length);
+                chunk.target_offset >= buf.base && chunk_end <= buf_end
+            })
+        });
+        if !needs_augmentation {
+            return;
+        }
+        let info = std::sync::Arc::make_mut(info);
         for chunk in &metadata.target_chunks {
             let chunk_end = chunk.target_offset.saturating_add(chunk.length_bytes);
             let already_covered = info.buffers.iter().any(|buf| {
@@ -311,5 +317,15 @@ impl StoreState {
                 });
             }
         }
+    }
+
+    pub(super) fn augment_segment_info_from_target_metadata(
+        &self,
+        info: &mut std::sync::Arc<SegmentInfo>,
+        owner: &ClientRuntimeId,
+        segment_name: &SegmentName,
+    ) {
+        let metadata = self.cached_segment_target_metadata(owner, segment_name);
+        Self::augment_segment_info_from_metadata(info, metadata.as_deref());
     }
 }
