@@ -22,6 +22,8 @@ countr_zero = "countr_zero"
 PyBUF_ND = "PyBUF_ND"
 # PyTorch tensor creation API used in documentation examples.
 arange = "arange"
+# SGLang image grid dimensions in time, height, and width.
+image_grid_thw = "image_grid_thw"
 
 [files]
 extend-exclude = [
