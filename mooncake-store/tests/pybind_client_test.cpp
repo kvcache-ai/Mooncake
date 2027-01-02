@@ -6594,9 +6594,8 @@ TEST_F(RealClientTest,
         false);
 
     EXPECT_EQ(py_client_->unregister_buffer(dst.data()), 0);
-    EXPECT_EQ(results,
-              (std::vector<int>{invalid, invalid, invalid,
-                                static_cast<int>(kSize)}));
+    EXPECT_EQ(results, (std::vector<int>{invalid, invalid, invalid,
+                                         static_cast<int>(kSize)}));
     EXPECT_EQ(std::string(dst.data() + 3 * kSize, kSize), payload);
 }
 
