@@ -1,6 +1,8 @@
 use mooncake_store_core::ClientLease;
 
 const PER_KEY_DEBUG_SAMPLE_MODULUS: u64 = 128;
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
 
 pub(crate) fn compatibility_matches(left: &ClientLease, right: &ClientLease) -> bool {
     left.compatibility.is_compatible_with(&right.compatibility)
@@ -16,9 +18,9 @@ pub(crate) fn route_capable(lease: &ClientLease) -> bool {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum RouteAuthorityLifetime {
-    Durable,
-    Legacy,
-    Ephemeral,
+    Durable = 0,
+    Legacy = 1,
+    Ephemeral = 2,
 }
 
 pub(crate) fn route_authority_lifetime(lease: &ClientLease) -> RouteAuthorityLifetime {
@@ -54,28 +56,60 @@ pub(crate) fn route_read_source(rank: usize, route_topk: usize) -> &'static str 
     }
 }
 
+#[inline]
+fn fnv_feed_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+#[inline]
+fn fnv_feed_part_bytes(hash: u64, bytes: &[u8]) -> u64 {
+    let h = fnv_feed_bytes(hash, bytes);
+    fnv_feed_bytes(h, b"|")
+}
+
+#[inline]
+pub(crate) fn fnv_prefix_with_namespace(namespace: &str) -> u64 {
+    fnv_feed_part_bytes(FNV_OFFSET, namespace.as_bytes())
+}
+
+#[inline]
+pub(crate) fn fnv_key_hash(namespace_prefix: u64, key: &str) -> u64 {
+    fnv_feed_part_bytes(namespace_prefix, key.as_bytes())
+}
+
+#[inline]
+pub(crate) fn fnv_finish_stable_id(key_prefix: u64, stable_id: &str) -> u64 {
+    fnv_feed_part_bytes(key_prefix, stable_id.as_bytes())
+}
+
+#[inline]
+pub(crate) fn weighted_rendezvous_score_from_hash(hash: u64, weight: f64) -> f64 {
+    let unit = ((hash as f64) + 1.0) / ((u64::MAX as f64) + 2.0);
+    -unit.ln() / weight.max(f64::MIN_POSITIVE)
+}
+
+#[cfg(test)]
 pub(crate) fn weighted_rendezvous_score(
     namespace: &str,
     key: &str,
     stable_id: &str,
     weight: f64,
 ) -> f64 {
-    let hash = stable_hash(&[namespace, key, stable_id]);
-    let unit = ((hash as f64) + 1.0) / ((u64::MAX as f64) + 2.0);
-    -unit.ln() / weight.max(f64::MIN_POSITIVE)
+    let hash = fnv_finish_stable_id(
+        fnv_key_hash(fnv_prefix_with_namespace(namespace), key),
+        stable_id,
+    );
+    weighted_rendezvous_score_from_hash(hash, weight)
 }
 
 fn stable_hash(parts: &[&str]) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
     let mut hash = FNV_OFFSET;
     for part in parts {
-        for byte in part.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-        hash ^= u64::from(b'|');
-        hash = hash.wrapping_mul(FNV_PRIME);
+        hash = fnv_feed_part_bytes(hash, part.as_bytes());
     }
     hash
 }
