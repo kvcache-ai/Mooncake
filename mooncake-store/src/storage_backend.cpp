@@ -2153,7 +2153,9 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             ts = std::chrono::steady_clock::now().time_since_epoch().count();
             bucket->last_access_ns_.store(ts, std::memory_order_relaxed);
         }
-        bucket->offload_notification_pending_ = complete_handler != nullptr;
+        if (complete_handler) {
+            bucket->notification_ = BucketMetadata::Notification::InFlight;
+        }
         const uint64_t fifo_seq = ++disk.next_fifo_seq;
         bucket->fifo_seq_ = fifo_seq;
         buckets_.emplace(bucket_id, std::move(bucket));
@@ -2180,12 +2182,16 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             LOG(ERROR) << "Complete handler failed: " << error_code
                        << ", Key count: " << committed_keys.size()
                        << ", Bucket id: " << bucket_id;
-            // Master was NOT notified. The local index has entries that
-            // Master doesn't know about — a "client can read but Master
-            // doesn't know" ghost replica. Rollback the local commit
-            // (removes index entries + waits for inflight reads + deletes
-            // on-disk files).
+            // The master may have committed the stream. Keep the bytes
+            // protected until a rescan or reclaim query resolves the
+            // notification.
             if (writer && StreamCompletionUnknown(error_code)) {
+                SharedMutexLocker lock(&mutex_);
+                auto it = buckets_.find(bucket_id);
+                if (it != buckets_.end()) {
+                    it->second->notification_ =
+                        BucketMetadata::Notification::AwaitingRecovery;
+                }
                 return tl::make_unexpected(error_code);
             }
             RollbackCommittedBucket(bucket_id, committed_keys, disk_index,
@@ -2199,7 +2205,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         SharedMutexLocker lock(&mutex_);
         auto it = buckets_.find(bucket_id);
         if (it != buckets_.end()) {
-            it->second->offload_notification_pending_ = false;
+            it->second->notification_ = BucketMetadata::Notification::Settled;
         }
     }
     return bucket_id;
@@ -4293,7 +4299,8 @@ BucketStorageBackend::SelectEvictionCandidate(
                 // A bucket is not evictable while its offload notification is
                 // pending, or while a scan batch has copied it but not yet
                 // registered its keys with the master (scan_pins_).
-                if (bucket_it->second->offload_notification_pending_ ||
+                if (bucket_it->second->notification_ !=
+                        BucketMetadata::Notification::Settled ||
                     excluded.count(id)) {
                     ++pos;
                     continue;
@@ -4333,7 +4340,8 @@ BucketStorageBackend::SelectEvictionCandidate(
                     it = lru_index.erase(it);
                     continue;
                 }
-                if (bucket_it->second->offload_notification_pending_ ||
+                if (bucket_it->second->notification_ !=
+                        BucketMetadata::Notification::Settled ||
                     excluded.count(id)) {
                     ++it;
                     continue;
@@ -5259,26 +5267,73 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
 std::vector<std::pair<int64_t, std::vector<std::string>>>
 BucketStorageBackend::GetReclaimCandidates(int64_t after_bucket_id,
                                            size_t max_keys) const {
+    return CollectReclaimCandidates(after_bucket_id, max_keys, nullptr);
+}
+
+std::vector<std::pair<int64_t, std::vector<std::string>>>
+BucketStorageBackend::CollectReclaimCandidates(int64_t after_bucket_id,
+                                               size_t max_keys,
+                                               RecoveringStreams* recovering,
+                                               bool recovery_only) const {
     std::vector<std::pair<int64_t, std::vector<std::string>>> candidates;
     SharedMutexLocker lock(&mutex_, shared_lock);
     auto it = buckets_.upper_bound(after_bucket_id);
+    // Recovery-only passes visit at most max_keys buckets. Each stream owns
+    // one key, and a directory may contain no uncertain streams at all.
+    const auto limit =
+        recovery_only ? std::min(max_keys, buckets_.size()) : buckets_.size();
     size_t num_keys = 0;
-    for (size_t n = 0; n < buckets_.size() && num_keys < max_keys; ++n, ++it) {
+    for (size_t n = 0; n < limit && num_keys < max_keys; ++n, ++it) {
         if (it == buckets_.end()) {
             it = buckets_.begin();
         }
         const auto& [bucket_id, bucket] = *it;
+        using Notification = BucketMetadata::Notification;
+        const bool awaiting =
+            bucket->notification_ == Notification::AwaitingRecovery;
+        if (recovery_only && !awaiting) {
+            // Advance the cursor even when every bucket was skipped.
+            if (n + 1 == limit)
+                candidates.emplace_back(bucket_id, std::vector<std::string>{});
+            continue;
+        }
+        // A miss while the notification is still in flight says nothing
+        // about whether the master will register the key.
+        if (recovering && bucket->notification_ == Notification::InFlight)
+            continue;
         std::vector<std::string> mapped_keys;
         for (const auto& key : bucket->keys) {
             const auto* mapped = object_bucket_map_.find(key);
             if (mapped != nullptr && mapped->bucket_id == bucket_id) {
                 mapped_keys.push_back(key);
+                if (recovering && awaiting) {
+                    recovering->emplace(
+                        bucket_id,
+                        RecoveringStream{*mapped, BucketScanPin(bucket)});
+                }
             }
         }
         num_keys += mapped_keys.size();
         candidates.emplace_back(bucket_id, std::move(mapped_keys));
     }
     return candidates;
+}
+
+void BucketStorageBackend::ConfirmStreamReplica(int64_t bucket_id,
+                                                const std::string& key,
+                                                uint64_t size) {
+    SharedMutexLocker lock(&mutex_);
+    const auto* object = object_bucket_map_.find(key);
+    if (!object || object->bucket_id != bucket_id ||
+        static_cast<uint64_t>(object->data_size) != size) {
+        return;
+    }
+    auto it = buckets_.find(bucket_id);
+    if (it != buckets_.end() &&
+        it->second->notification_ ==
+            BucketMetadata::Notification::AwaitingRecovery) {
+        it->second->notification_ = BucketMetadata::Notification::Settled;
+    }
 }
 
 std::vector<std::pair<int64_t, std::string>>
@@ -5336,20 +5391,33 @@ size_t BucketStorageBackend::RemoveDeadBuckets(
 void BucketStorageBackend::UnmapKeys(
     const std::unordered_map<int64_t, std::vector<std::string>>&
         keys_by_bucket) {
+    using Notification = BucketMetadata::Notification;
+    std::vector<int64_t> stale_streams;
     SharedMutexLocker lock(&mutex_);
     for (const auto& [bucket_id, keys] : keys_by_bucket) {
         auto bucket_it = buckets_.find(bucket_id);
-        if (bucket_it == buckets_.end()) {
-            continue;
-        }
-        auto& disk = disks_[bucket_it->second->disk_index];
+        if (bucket_it == buckets_.end()) continue;
+        const auto& bucket = *bucket_it->second;
+        if (bucket.notification_ == Notification::InFlight) continue;
+
+        auto& disk = disks_[bucket.disk_index];
         for (const auto& key : keys) {
-            object_bucket_map_.erase_if(key, [&](const auto& mapped) {
-                if (mapped.bucket_id != bucket_id) return false;
-                disk.total_size -= mapped.data_size + mapped.key_size;
-                return true;
-            });
+            const bool unmapped =
+                object_bucket_map_.erase_if(key, [&](const auto& mapped) {
+                    if (mapped.bucket_id != bucket_id) return false;
+                    disk.total_size -= mapped.data_size + mapped.key_size;
+                    return true;
+                });
+            if (unmapped &&
+                bucket.notification_ == Notification::AwaitingRecovery)
+                stale_streams.push_back(bucket_id);
         }
+    }
+    lock.unlock();
+    // An uncertain stream owns one key. Leaving its files behind would
+    // restore the stale mapping on the next startup scan.
+    for (auto bucket_id : stale_streams) {
+        std::ignore = DeleteBucket(bucket_id);
     }
 }
 
@@ -5617,10 +5685,29 @@ tl::expected<void, ErrorCode> BucketStorageBackend::HandleNext(
                    << key_iterator_result.error();
         return tl::make_unexpected(key_iterator_result.error());
     }
+    // Only resolve streams already awaiting recovery before the RPC.
+    std::unordered_set<int64_t> recovering;
+    {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        for (size_t i = 0; i < pins.size(); ++i) {
+            if (pins[i].get()->notification_ ==
+                BucketMetadata::Notification::AwaitingRecovery) {
+                recovering.insert(buckets[i]);
+            }
+        }
+    }
     auto handle_result = handler(keys, metadatas);
     if (handle_result != ErrorCode::OK) {
         LOG(ERROR) << "Key iterator failed, error : " << handle_result;
         return tl::make_unexpected(handle_result);
+    }
+    if (!recovering.empty() && metadatas.size() == keys.size()) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto& meta = metadatas[i];
+            if (meta.data_size > 0 && recovering.contains(meta.bucket_id)) {
+                ConfirmStreamReplica(meta.bucket_id, keys[i], meta.data_size);
+            }
+        }
     }
     next_bucket_ = key_iterator_result.value();
     return {};

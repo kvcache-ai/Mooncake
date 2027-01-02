@@ -68,7 +68,8 @@ struct BucketMetadata {
     // is refused for a protected bucket so it rotates behind cold buckets.
     uint64_t fifo_seq_ = 0;
     // Guarded by BucketStorageBackend::mutex_; not serialized.
-    bool offload_notification_pending_ = false;
+    enum class Notification : uint8_t { Settled, InFlight, AwaitingRecovery };
+    Notification notification_ = Notification::Settled;
     // Index into BucketStorageBackend::disks_ identifying which disk holds
     // this bucket's files. Not serialized: Init() re-derives it from the disk
     // the .meta file was found on.
@@ -1256,6 +1257,20 @@ class BucketStorageBackend : public StorageBackendInterface {
         EvictionHandler eviction_handler = nullptr) override;
 
    private:
+    friend class FileStorage;
+    // Keep the mapped copy pinned through any registration RPC.
+    struct RecoveringStream {
+        StorageObjectMetadata metadata;
+        BucketScanPin pin;
+    };
+    using RecoveringStreams = std::unordered_map<int64_t, RecoveringStream>;
+    std::vector<std::pair<int64_t, std::vector<std::string>>>
+    CollectReclaimCandidates(int64_t after_bucket_id, size_t max_keys,
+                             RecoveringStreams* recovering,
+                             bool recovery_only = false) const;
+    void ConfirmStreamReplica(int64_t bucket_id, const std::string& key,
+                              uint64_t size);
+
     tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         CompleteHandler complete_handler, EvictionHandler eviction_handler,

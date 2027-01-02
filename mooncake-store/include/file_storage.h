@@ -449,20 +449,32 @@ class FileStorage {
      */
     tl::expected<void, ErrorCode> ReRegisterOffloadedObjects();
 
-    // Each pass records stored keys the master no longer has; the next tick
-    // deletes buckets whose keys are all dead. Heartbeat thread only.
+    // Resolve uncertain streams even when removed-object reclaim is off.
+    // When enabled, record dead keys and delete dead buckets on the next tick.
     void ReclaimRemovedObjects();
+    struct StreamRecovery {
+        std::chrono::steady_clock::time_point deadline;
+        std::function<tl::expected<void, ErrorCode>(Client&,
+                                                    const ColdWriteRequest&)>
+            retry;
+        BucketStorageBackend::RecoveringStreams streams{};
+        // Set at the journal cutoff. Metadata verdicts can still be collected.
+        std::optional<int64_t> resume_after{};
+    };
+    void ReclaimRemovedObjects(StreamRecovery recovery);
 
     // True unless a metadata rescan is running or still owed to a master
     // that lost our LOCAL_DISK segment.
     bool MasterKnowsOurObjects() const;
 
-    // Adds the keys the master no longer has (or, for offload_targets, has
-    // without our LOCAL_DISK replica). False if any key went unanswered.
+    // Reuse the master query for stream recovery. A null dead_keys disables
+    // removal verdicts. False if the query or journal lookup failed.
     bool FindDeadKeys(
+        BucketStorageBackend& backend,
         const std::vector<std::pair<int64_t, std::string>>& bucket_keys,
         bool offload_targets,
-        std::unordered_map<int64_t, std::vector<std::string>>& dead_keys);
+        std::unordered_map<int64_t, std::vector<std::string>>* dead_keys,
+        StreamRecovery* recovery = nullptr);
 
     // Unmaps stale local copies of offload targets, so a removed key that
     // was put again is offloaded afresh instead of skipped (#4487).

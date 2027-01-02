@@ -969,14 +969,13 @@ class FileStorageTest : public ::testing::Test {
             EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
         }
 
-        bool Put(const std::string& key) {
+        bool Put(const std::string& key, char value = 's',
+                 const ReplicateConfig& replicate = {}) {
             auto* buffer = allocator.allocate(128);
             if (buffer == nullptr) {
                 return false;
             }
-            std::memset(buffer, 's', 128);
-            ReplicateConfig replicate;
-            replicate.replica_num = 1;
+            std::memset(buffer, value, 128);
             std::vector<Slice> slices{{buffer, 128}};
             const bool put = client->Put(key, slices, replicate).has_value();
             allocator.deallocate(buffer, 128);
@@ -1999,6 +1998,34 @@ class FileStorageTest : public ::testing::Test {
 
     static auto GetBackend(FileStorage& storage) {
         return storage.storage_backend_;
+    }
+
+    static void InitForReclaim(FileStorage& storage, bool restarted) {
+        ASSERT_TRUE(storage.Init());
+        // Drive maintenance synchronously with the journal and client live.
+        storage.background_scheduler_->Stop();
+        EXPECT_EQ(restarted, storage.reclaim_disabled_);
+    }
+
+    static void Reclaim(FileStorage& storage) {
+        storage.next_reclaim_at_ = {};
+        const auto now = std::chrono::steady_clock::now();
+        storage.ReclaimRemovedObjects();
+        if (storage.reclaim_disabled_ ||
+            storage.config_.reclaim_interval_seconds == 0) {
+            EXPECT_TRUE(storage.reclaim_dead_keys_.empty());
+            EXPECT_GT(storage.next_reclaim_at_, now);
+        }
+    }
+
+    static auto Rescan(FileStorage& storage) {
+        return storage.ReRegisterOffloadedObjects();
+    }
+
+    static void Reclaim(FileStorage& storage,
+                        FileStorage::StreamRecovery recovery) {
+        storage.next_reclaim_at_ = {};
+        storage.ReclaimRemovedObjects(std::move(recovery));
     }
 
     static bool CallIsPerBucketSoftOffloadError(ErrorCode error) {
@@ -5619,6 +5646,480 @@ TEST_F(FileStorageTest, OffloadWriteParallelSkippedKeysReleaseTasks) {
 
 TEST_F(FileStorageTest, OffloadWriteFencedDiskReleasesTasks) {
     RunSkippedOffloadScenario(0, false, StorageBackendType::kBucket, 4, true);
+}
+
+class FileStorageStreamTest : public FileStorageTest {
+   protected:
+    void SetUp() override {
+        FileStorageTest::SetUp();
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        source.emplace(master);
+        FileStorageConfig config;
+        config.storage_filepath = data_path;
+        config.local_buffer_size = 1024 * 1024;
+        config.reclaim_cycle_seconds = config.reclaim_interval_seconds;
+        config.enable_disk_watermark_eviction = false;
+        // One stream fits, but a second write must evict it.
+        ScopedEnv quota("MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE", "256");
+        storage.emplace(config, source->client, source->endpoint);
+    }
+
+    void TearDown() override {
+        storage.reset();
+        source.reset();
+        master.Stop();
+        FileStorageTest::TearDown();
+    }
+
+    void WriteStream(StorageBackendInterface::CompleteHandler complete,
+                     ErrorCode error = ErrorCode::RPC_TIMEOUT) {
+        auto result = storage->OffloadStream(
+            scoped, data.size(),
+            [&](int fd, uint64_t offset,
+                uint64_t size) -> tl::expected<void, ErrorCode> {
+                if (::pwrite(fd, data.data(), size, offset) !=
+                    static_cast<ssize_t>(size))
+                    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                return {};
+            },
+            std::move(complete));
+        ASSERT_FALSE(result);
+        ASSERT_EQ(error, result.error());
+        ExpectProtected();
+    }
+
+    auto Replace() {
+        return GetBackend(*storage)->BatchOffload(
+            {{"replacement", {{data.data(), data.size()}}}}, nullptr);
+    }
+
+    void ExpectProtected() {
+        auto replaced = Replace();
+        ASSERT_FALSE(replaced);
+        EXPECT_EQ(ErrorCode::NO_AVAILABLE_DISK, replaced.error());
+        EXPECT_TRUE(storage->Exists(scoped).value_or(false));
+    }
+
+    void CheckLostReply() {
+        WriteStream([&](const auto&, auto& metadata) {
+            // A concurrent heartbeat cannot reclaim the stream before its
+            // notification reaches the master.
+            Reclaim(*storage);
+            Reclaim(*storage);
+            EXPECT_TRUE(storage->Exists(scoped).value_or(false));
+            metadata.front().transport_endpoint = source->endpoint;
+            EXPECT_TRUE(source->client->NotifyOffloadSuccess({key}, metadata));
+            return ErrorCode::RPC_TIMEOUT;
+        });
+        Reclaim(*storage);
+        ASSERT_TRUE(Replace());
+        EXPECT_FALSE(storage->Exists(scoped).value_or(true));
+    }
+
+    void ReserveColdWrite(Client& client, ColdWriteRequest& request,
+                          WeightRevisionMetadata& revision) {
+        std::vector<WeightAffinityMappingEntry> layout{
+            {key, data.size(), "tensor"}};
+        auto begin = client.BeginWeightImport({
+            .identity = {"default", "test", "stream", "v1", 1},
+            .payload_group_id = {},
+            .expected_payload_count = 1,
+            .expected_logical_bytes = data.size(),
+            .policy = WeightStoragePolicy{.preferred_residency =
+                                              WeightResidencyState::COLD},
+            .affinity_summary = {.affinity_count = 1,
+                                 .affinity_digest =
+                                     ComputeWeightAffinityMappingSha256(
+                                         layout)},
+            .payload_layout = layout,
+        });
+        ASSERT_TRUE(begin && *begin);
+        ReplicateConfig config;
+        config.data_type = ObjectDataType::WEIGHT;
+        config.group_ids = {(*begin)->manifest.payload_group_id};
+        config.residency_affinity_ids = std::vector<std::string>{"tensor"};
+        auto reserved = master.service()->PutStart(client.getClientId(), key,
+                                                   data.size(), config);
+        ASSERT_TRUE(reserved);
+        ASSERT_EQ(1u, reserved->size());
+        ASSERT_TRUE(reserved->front().is_local_disk_replica());
+        ASSERT_EQ(ReplicaStatus::PROCESSING, reserved->front().status);
+        const auto owner = client.getClientId();
+        ASSERT_EQ(owner,
+                  reserved->front().get_local_disk_descriptor().client_id);
+        request = {owner,
+                   owner,
+                   reserved->front().id,
+                   "default",
+                   key,
+                   data.size(),
+                   std::numeric_limits<int64_t>::max(),
+                   std::nullopt};
+        request.group_id = (*begin)->manifest.payload_group_id;
+        revision = **begin;
+    }
+
+    void InitAfterRestart() {
+        const auto old = TenantId::Default().MakeScopedKey("old");
+        {
+            BucketStorageBackend previous(storage->config_, {});
+            ASSERT_TRUE(previous.Init());
+            ASSERT_TRUE(
+                previous.BatchOffload({{old, {{data.data(), 1}}}}, nullptr));
+        }
+        InitForReclaim(*storage, true);
+    }
+
+    void WriteUncertainStreams(const std::vector<std::string>& names) {
+        for (const auto& name : names) {
+            ASSERT_TRUE(source->Put(name));
+            if (name != "stale") {
+                const auto owner = source->client->getClientId();
+                ColdWriteRequest request{owner, owner, 1, "default",
+                                         name,  1,     0, std::nullopt};
+                request.group_id = "expired-group";
+                ASSERT_TRUE(storage->PrepareColdWrite(request));
+            }
+            auto result = storage->OffloadStream(
+                TenantId::Default().MakeScopedKey(name), 1,
+                [](int, uint64_t, uint64_t) -> tl::expected<void, ErrorCode> {
+                    return {};
+                },
+                [](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+            ASSERT_FALSE(result);
+            ASSERT_EQ(ErrorCode::RPC_TIMEOUT, result.error());
+        }
+    }
+
+    testing::InProcMaster master;
+    std::optional<SourceLeaseFixture> source;
+    std::optional<FileStorage> storage;
+    const std::string key = "stream";
+    const std::string scoped = TenantId::Default().MakeScopedKey(key);
+    std::string data = std::string(128, 's');
+};
+
+TEST_F(FileStorageStreamTest, ConfirmsLostReplyInOnePass) {
+    InitForReclaim(*storage, false);
+    CheckLostReply();
+}
+
+TEST_F(FileStorageStreamTest, ConfirmsAfterRestartWithoutReclaiming) {
+    InitAfterRestart();
+    const auto old = TenantId::Default().MakeScopedKey("old");
+    ASSERT_TRUE(source->client->Remove("old", true));
+    Reclaim(*storage);
+    Reclaim(*storage);
+    EXPECT_TRUE(storage->Exists(old).value_or(false));
+    CheckLostReply();
+}
+
+TEST_F(FileStorageStreamTest, ConfirmsWithZeroReclaimInterval) {
+    storage->config_.reclaim_interval_seconds = 0;
+    InitForReclaim(*storage, false);
+    CheckLostReply();
+}
+
+TEST_F(FileStorageStreamTest, MissingStreamNeedsReclaimToDelete) {
+    storage->config_.reclaim_interval_seconds = 0;
+    InitForReclaim(*storage, false);
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_FAIL; },
+                ErrorCode::RPC_FAIL);
+    Reclaim(*storage);
+    Reclaim(*storage);
+    ExpectProtected();
+    storage->config_.reclaim_interval_seconds = 1;
+    Reclaim(*storage);
+    ExpectProtected();
+    // A re-put between the verdict and deletion must not register stale bytes.
+    ASSERT_TRUE(source->Put(key));
+    Reclaim(*storage);
+    EXPECT_FALSE(storage->Exists(scoped).value_or(true));
+    EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
+}
+
+TEST_F(FileStorageStreamTest, JournalRecoverySettlesEachKeyIndependently) {
+    InitForReclaim(*storage, false);
+    const auto owner = source->client->getClientId();
+    for (const std::string key : {"missing-mount", "expired"}) {
+        ASSERT_TRUE(source->Put(key));
+        ColdWriteRequest request{
+            owner, key == "expired" ? UUID{} : owner, 1, "default", key, 1};
+        request.group_id = "expired-group";
+        ASSERT_TRUE(storage->PrepareColdWrite(request));
+        auto result = storage->OffloadStream(
+            TenantId::Default().MakeScopedKey(key), 1,
+            [](int, uint64_t, uint64_t) -> tl::expected<void, ErrorCode> {
+                return {};
+            },
+            [](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+        ASSERT_FALSE(result);
+        ASSERT_EQ(ErrorCode::RPC_TIMEOUT, result.error());
+    }
+    ASSERT_TRUE(source->client->UnmountLocalDiskSegment());
+    Reclaim(*storage);
+    auto backend =
+        std::static_pointer_cast<BucketStorageBackend>(GetBackend(*storage));
+    ASSERT_TRUE(backend->EvictAboveDiskWatermark(0, 0));
+    const auto deferred = TenantId::Default().MakeScopedKey("missing-mount");
+    EXPECT_TRUE(storage->Exists(deferred).value_or(false));
+    EXPECT_FALSE(storage->Exists(TenantId::Default().MakeScopedKey("expired"))
+                     .value_or(true));
+
+    ASSERT_TRUE(source->client->MountLocalDiskSegment(true, source->endpoint));
+    Reclaim(*storage);
+    // The remounted master has rejected this reservation. Its settled
+    // bucket can also be evicted after its last mapping is dropped.
+    const auto mapped = backend->GetMappedBuckets({{deferred, 1}});
+    ASSERT_EQ(1u, mapped.size());
+    const auto id = mapped.front().first;
+    backend->UnmapKeys({{id, {deferred}}});
+    ASSERT_EQ(0, backend->GetStoreMetadata()->total_keys);
+    ASSERT_GT(backend->GetStoreMetadata()->total_size, 0);
+    ASSERT_TRUE(backend->EvictAboveDiskWatermark(0, 0));
+    EXPECT_EQ(0, backend->GetStoreMetadata()->total_size);
+    EXPECT_FALSE(
+        fs::exists(fs::path(data_path) / (std::to_string(id) + ".meta")));
+    EXPECT_FALSE(
+        fs::exists(fs::path(data_path) / (std::to_string(id) + ".bucket")));
+}
+
+TEST_F(FileStorageStreamTest, UnmapsUnjournaledStreamAfterRePut) {
+    storage->config_.reclaim_interval_seconds = 0;
+    InitForReclaim(*storage, false);
+    ASSERT_TRUE(source->Put(key));
+    std::vector<OffloadTaskItem> tasks;
+    ASSERT_TRUE(source->client->OffloadObjectHeartbeat(true, tasks));
+    ASSERT_EQ(1u, tasks.size());
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_FAIL; },
+                ErrorCode::RPC_FAIL);
+    // OffloadObjects NACKs the failed task, leaving only the memory replica.
+    ASSERT_TRUE(
+        source->client->NotifyOffloadSuccess(tasks, {{-1, 0, 0, -1, ""}}));
+    ASSERT_TRUE(source->client->Remove(key, true));
+    ASSERT_TRUE(source->Put(key, 'n'));
+    const auto bad_record =
+        fs::path(data_path) / "cold_write_journal" / "bad.token";
+    std::ofstream(bad_record) << "incomplete";
+    Reclaim(*storage);
+    ExpectProtected();
+    ASSERT_TRUE(fs::remove(bad_record));
+
+    Reclaim(*storage);
+    EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
+    EXPECT_FALSE(storage->Exists(scoped).value_or(true));
+    // Restart before quota pressure has had a chance to evict anything.
+    const auto config = storage->config_;
+    storage.reset();
+    storage.emplace(config, source->client, source->endpoint);
+    ASSERT_TRUE(storage->Init());
+    EXPECT_FALSE(storage->Exists(scoped).value_or(true));
+    EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
+}
+
+TEST_F(FileStorageStreamTest, OffloadTargetReplacesStaleStreamAfterRestart) {
+    InitAfterRestart();
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    auto backend =
+        std::static_pointer_cast<BucketStorageBackend>(GetBackend(*storage));
+    const auto old = backend->GetMappedBuckets({{scoped, data.size()}});
+    ASSERT_EQ(1u, old.size());
+    ASSERT_TRUE(source->Put(key, 'n'));
+    std::vector<OffloadTaskItem> tasks;
+    ASSERT_TRUE(source->client->OffloadObjectHeartbeat(true, tasks));
+    ASSERT_EQ(1u, tasks.size());
+    ASSERT_TRUE(FileStorageOffloadObjects(*storage, tasks));
+    // The next heartbeat flushes the partial bucket carried by the first.
+    ASSERT_TRUE(FileStorageOffloadObjects(*storage, {}));
+    const auto current = backend->GetMappedBuckets({{scoped, data.size()}});
+    ASSERT_EQ(1u, current.size());
+    EXPECT_NE(old, current);
+    ASSERT_TRUE(backend->EvictAboveDiskWatermark(0, 0));
+    EXPECT_TRUE(backend->GetReclaimCandidates(0, 1).empty());
+}
+
+TEST_F(FileStorageStreamTest, RejectsMismatchedReplicas) {
+    InitForReclaim(*storage, false);
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    auto check = [&](Client& owner, const std::string& endpoint, int64_t size) {
+        ASSERT_TRUE(owner.NotifyOffloadSuccess(
+            {key}, {StorageObjectMetadata{0, 0, 0, size, endpoint}}));
+        Reclaim(*storage);
+        ExpectProtected();
+        ASSERT_TRUE(owner.Remove(key, true));
+    };
+    check(*source->client, "other-endpoint", data.size());
+    check(*source->client, source->endpoint, data.size() + 1);
+    SourceLeaseFixture other(master);
+    check(*other.client, source->endpoint, data.size());
+}
+
+TEST_F(FileStorageStreamTest, ReclaimFinishesJournaledProcessingReservation) {
+    // A master veto on this managed object would mask a lost local guard.
+    std::static_pointer_cast<BucketStorageBackend>(GetBackend(*storage))
+        ->SetBucketEvictionHandler(nullptr);
+    InitForReclaim(*storage, false);
+    ColdWriteRequest request;
+    WeightRevisionMetadata revision;
+    ASSERT_NO_FATAL_FAILURE(
+        ReserveColdWrite(*source->client, request, revision));
+    ASSERT_TRUE(storage->PrepareColdWrite(request));
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    // The read-only RPC hides PROCESSING descriptors.
+    auto query = source->client->QueryReadOnly(key);
+    ASSERT_FALSE(query);
+    EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, query.error());
+    Reclaim(*storage);
+    auto committed = source->client->QueryReadOnly(key);
+    ASSERT_TRUE(committed);
+    ASSERT_EQ(1u, committed->replicas.size());
+    EXPECT_EQ(request.reservation, committed->replicas.front().id);
+    EXPECT_EQ(ReplicaStatus::COMPLETE, committed->replicas.front().status);
+    ASSERT_TRUE(Replace());
+}
+
+TEST_F(FileStorageStreamTest, ReclaimSettlesRevokedReservationWithReclaimOff) {
+    storage->config_.reclaim_interval_seconds = 0;
+    InitForReclaim(*storage, false);
+    ColdWriteRequest request;
+    WeightRevisionMetadata revision;
+    ASSERT_NO_FATAL_FAILURE(
+        ReserveColdWrite(*source->client, request, revision));
+    ASSERT_TRUE(storage->PrepareColdWrite(request));
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    ASSERT_TRUE(master.service()->PutRevoke(request.writer, key,
+                                            ReplicaType::LOCAL_DISK));
+    const auto query = source->client->QueryReadOnly(key);
+    ASSERT_FALSE(query);
+    ASSERT_EQ(ErrorCode::OBJECT_NOT_FOUND, query.error());
+
+    Reclaim(*storage);
+    EXPECT_TRUE(storage->Exists(scoped).value_or(false));
+    EXPECT_TRUE(Replace());
+}
+
+TEST_F(FileStorageStreamTest, UnjournaledProcessingReservationStaysProtected) {
+    InitForReclaim(*storage, false);
+    std::static_pointer_cast<BucketStorageBackend>(GetBackend(*storage))
+        ->SetBucketEvictionHandler(nullptr);
+    ColdWriteRequest request;
+    WeightRevisionMetadata revision;
+    ASSERT_NO_FATAL_FAILURE(
+        ReserveColdWrite(*source->client, request, revision));
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    Reclaim(*storage);
+    Reclaim(*storage);
+    ExpectProtected();
+    const auto query = source->client->QueryReadOnly(key);
+    ASSERT_FALSE(query);
+    EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, query.error());
+}
+
+TEST_F(FileStorageStreamTest, TransportErrorStopsJournalRetriesForPass) {
+    ScopedEnv quota("MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE", "1048576");
+    const auto config = storage->config_;
+    storage.emplace(config, source->client, source->endpoint);
+    InitForReclaim(*storage, false);
+    auto backend =
+        std::static_pointer_cast<BucketStorageBackend>(GetBackend(*storage));
+    const auto gone = TenantId::Default().MakeScopedKey("gone");
+    ASSERT_TRUE(backend->BatchOffload({{gone, {{data.data(), 1}}}}, nullptr));
+    Reclaim(*storage);  // Record a removal verdict for the next pass.
+    ASSERT_TRUE(storage->Exists(gone).value_or(false));
+    ASSERT_NO_FATAL_FAILURE(WriteUncertainStreams({"a", "b"}));
+    // Fill the first query batch. The next batch must still look up both
+    // journaled and unjournaled streams after the transport error.
+    for (size_t first = 0; first < 10'000; first += 500) {
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        for (size_t i = first; i < first + 500; ++i) {
+            batch[std::to_string(i)] = {{data.data(), 1}};
+        }
+        ASSERT_TRUE(backend->BatchOffload(batch, nullptr));
+    }
+    ASSERT_NO_FATAL_FAILURE(WriteUncertainStreams({"c", "stale"}));
+
+    for (const auto& [error, expected_key] :
+         {std::pair{ErrorCode::RPC_FAIL, "a"},
+          std::pair{ErrorCode::RPC_TIMEOUT, "b"}}) {
+        std::vector<std::string> attempts;
+        Reclaim(*storage, {std::chrono::steady_clock::time_point::max(),
+                           [&](Client&, const ColdWriteRequest& request)
+                               -> tl::expected<void, ErrorCode> {
+                               attempts.push_back(request.key);
+                               return tl::make_unexpected(error);
+                           }});
+        EXPECT_FALSE(storage->Exists(gone).value_or(true));
+        EXPECT_FALSE(storage->Exists(TenantId::Default().MakeScopedKey("stale"))
+                         .value_or(true));
+        ASSERT_EQ(std::vector<std::string>{expected_key}, attempts);
+    }
+    ASSERT_TRUE(backend->EvictAboveDiskWatermark(0, 0));
+    EXPECT_EQ(3, backend->GetStoreMetadata()->total_keys);
+    Reclaim(*storage);
+    ASSERT_TRUE(backend->EvictAboveDiskWatermark(0, 0));
+    EXPECT_EQ(0, backend->GetStoreMetadata()->total_keys);
+}
+
+TEST_F(FileStorageStreamTest, ExpiredPassDefersOnlyJournalRetries) {
+    storage->config_.reclaim_interval_seconds = 0;
+    InitForReclaim(*storage, false);
+    ASSERT_NO_FATAL_FAILURE(WriteUncertainStreams({"a", "b", "stale"}));
+    Reclaim(
+        *storage,
+        {std::chrono::steady_clock::time_point::min(),
+         [](Client&, const ColdWriteRequest&) -> tl::expected<void, ErrorCode> {
+             ADD_FAILURE() << "Retried after the pass deadline";
+             return {};
+         }});
+    EXPECT_FALSE(storage->Exists(TenantId::Default().MakeScopedKey("stale"))
+                     .value_or(true));
+    auto backend =
+        std::static_pointer_cast<BucketStorageBackend>(GetBackend(*storage));
+    ASSERT_TRUE(backend->EvictAboveDiskWatermark(0, 0));
+    EXPECT_EQ(2, backend->GetStoreMetadata()->total_keys);
+    Reclaim(*storage);
+    ASSERT_TRUE(backend->EvictAboveDiskWatermark(0, 0));
+    EXPECT_EQ(0, backend->GetStoreMetadata()->total_keys);
+}
+
+TEST_F(FileStorageStreamTest, RetryableReattachKeepsEvictionGuard) {
+    InitForReclaim(*storage, false);
+    SourceLeaseFixture previous(master);
+    ASSERT_TRUE(
+        previous.client->MountLocalDiskSegment(true, previous.endpoint));
+    ASSERT_TRUE(previous.client->ReportSsdCapacity(data.size()));
+    ColdWriteRequest request;
+    WeightRevisionMetadata revision;
+    ASSERT_NO_FATAL_FAILURE(
+        ReserveColdWrite(*previous.client, request, revision));
+    ASSERT_TRUE(previous.client->FinishColdWrite(request));
+    const auto manifest_key = MakeWeightManifestKey(revision.identity);
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::METADATA;
+    config.group_ids = {request.group_id};
+    ASSERT_TRUE(previous.Put(manifest_key, 'm', config));
+    auto ready = previous.client->CommitWeightImport(
+        {.identity = revision.identity,
+         .expected_metadata_generation = revision.metadata_generation,
+         .manifest = {
+             .manifest_key = manifest_key,
+             .manifest_sha256 = std::string(64, 'a'),
+             .payload_group_id = request.group_id,
+             .payload_keys_sha256 = ComputeWeightPayloadKeysSha256({key}),
+             .payload_count = 1,
+             .logical_bytes = data.size()}});
+    ASSERT_TRUE(ready && *ready);
+
+    ASSERT_TRUE(storage->PrepareColdWrite(request));
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    auto retry = Rescan(*storage);
+    ASSERT_FALSE(retry);
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, retry.error());
+    ExpectProtected();
 }
 
 class FileStorageReclaimTest

@@ -1043,8 +1043,9 @@ TEST_F(StorageBackendTest, BucketNotificationPendingBlocksEviction) {
         };
         auto result = backend.BatchOffload(
             batch("pending", pending_value), [&](const auto&, auto&) {
-                // Fix the interleaving inside the unlocked notification
-                // window; no sleeps or extra worker threads are needed.
+                // A successful scan must not release an in-flight notification.
+                EXPECT_TRUE(backend.ScanMeta(
+                    [](const auto&, auto&) { return ErrorCode::OK; }));
                 auto blocked = backend.BatchOffload(
                     batch("blocked", pending_value), nullptr);
                 EXPECT_FALSE(blocked);
@@ -1081,6 +1082,80 @@ TEST_F(StorageBackendTest, BucketNotificationPendingBlocksEviction) {
         EXPECT_TRUE(final && *final);
         backend.RemoveAll();
     }
+}
+
+TEST_F(StorageBackendTest, BucketStreamRecoveryRestoresEviction) {
+    for (auto policy :
+         {BucketEvictionPolicy::FIFO, BucketEvictionPolicy::LRU}) {
+        for (auto error : {ErrorCode::RPC_TIMEOUT, ErrorCode::RPC_FAIL}) {
+            SCOPED_TRACE(testing::Message() << policy << ", " << error);
+            FileStorageConfig config;
+            config.storage_filepath = data_path;
+            BucketBackendConfig cfg;
+            cfg.eviction_policy = policy;
+            cfg.max_total_size = 48 * 1024;
+            BucketStorageBackend backend(config, cfg);
+            ASSERT_TRUE(backend.Init());
+            std::string data(32 * 1024, 'x');
+            auto write = [&](int fd, uint64_t offset,
+                             uint64_t size) -> tl::expected<void, ErrorCode> {
+                if (pwrite(fd, data.data(), size, offset) !=
+                    static_cast<ssize_t>(size))
+                    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                return {};
+            };
+            auto result = backend.OffloadStream(
+                "first", data.size(), write,
+                [error](const auto&, auto&) { return error; });
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), error);
+            auto replace = [&] {
+                return backend.BatchOffload(
+                    {{"second", {{data.data(), data.size()}}}}, nullptr);
+            };
+            EXPECT_FALSE(backend.ScanMeta(
+                [](const auto&, auto&) { return ErrorCode::RPC_FAIL; }));
+            EXPECT_FALSE(replace());
+            // A journaled key can be deferred even if its batch succeeds.
+            backend.ResetScanIterator();
+            ASSERT_TRUE(backend.ScanMeta([](const auto&, auto& metadata) {
+                metadata.at(0).data_size = -1;
+                return ErrorCode::OK;
+            }));
+            EXPECT_FALSE(replace());
+            backend.ResetScanIterator();
+            ASSERT_TRUE(backend.ScanMeta(
+                [](const auto&, auto&) { return ErrorCode::OK; }));
+            auto replaced = replace();
+            EXPECT_TRUE(replaced) << toString(replaced.error());
+            backend.RemoveAll();
+        }
+    }
+}
+
+TEST_F(StorageBackendTest, UnmapDiscardsOnlyResolvedStaleStreams) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, {});
+    ASSERT_TRUE(backend.Init());
+    auto result = backend.OffloadStream(
+        "stream", 128,
+        [](int, uint64_t, uint64_t) -> tl::expected<void, ErrorCode> {
+            return {};
+        },
+        [&](const auto& keys, auto& metadatas) {
+            backend.UnmapKeys({{metadatas.front().bucket_id, keys}});
+            EXPECT_TRUE(backend.IsExist("stream").value_or(false));
+            return ErrorCode::RPC_TIMEOUT;
+        });
+    ASSERT_FALSE(result);
+    ASSERT_EQ(ErrorCode::RPC_TIMEOUT, result.error());
+    auto mapped = backend.GetMappedBuckets({{"stream", 128}});
+    ASSERT_EQ(1u, mapped.size());
+    backend.UnmapKeys({{mapped.front().first, {"stream"}}});
+    EXPECT_EQ(0, backend.GetStoreMetadata()->total_keys);
+    EXPECT_EQ(0, backend.GetStoreMetadata()->total_size);
+    EXPECT_EQ(0, CountDataFiles(data_path));
 }
 
 TEST_F(StorageBackendTest, BucketNotificationFailureRollsBack) {
