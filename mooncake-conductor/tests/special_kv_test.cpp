@@ -972,6 +972,92 @@ TEST(SpecialKVDeployment, DiscardUnusedContextKeepsGroupedSharedEntries) {
     EXPECT_EQ(table.GetGlobalView().context_count, 1);
 }
 
+// Detached hybrid ContextState pointers held across DiscardUnusedContext must
+// reject grouped writes and deployment operations instead of mutating or
+// returning stale deployment state (#7069).
+TEST(SpecialKVDeployment, DiscardUnusedContextGuardsDetachedHybridOperations) {
+    PrefixCacheTable table;
+    auto placeholder = std::make_shared<CacheLayout>(*Layout());
+    placeholder->unavailable_reason = "awaiting deployment";
+    const auto profile = Profile();
+    const auto binding = Binding();
+    ASSERT_EQ(table.Register(Registration(placeholder, "p0", 0, profile)).error,
+              "");
+    ASSERT_EQ(table.ActivateDeployment(Context(), profile, binding, "p0", 0),
+              "");
+    SourceLayout live_deployment;
+    ASSERT_TRUE(table.GetDeployment(Context(), &live_deployment));
+
+    const auto state =
+        PrefixCacheTableTestPeer::LoadContextState(table, Context());
+    ASSERT_TRUE(state);
+    ASSERT_TRUE(state->hybrid);
+    ASSERT_EQ(table.Unregister(Context(), "p0", 0), "");
+    table.DiscardUnusedContext(Context());
+    ASSERT_EQ(table.GetGlobalView().context_count, 0);
+
+    EXPECT_EQ(PrefixCacheTableTestPeer::StoreGroupedWithState(
+                  table, state, Shared(1, 128, 0, "checkpoint")),
+              "special-KV context is not registered");
+    EXPECT_EQ(state->hybrid->PrefixCount(), 0u);
+    EXPECT_EQ(state->hybrid->RecordCount(), 0u);
+
+    EXPECT_EQ(PrefixCacheTableTestPeer::ActivateDeploymentWithState(
+                  table, state, profile, binding, "p0", 0),
+              "deployment context is not registered");
+
+    SourceLayout stale_deployment;
+    EXPECT_FALSE(PrefixCacheTableTestPeer::GetDeploymentWithState(
+        table, state, &stale_deployment));
+    EXPECT_EQ(stale_deployment.layout, nullptr);
+
+    EXPECT_TRUE(PrefixCacheTableTestPeer::QueryWithState(table, state,
+                                                         Context(), Tokens())
+                    .empty());
+
+    const auto global_view =
+        PrefixCacheTableTestPeer::BuildGlobalView({{Context(), state}});
+    EXPECT_EQ(global_view.context_count, 0);
+    EXPECT_TRUE(global_view.contexts.empty());
+}
+
+TEST(SpecialKVDeployment,
+     ConcurrentStoreGroupedAndDiscardNeverSilentlyDropsWrite) {
+    constexpr int kRounds = 2000;
+    const auto layout = Layout();
+    const auto profile = Profile();
+    const auto mutation = Shared(1, 128, 0, "checkpoint");
+    for (int round = 0; round < kRounds; ++round) {
+        PrefixCacheTable table;
+        ASSERT_EQ(table.BindLayout(Context(), profile, layout), "");
+
+        std::barrier sync(2);
+        std::string store_error;
+        std::thread discarder([&] {
+            sync.arrive_and_wait();
+            table.DiscardUnusedContext(Context());
+        });
+        std::thread writer([&] {
+            sync.arrive_and_wait();
+            store_error = table.StoreGrouped(mutation);
+        });
+        discarder.join();
+        writer.join();
+
+        const auto view = table.GetGlobalView();
+        if (store_error.empty()) {
+            ASSERT_EQ(view.context_count, 1)
+                << "silent detached StoreGrouped write at round=" << round;
+            ASSERT_EQ(view.contexts.size(), 1u);
+            ASSERT_GT(view.contexts[0].prefix_count, 0u) << "round=" << round;
+        } else {
+            EXPECT_EQ(store_error, "special-KV context is not registered")
+                << "round=" << round;
+            EXPECT_EQ(view.context_count, 0) << "round=" << round;
+        }
+    }
+}
+
 // A store whose ZMQ client fails to start must not leave the context its layout
 // binding created, or a retry with another hash profile is rejected (#6140).
 TEST(SpecialKVDeployment, FailedStoreStartCreatesNoState) {
