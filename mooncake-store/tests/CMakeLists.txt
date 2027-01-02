@@ -43,6 +43,7 @@ add_store_test(
   master_rpc_contract_and_siblings_test
   master_rpc_contract_and_siblings_test.cpp
   master_rpc_contract_isolation_test.cpp)
+add_store_test(shm_helper_test shm_helper_test.cpp)
 add_store_test(weight_management_contract_test
                weight_management_contract_test.cpp)
 add_store_test(weight_metadata_store_test weight_metadata_store_test.cpp)
