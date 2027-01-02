@@ -6778,7 +6778,7 @@ TEST_F(StorageBackendTest,
     const std::string value_big(64 * 1024, 'x');
 
     struct RlimitSigGuard {
-        struct rlimit old_lim {};
+        struct rlimit old_lim{};
         void (*old_sig)(int) = SIG_DFL;
         bool active = false;
         ~RlimitSigGuard() {
