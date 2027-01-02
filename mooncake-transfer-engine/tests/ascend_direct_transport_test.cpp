@@ -6353,6 +6353,31 @@ TEST(AscendBoundAffinityRunnerTest, PublishesAndClearsPerDeviceRunners) {
     EXPECT_EQ(runs[1], 1);
 }
 
+TEST(AscendBoundAffinityRunnerTest,
+     SharedPtrRunnerSurvivesClearStopAndDestroy) {
+    int owner = 0;
+    ClearAllocationAffinityPools(&owner);
+
+    auto pool = std::make_shared<AscendThreadPool>(1, "aff-uaf-",
+                                                   std::vector<int>{});
+    auto runner = MakeAllocationRunner(pool);
+
+    AllocationAffinityPools pools;
+    pools.shared = runner;
+    PublishAllocationAffinityPools(&owner, std::move(pools));
+
+    // Simulate the race where an allocating thread copies `runner` out of the
+    // registry before teardown clears the registry, stops the pool, and drops
+    // the transport's owning reference.
+    ClearAllocationAffinityPools(&owner);
+    pool->stop();
+    pool.reset();
+
+    bool ran_inline = false;
+    runner([&ran_inline] { ran_inline = true; });
+    EXPECT_TRUE(ran_inline);
+}
+
 // -----------------------------------------------------------------------------
 // Store vs P2P protocol split via a single ASCEND_GLOBAL_RESOURCE_CONFIG:
 // top-level = default (P2P, e.g. HCCS), optional "store" sub-object overrides

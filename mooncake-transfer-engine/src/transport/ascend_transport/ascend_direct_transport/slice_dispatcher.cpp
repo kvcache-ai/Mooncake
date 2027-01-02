@@ -154,13 +154,13 @@ DefaultSliceDispatcher::DefaultSliceDispatcher(
     const AscendAffinityPlan affinity =
         BuildAscendAffinityPlan(logic_device_ids);
     if (logic_device_ids.size() <= 1) {
-        thread_pool_ = std::make_unique<AscendThreadPool>(
+        thread_pool_ = std::make_shared<AscendThreadPool>(
             resolveThreadPoolSize(), "ascend-wk-", affinity.shared_cpus);
         StartMemcpyThreadPool(transfer_executor_, memcpy_thread_pool_,
                               affinity.shared_cpus);
         if (!affinity.shared_cpus.empty()) {
             AllocationAffinityPools pools;
-            pools.shared = MakeAllocationRunner(thread_pool_.get());
+            pools.shared = MakeAllocationRunner(thread_pool_);
             PublishAllocationAffinityPools(thread_pool_.get(),
                                            std::move(pools));
         }
@@ -181,13 +181,13 @@ DefaultSliceDispatcher::DefaultSliceDispatcher(
             cpus = affinity.per_device_cpus[i];
         }
         const std::string index = std::to_string(i);
-        device_thread_pools_.push_back(std::make_unique<AscendThreadPool>(
+        device_thread_pools_.push_back(std::make_shared<AscendThreadPool>(
             transfer_threads, "aw" + index + "-", cpus));
         device_memcpy_pools_.push_back(std::make_unique<AscendThreadPool>(
             kMemcpyThreadPoolSize, "ac" + index + "-", cpus));
         memcpy_pools.push_back(device_memcpy_pools_.back().get());
         alloc_runners.push_back(
-            MakeAllocationRunner(device_thread_pools_.back().get()));
+            MakeAllocationRunner(device_thread_pools_.back()));
         if (cpus.empty()) {
             LOG(INFO) << "[affinity] device " << logic_device_ids[i]
                       << " pools unbound";

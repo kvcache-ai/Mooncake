@@ -199,10 +199,21 @@ struct AllocationAffinityPools {
 // Adapt an AscendThreadPool to the runner interface. Tries the pool first so
 // the allocation runs on a worker already bound to the target CPUs; when the
 // pool is null or stopped, runs inline so allocation never fails because of
-// placement.
+// placement. Prefer the shared_ptr overload for published runners so the pool
+// stays alive if ClearAllocationAffinityPools() and transport teardown run
+// concurrently after RunAllocationOnAffinityPool() copies the runner.
 inline std::function<void(std::function<void()>)> MakeAllocationRunner(
     AscendThreadPool* pool) {
     return [pool](std::function<void()> task) {
+        if (pool == nullptr || !pool->tryEnqueue(std::move(task))) {
+            task();
+        }
+    };
+}
+
+inline std::function<void(std::function<void()>)> MakeAllocationRunner(
+    std::shared_ptr<AscendThreadPool> pool) {
+    return [pool = std::move(pool)](std::function<void()> task) {
         if (pool == nullptr || !pool->tryEnqueue(std::move(task))) {
             task();
         }
