@@ -7981,12 +7981,13 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ScanMeta(
 }
 
 void OffsetAllocatorStorageBackend::RemoveAll() {
-    // Acquire exclusive locks on all shards to safely clear the maps and
-    // reset counters. The single-arg SharedMutexLocker constructor takes
-    // exclusive mode (see mutex.h), so map.clear() is safe. The shard locks
-    // also serialize RemoveAll vs RemoveAll (initiator sync + heartbeat
-    // backstop) and vs metadata updates; concurrent readers/writers keep the
-    // old data_file_ alive via shared_ptr pinning (see BatchLoad/BatchStore).
+    // Follow the class lock order (eviction_mutex_ before any shard mutex)
+    // and acquire exclusive locks on all shards to safely clear the maps and
+    // reset counters. The shard locks also serialize RemoveAll vs RemoveAll
+    // (initiator sync + heartbeat backstop) and vs metadata updates; concurrent
+    // readers/writers keep the old data_file_ alive via shared_ptr pinning
+    // (see BatchLoad/BatchStore).
+    MutexLocker ev_lock(&eviction_mutex_);
     std::vector<std::unique_ptr<SharedMutexLocker>> shard_locks;
     shard_locks.reserve(kNumShards);
     for (size_t i = 0; i < kNumShards; ++i) {
@@ -7996,9 +7997,14 @@ void OffsetAllocatorStorageBackend::RemoveAll() {
     }
     total_size_.store(0, std::memory_order_relaxed);
     total_keys_.store(0, std::memory_order_relaxed);
+    fifo_index_.clear();
+    insert_seq_.store(0, std::memory_order_relaxed);
+    all_evicted_this_batch_.clear();
 
-    // Truncate the data file and rebuild the allocator so the backend
-    // is ready for new writes (same logic as Init's fresh-start path).
+    // Truncate and preallocate the data file and rebuild the allocator so the
+    // backend matches Init()'s fresh-start invariants (including exact
+    // capacity_ file size for TryRecoverFromMetadata() and preserving the
+    // shared arena file when a subsequent write fails in persisted mode).
     // Rebinding the shared_ptr drops our ref; any in-flight
     // BatchLoad/BatchStore that pinned the old data_file_ keeps it alive until
     // its I/O completes — no use-after-free.
@@ -8009,16 +8015,32 @@ void OffsetAllocatorStorageBackend::RemoveAll() {
             flags |= O_DIRECT;
         }
 #endif
-        int fd = open(data_file_path_.c_str(), flags, 0644);
-        if (fd >= 0) {
+        int raw_fd = open(data_file_path_.c_str(), flags, 0644);
+        if (raw_fd >= 0) {
+            FdGuard fd_guard(raw_fd);
+            bool prealloc_ok = true;
+            if (capacity_ > 0 &&
+                fallocate(fd_guard.get(), 0, 0, capacity_) != 0 &&
+                ftruncate(fd_guard.get(), capacity_) != 0) {
+                LOG(ERROR) << "RemoveAll: failed to preallocate data file: "
+                           << data_file_path_ << ", capacity: " << capacity_
+                           << ", error: " << strerror(errno);
+                prealloc_ok = false;
+            }
+            if (prealloc_ok) {
 #ifdef USE_URING
-            if (file_storage_config_.use_uring) {
-                data_file_ =
-                    std::make_shared<UringFile>(data_file_path_, fd, 32, true);
-            } else
+                if (file_storage_config_.use_uring) {
+                    data_file_ = std::make_shared<UringFile>(
+                        data_file_path_, fd_guard.release(), 32, true);
+                } else
 #endif
-            {
-                data_file_ = std::make_shared<PosixFile>(data_file_path_, fd);
+                {
+                    data_file_ = std::make_shared<PosixFile>(
+                        data_file_path_, fd_guard.release());
+                }
+                if (cfg_.persist_mode != OffsetPersistMode::kDisabled) {
+                    data_file_->SetDeleteOnWriteFail(false);
+                }
             }
         } else {
             LOG(WARNING) << "RemoveAll: failed to truncate data file: "
@@ -8026,7 +8048,29 @@ void OffsetAllocatorStorageBackend::RemoveAll() {
         }
     }
     if (capacity_ > 0) {
-        allocator_ = offset_allocator::OffsetAllocator::create(0, capacity_);
+        constexpr int64_t kMinObjectSize = 256;
+        constexpr int64_t kMaxNodeRamBytes = 512LL * 1024 * 1024;
+        constexpr uint32_t kRamBasedMaxNodes =
+            static_cast<uint32_t>(kMaxNodeRamBytes / 56);
+        constexpr uint32_t kAbsoluteMaxNodes =
+            std::min<uint32_t>(kRamBasedMaxNodes, 32U << 20);
+        uint32_t max_nodes = (1U << 20);
+        if (cfg_.max_capacity_nodes > 0) {
+            max_nodes = std::min<uint32_t>(
+                static_cast<uint32_t>(cfg_.max_capacity_nodes),
+                kAbsoluteMaxNodes);
+        } else {
+            int64_t auto_nodes = std::max<int64_t>(
+                1LL << 20, std::min<int64_t>(capacity_ / kMinObjectSize,
+                                             kAbsoluteMaxNodes));
+            max_nodes = static_cast<uint32_t>(auto_nodes);
+        }
+        uint32_t init_nodes = std::min<uint32_t>(128U * 1024, max_nodes);
+        allocator_ = offset_allocator::OffsetAllocator::create(
+            0, capacity_, init_nodes, max_nodes);
+    }
+    if (cfg_.persist_mode != OffsetPersistMode::kDisabled) {
+        metadata_dirty_.store(true, std::memory_order_relaxed);
     }
 
     LOG(INFO) << "OffsetAllocatorStorageBackend::RemoveAll: cleared all data";
