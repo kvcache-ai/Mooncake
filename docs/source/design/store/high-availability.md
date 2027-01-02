@@ -124,6 +124,10 @@ With batch snapshots enabled, the Primary's `BatchOpLogPruningWorker` deletes co
 
 The first published snapshot does not advance the floor because there is no second recovery baseline. A failed upload or validation leaves the previous published pointers intact; floor-publication or garbage-collection failure does not invalidate an already published snapshot. Physical deletion failures leave additional keys below the floor for the worker to retry. A missing or corrupt required artifact is treated as an invalid baseline so the provider can attempt fallback; backend connectivity and authorization failures remain infrastructure errors.
 
+For an etcd-backed cluster, `oplog_batch_inspector verify` checks every committed batch above `compaction_floor` through `durable_prefix`. It checks any remaining covered records for consistency while deletion is in progress. Without a positive floor, verification still starts at batch 1.
+
+The sequence at the floor must come from the batch at that ID or a matching `fallback` descriptor. If publication moves `fallback` ahead after the floor batch was deleted, the inspector can no longer prove the starting sequence. It reports `cannot verify sequence at compaction_floor` and returns 3. Retry after the floor advances. The same audit runs for `summary` (check `ok` in the JSON output) and for `wait` once its target is reached. Verifying the log does not check snapshot artifacts or guarantee a successful restore.
+
 ### Recovery scope and limitations
 
 | State or backend | Current recovery boundary |
