@@ -219,6 +219,11 @@ engine.submitTransfer(batch_id, {r});
 * **`UNSPEC` (default)**: unchanged — `TransportSelector::select(...)` runs as documented above.
 * **Pinned**: the request's first attempt uses the hinted transport (provided the matched policy permits it). On failover (when enabled), the engine asks the selector for the next candidate **with the hint excluded**, so failover never loops back onto the transport that already failed.
 
+When CUDA transfers need host staging after selection, the network hop
+of each chunk keeps the route selected for an explicit `transport_hint`
+or `policy_name`. With neither override, the host buffers can select their
+own transport, such as RDMA. Local device copies remain independent.
+
 ## Default Behavior
 
 If no `policy` is configured, TENT falls back to original behavior:

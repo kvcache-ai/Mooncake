@@ -142,6 +142,8 @@ class FakeTransport : public Transport {
         caps.dram_to_dram = true;  // so checkAvailability returns true
     }
 
+    void enableGpuAccess() { caps.dram_to_gpu = caps.gpu_to_dram = true; }
+
     std::atomic<int> install_calls{0};
     std::atomic<int> submit_calls{0};
     // Number of individual requests handed to submitTransferTasks().
@@ -1957,6 +1959,91 @@ TEST(EngineFailoverE2E, MergedStagingRequestsShareOneSubmission) {
                 EXPECT_TRUE(target.unregisterLocalMemory(remote.data()).ok());
             }
         }
+    }
+}
+
+TEST(EngineFailoverE2E, LateCudaStagingHonorsExplicitNetworkRoute) {
+    for (bool queued : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "queued=" << queued);
+        auto cfg = makeMinimalP2PConfig();
+        cfg->set("enable_runtime_queue", queued);
+        cfg->set("max_failover_attempts", 0);
+        cfg->set("policy",
+                 json::array({{{"name", "default"}, {"segment_type", "memory"}},
+                              {{"name", "tcp_only"},
+                               {"segment_type", "memory"},
+                               {"transports", {"tcp"}}}}));
+        std::vector<uint8_t> local(4096), remote(4096);
+        TransferEngineImpl target(cfg), initiator(cfg);
+        ASSERT_TRUE(target.available());
+        ASSERT_TRUE(initiator.available());
+        // Only TCP can target the peer GPU over the network. RDMA is
+        // preferred between host buffers once staging is added.
+        auto tcp = std::make_shared<FakeTransport>(TCP);
+        tcp->enableGpuAccess();
+        auto rdma = std::make_shared<FakeTransport>(RDMA);
+        auto copy = std::make_shared<FakeTransport>(NVLINK);
+        copy->enableGpuAccess();
+        initiator.swapTransportForTest(TCP, tcp);
+        initiator.swapTransportForTest(RDMA, rdma);
+        initiator.swapTransportForTest(NVLINK,
+                                       std::make_shared<FakeTransport>(NVLINK));
+        target.swapTransportForTest(NVLINK, copy);
+        target.swapTransportForTest(TCP, std::make_shared<FakeTransport>(TCP));
+        ASSERT_TRUE(
+            initiator.registerLocalMemory(local.data(), local.size()).ok());
+        ASSERT_TRUE(
+            target.registerLocalMemory(remote.data(), remote.size()).ok());
+
+        // Only the peer's host staging pool can use RDMA.
+        target.swapTransportForTest(RDMA,
+                                    std::make_shared<FakeTransport>(RDMA));
+        const auto addr = reinterpret_cast<uint64_t>(remote.data());
+        auto& mgr =
+            TransferEngineImplTestPeer::metadata(target)->segmentManager();
+        auto status = mgr.updateLocal([&](SegmentDesc& seg) {
+            auto* buf = seg.findBuffer(addr, remote.size());
+            if (!buf) return Status::InvalidArgument("missing buffer");
+            buf->location = "cuda:0";
+            std::get<MemorySegmentDesc>(seg.detail)
+                .topology.mem_list_.push_back(
+                    {"cuda:0", "", Topology::MEM_CUDA, 0, {}});
+            return Status::OK();
+        });
+        ASSERT_TRUE(status.ok()) << status.ToString();
+        ASSERT_TRUE(mgr.synchronizeLocal().ok());
+
+        Request req{};
+        ASSERT_TRUE(
+            initiator.openSegment(req.target_id, target.getSegmentName()).ok());
+        req.source = local.data();
+        req.target_offset = addr;
+        req.length = local.size();
+        for (auto op : {Request::READ, Request::WRITE}) {
+            req.opcode = op;
+            auto check = [&](TransportType expected) {
+                SCOPED_TRACE(::testing::Message()
+                             << "op=" << op << " hint=" << req.transport_hint
+                             << " named=" << req.policy_name.has_value());
+                auto result = initiator.submitAndWaitTransfer({req});
+                ASSERT_TRUE(result.ok()) << result.ToString();
+                EXPECT_EQ(tcp->submitted_request_count.exchange(0),
+                          expected == TCP);
+                EXPECT_EQ(rdma->submitted_request_count.exchange(0),
+                          expected == RDMA);
+                EXPECT_EQ(copy->submitted_request_count.exchange(0), 1);
+            };
+            req.transport_hint = TCP;
+            check(TCP);
+            req.transport_hint = UNSPEC;
+            req.policy_name = "tcp_only";
+            check(TCP);
+            req.policy_name.reset();
+            check(RDMA);
+        }
+        EXPECT_TRUE(initiator.closeSegment(req.target_id).ok());
+        EXPECT_TRUE(initiator.unregisterLocalMemory(local.data()).ok());
+        EXPECT_TRUE(target.unregisterLocalMemory(remote.data()).ok());
     }
 }
 
