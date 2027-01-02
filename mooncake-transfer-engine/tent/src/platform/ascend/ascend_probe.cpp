@@ -156,9 +156,8 @@ MemoryType AscendPlatform::getMemoryType(void* addr) {
     if (ret != ACL_SUCCESS) {
         return MTYPE_CPU;
     }
-    return attributes.location.type == ACL_MEM_LOCATION_TYPE_DEVICE
-               ? MTYPE_CUDA
-               : MTYPE_CPU;
+    return attributes.location.type == ACL_MEM_LOCATION_TYPE_DEVICE ? MTYPE_CUDA
+                                                                    : MTYPE_CPU;
 }
 
 const std::vector<RangeLocation> AscendPlatform::getLocation(
