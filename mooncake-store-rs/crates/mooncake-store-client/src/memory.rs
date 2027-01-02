@@ -704,9 +704,16 @@ impl ScratchSpace {
     }
 
     fn plan(&self, lengths: &[usize]) -> Result<ScratchReservation> {
+        let mut allocations = ReservationAllocations::with_capacity(lengths.len());
+        let mut reservations = ReservationEntries::with_capacity(lengths.len());
+        if lengths.is_empty() {
+            return Ok(ScratchReservation {
+                allocations,
+                reservations,
+                state: Arc::clone(&self.state),
+            });
+        }
         let mut state = self.state.lock();
-        let mut allocations = Vec::with_capacity(lengths.len());
-        let mut reservations = Vec::with_capacity(lengths.len());
         for (index, length) in lengths.iter().copied().enumerate() {
             match self.reserve_next(&mut state, index, length) {
                 Ok((allocation, reservation)) => {
@@ -730,23 +737,27 @@ impl ScratchSpace {
     where
         I: IntoIterator<Item = usize>,
     {
+        let iter = lengths.into_iter();
+        let prealloc = iter.size_hint().0;
+        let mut allocations = if prealloc > SCRATCH_INLINE_CAP {
+            ReservationAllocations::Heap(Vec::with_capacity(prealloc))
+        } else {
+            ReservationAllocations::new_inline()
+        };
+        let mut reservations = if prealloc > SCRATCH_INLINE_CAP {
+            ReservationEntries::Heap(Vec::with_capacity(prealloc))
+        } else {
+            ReservationEntries::new_inline()
+        };
         let mut state = self.state.lock();
         // Reservations and waiters also own the allocator. Use that only as a
         // contention hint, never to decide whether a range is safe to reuse.
         let mut budget = if Arc::strong_count(&self.state) > 1 {
-            state
-                .regions
-                .iter()
-                .flat_map(|region| &region.free_ranges)
-                .map(|range| range.len)
-                .sum::<usize>()
-                / 2
+            state.total_free_bytes() / 2
         } else {
             usize::MAX
         };
-        let mut allocations = Vec::new();
-        let mut reservations = Vec::new();
-        for (index, length) in lengths.into_iter().enumerate() {
+        for (index, length) in iter.enumerate() {
             // Finish the object crossing the midpoint, even for a single large item.
             if index != 0 && budget == 0 {
                 break;
@@ -778,11 +789,21 @@ impl ScratchSpace {
     where
         I: IntoIterator<Item = Option<usize>>,
     {
+        let iter = items.into_iter();
+        let prealloc = iter.size_hint().0;
         let mut state_guard = None;
-        let mut allocations = Vec::new();
-        let mut reservations = Vec::new();
+        let mut allocations = if prealloc > SCRATCH_INLINE_CAP {
+            ReservationAllocations::Heap(Vec::with_capacity(prealloc))
+        } else {
+            ReservationAllocations::new_inline()
+        };
+        let mut reservations = if prealloc > SCRATCH_INLINE_CAP {
+            ReservationEntries::Heap(Vec::with_capacity(prealloc))
+        } else {
+            ReservationEntries::new_inline()
+        };
         let mut accepted = 0usize;
-        for maybe_len in items {
+        for maybe_len in iter {
             if let Some(length) = maybe_len {
                 let state = state_guard.get_or_insert_with(|| self.state.lock());
                 match self.reserve_next(state, allocations.len(), length) {
@@ -817,6 +838,8 @@ impl ScratchSpace {
 struct ScratchAllocatorState {
     regions: Vec<ScratchRegionState>,
     available: Arc<Condvar>,
+    waiters: BTreeMap<usize, usize>,
+    min_waiter_bytes: usize,
 }
 
 impl ScratchAllocatorState {
@@ -825,9 +848,47 @@ impl ScratchAllocatorState {
             available: Arc::new(Condvar::new()),
             regions: regions
                 .iter()
-                .map(|region| ScratchRegionState::new(region.capacity))
+                .map(|region| ScratchRegionState::with_alignment(region.capacity, region.alignment))
                 .collect(),
+            waiters: BTreeMap::new(),
+            min_waiter_bytes: usize::MAX,
         }
+    }
+
+    fn total_free_bytes(&self) -> usize {
+        self.regions
+            .iter()
+            .map(ScratchRegionState::free_bytes)
+            .fold(0usize, usize::saturating_add)
+    }
+
+    fn max_free_len(&self) -> usize {
+        self.regions
+            .iter()
+            .map(ScratchRegionState::max_free_len)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn register_waiter(&mut self, bytes: usize) {
+        *self.waiters.entry(bytes).or_insert(0) += 1;
+        self.min_waiter_bytes = self.min_waiter_bytes.min(bytes);
+    }
+
+    fn unregister_waiter(&mut self, bytes: usize) {
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = self.waiters.entry(bytes) {
+            let count = entry.get_mut();
+            if *count <= 1 {
+                entry.remove();
+                self.min_waiter_bytes = self.waiters.keys().next().copied().unwrap_or(usize::MAX);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn should_notify_waiters(&self) -> bool {
+        !self.waiters.is_empty() && self.max_free_len() >= self.min_waiter_bytes
     }
 
     fn reserve(
@@ -853,25 +914,625 @@ struct ScratchRegionReservation {
     len: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ScratchFreeRange {
     offset: usize,
     len: usize,
 }
 
+/// Size class with 8 sub-buckets per power-of-two octave.
+///
+/// For any aligned allocation >= 8 bytes (including all default 64-byte aligned
+/// requests), every range in the same class has length >= the class floor, so
+/// exact first-fit-by-offset lookup needs at most one `BTreeSet::first()` probe
+/// per non-empty class >= target_class (O(log N) worst-case even under heavy
+/// fragmentation).
+fn range_size_class(len: usize) -> u16 {
+    debug_assert!(len > 0);
+    let k = (usize::BITS - 1 - len.leading_zeros()) as usize;
+    if k < 3 {
+        return (k * 8) as u16;
+    }
+    let sub = ((len >> (k - 3)) & 7) as u16;
+    (k * 8) as u16 + sub
+}
+
+fn range_size_class_floor(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let k = (usize::BITS - 1 - len.leading_zeros()) as usize;
+    if k < 3 {
+        1usize << k
+    } else {
+        len & !((1usize << (k - 3)) - 1)
+    }
+}
+
+fn range_size_class_width(class: u16) -> usize {
+    let k = (class / 8) as usize;
+    1usize << k.saturating_sub(3)
+}
+
+fn range_size_class_upper_bound(class: u16) -> usize {
+    let k = (class / 8) as usize;
+    let sub = (class % 8) as usize;
+    if k < 3 {
+        (1usize << (k + 1)) - 1
+    } else {
+        let shift = k - 3;
+        let base = (8 + sub) << shift;
+        let width = 1usize << shift;
+        base.saturating_add(width).saturating_sub(1)
+    }
+}
+
+const SCRATCH_SMALL_MAX: usize = 64;
+const SCRATCH_DEMOTE_MIN: usize = 16;
+
+#[derive(Debug)]
+enum ScratchFreeRangeIndex {
+    Small(Vec<ScratchFreeRange>),
+    Indexed {
+        by_offset: BTreeMap<usize, usize>,
+        by_class: BTreeMap<u16, BTreeSet<usize>>,
+    },
+}
+
+/// Adaptive two-tier free-range index supporting:
+/// - Low-fragmentation fast path (`Small(Vec<ScratchFreeRange>)`, `<= 64` ranges):
+///   zero tree-node allocation/churn and L1-contiguous operations for unfragmented
+///   and lightly-contended concurrent workloads.
+/// - High-fragmentation O(log N) path (`Indexed { by_offset, by_class }`, `> 64`
+///   ranges with hysteresis demotion at `<= 16` ranges): exact first-fit-by-offset
+///   reservation and O(log N) coalescing release under arbitrary fragmentation.
+#[derive(Debug)]
+struct ScratchFreeRangeTree {
+    index: ScratchFreeRangeIndex,
+    free_bytes: usize,
+    max_len: usize,
+    alignment: usize,
+    unaligned_ranges_present: bool,
+}
+
+impl ScratchFreeRangeTree {
+    fn with_alignment(capacity: usize, alignment: usize) -> Self {
+        let ranges = if capacity == 0 {
+            Vec::new()
+        } else {
+            vec![ScratchFreeRange {
+                offset: 0,
+                len: capacity,
+            }]
+        };
+        Self {
+            index: ScratchFreeRangeIndex::Small(ranges),
+            free_bytes: capacity,
+            max_len: capacity,
+            alignment: alignment.max(1),
+            unaligned_ranges_present: false,
+        }
+    }
+
+    fn free_bytes(&self) -> usize {
+        self.free_bytes
+    }
+
+    fn max_len(&self) -> usize {
+        self.max_len
+    }
+
+    fn recompute_max_len_small(ranges: &[ScratchFreeRange]) -> usize {
+        ranges.iter().map(|range| range.len).max().unwrap_or(0)
+    }
+
+    fn recompute_max_len_indexed(
+        by_offset: &BTreeMap<usize, usize>,
+        by_class: &BTreeMap<u16, BTreeSet<usize>>,
+    ) -> usize {
+        if let Some((_, offsets)) = by_class.iter().next_back() {
+            let mut best = 0usize;
+            for &off in offsets {
+                if let Some(&len) = by_offset.get(&off) {
+                    best = best.max(len);
+                }
+            }
+            return best;
+        }
+        0
+    }
+
+    fn insert_indexed(
+        by_offset: &mut BTreeMap<usize, usize>,
+        by_class: &mut BTreeMap<u16, BTreeSet<usize>>,
+        range: ScratchFreeRange,
+    ) {
+        if range.len == 0 {
+            return;
+        }
+        by_offset.insert(range.offset, range.len);
+        let class = range_size_class(range.len);
+        by_class.entry(class).or_default().insert(range.offset);
+    }
+
+    fn remove_indexed(
+        by_offset: &mut BTreeMap<usize, usize>,
+        by_class: &mut BTreeMap<u16, BTreeSet<usize>>,
+        offset: usize,
+        len: usize,
+    ) {
+        by_offset.remove(&offset);
+        let class = range_size_class(len);
+        let empty = if let Some(offsets) = by_class.get_mut(&class) {
+            offsets.remove(&offset);
+            offsets.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            by_class.remove(&class);
+        }
+    }
+
+    fn promote_to_indexed(&mut self) {
+        if let ScratchFreeRangeIndex::Small(ranges) = &mut self.index {
+            let mut by_offset = BTreeMap::new();
+            let mut by_class = BTreeMap::new();
+            for range in ranges.drain(..) {
+                Self::insert_indexed(&mut by_offset, &mut by_class, range);
+            }
+            self.index = ScratchFreeRangeIndex::Indexed {
+                by_offset,
+                by_class,
+            };
+        }
+    }
+
+    fn maybe_demote_to_small(&mut self) {
+        let should_demote = match &self.index {
+            ScratchFreeRangeIndex::Indexed { by_offset, .. } => {
+                by_offset.len() <= SCRATCH_DEMOTE_MIN
+            }
+            ScratchFreeRangeIndex::Small(_) => false,
+        };
+        if should_demote {
+            if let ScratchFreeRangeIndex::Indexed { by_offset, .. } = &self.index {
+                let ranges: Vec<ScratchFreeRange> = by_offset
+                    .iter()
+                    .map(|(&offset, &len)| ScratchFreeRange { offset, len })
+                    .collect();
+                self.index = ScratchFreeRangeIndex::Small(ranges);
+            }
+        }
+    }
+
+    fn reserve_first_fit(
+        &mut self,
+        alignment: usize,
+        reserved_len: usize,
+    ) -> Result<Option<usize>> {
+        if reserved_len == 0 || self.max_len < reserved_len {
+            return Ok(None);
+        }
+
+        if let ScratchFreeRangeIndex::Small(ranges) = &mut self.index {
+            for range_index in 0..ranges.len() {
+                let range = ranges[range_index];
+                let start = align_up(range.offset, alignment);
+                let Some(end) = start.checked_add(reserved_len) else {
+                    return Err(StoreError::Allocator("allocation overflow".to_string()));
+                };
+                let range_end = range.offset.saturating_add(range.len);
+                if end > range_end {
+                    continue;
+                }
+
+                let mut recompute_max = range.len == self.max_len;
+                if start == range.offset {
+                    if end == range_end {
+                        ranges.remove(range_index);
+                    } else {
+                        let rem = ScratchFreeRange {
+                            offset: end,
+                            len: range_end - end,
+                        };
+                        ranges[range_index] = rem;
+                        if rem.len == self.max_len {
+                            recompute_max = false;
+                        }
+                    }
+                } else if end == range_end {
+                    let rem = ScratchFreeRange {
+                        offset: range.offset,
+                        len: start - range.offset,
+                    };
+                    ranges[range_index] = rem;
+                    if rem.len == self.max_len {
+                        recompute_max = false;
+                    }
+                } else {
+                    let left = ScratchFreeRange {
+                        offset: range.offset,
+                        len: start - range.offset,
+                    };
+                    let right = ScratchFreeRange {
+                        offset: end,
+                        len: range_end - end,
+                    };
+                    ranges[range_index] = left;
+                    ranges.insert(range_index + 1, right);
+                    if left.len == self.max_len || right.len == self.max_len {
+                        recompute_max = false;
+                    }
+                }
+                if recompute_max {
+                    self.max_len = Self::recompute_max_len_small(ranges);
+                }
+                self.free_bytes = self.free_bytes.saturating_sub(reserved_len);
+                if ranges.len() > SCRATCH_SMALL_MAX {
+                    self.promote_to_indexed();
+                }
+                return Ok(Some(start));
+            }
+            return Ok(None);
+        }
+
+        let target_class = range_size_class(reserved_len);
+        let exact_class = range_size_class_floor(reserved_len) == reserved_len;
+        let aligned_fast = !self.unaligned_ranges_present && alignment <= self.alignment;
+
+        let chosen = match &self.index {
+            ScratchFreeRangeIndex::Indexed {
+                by_offset,
+                by_class,
+            } => {
+                let mut best_offset: Option<usize> = None;
+                let mut upper_bound = usize::MAX;
+
+                for (&class, offsets) in by_class.range((target_class + 1)..) {
+                    let check_first_only =
+                        aligned_fast || range_size_class_width(class) >= alignment;
+                    if check_first_only {
+                        if let Some(&first_off) = offsets.first() {
+                            if first_off < upper_bound {
+                                let &len =
+                                    by_offset.get(&first_off).expect("indexed offset exists");
+                                let start = align_up(first_off, alignment);
+                                let Some(end) = start.checked_add(reserved_len) else {
+                                    return Err(StoreError::Allocator(
+                                        "allocation overflow".to_string(),
+                                    ));
+                                };
+                                if end <= first_off.saturating_add(len) {
+                                    upper_bound = first_off;
+                                    best_offset = Some(first_off);
+                                }
+                            }
+                        }
+                    } else {
+                        for &off in offsets.range(..upper_bound) {
+                            let &len = by_offset.get(&off).expect("indexed offset exists");
+                            let start = align_up(off, alignment);
+                            let Some(end) = start.checked_add(reserved_len) else {
+                                return Err(StoreError::Allocator(
+                                    "allocation overflow".to_string(),
+                                ));
+                            };
+                            if end <= off.saturating_add(len) {
+                                upper_bound = off;
+                                best_offset = Some(off);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(offsets) = by_class.get(&target_class) {
+                    if exact_class && aligned_fast {
+                        if let Some(&first_off) = offsets.first() {
+                            if first_off < upper_bound {
+                                let &len =
+                                    by_offset.get(&first_off).expect("indexed offset exists");
+                                let start = align_up(first_off, alignment);
+                                let Some(end) = start.checked_add(reserved_len) else {
+                                    return Err(StoreError::Allocator(
+                                        "allocation overflow".to_string(),
+                                    ));
+                                };
+                                if end <= first_off.saturating_add(len) {
+                                    upper_bound = first_off;
+                                    best_offset = Some(first_off);
+                                }
+                            }
+                        }
+                    } else {
+                        for &off in offsets.range(..upper_bound) {
+                            let &len = by_offset.get(&off).expect("indexed offset exists");
+                            let start = align_up(off, alignment);
+                            let Some(end) = start.checked_add(reserved_len) else {
+                                return Err(StoreError::Allocator(
+                                    "allocation overflow".to_string(),
+                                ));
+                            };
+                            if end <= off.saturating_add(len) {
+                                upper_bound = off;
+                                best_offset = Some(off);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if !exact_class {
+                    for (&class, offsets) in by_class.range(..target_class).rev() {
+                        if range_size_class_upper_bound(class) < reserved_len {
+                            break;
+                        }
+                        for &off in offsets.range(..upper_bound) {
+                            let &len = by_offset.get(&off).expect("indexed offset exists");
+                            let start = align_up(off, alignment);
+                            let Some(end) = start.checked_add(reserved_len) else {
+                                return Err(StoreError::Allocator(
+                                    "allocation overflow".to_string(),
+                                ));
+                            };
+                            if end <= off.saturating_add(len) {
+                                upper_bound = off;
+                                best_offset = Some(off);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                best_offset
+            }
+            ScratchFreeRangeIndex::Small(_) => None,
+        };
+
+        let Some(chosen_offset) = chosen else {
+            return Ok(None);
+        };
+
+        let ScratchFreeRangeIndex::Indexed {
+            by_offset,
+            by_class,
+        } = &mut self.index
+        else {
+            unreachable!("chosen only occurs in Indexed state");
+        };
+
+        let range_len = by_offset
+            .remove(&chosen_offset)
+            .expect("chosen offset exists in by_offset");
+        let old_class = range_size_class(range_len);
+        let class_empty = if let Some(offsets) = by_class.get_mut(&old_class) {
+            offsets.remove(&chosen_offset);
+            offsets.is_empty()
+        } else {
+            false
+        };
+        if class_empty {
+            by_class.remove(&old_class);
+        }
+
+        let start = align_up(chosen_offset, alignment);
+        let end = start
+            .checked_add(reserved_len)
+            .ok_or_else(|| StoreError::Allocator("allocation overflow".to_string()))?;
+        let range_end = chosen_offset.saturating_add(range_len);
+
+        let mut recompute_max = range_len == self.max_len;
+        if start == chosen_offset {
+            if end < range_end {
+                let rem = ScratchFreeRange {
+                    offset: end,
+                    len: range_end - end,
+                };
+                Self::insert_indexed(by_offset, by_class, rem);
+                if rem.len == self.max_len {
+                    recompute_max = false;
+                }
+            }
+        } else if end == range_end {
+            let rem = ScratchFreeRange {
+                offset: chosen_offset,
+                len: start - chosen_offset,
+            };
+            Self::insert_indexed(by_offset, by_class, rem);
+            if rem.len == self.max_len {
+                recompute_max = false;
+            }
+        } else {
+            let left = ScratchFreeRange {
+                offset: chosen_offset,
+                len: start - chosen_offset,
+            };
+            let right = ScratchFreeRange {
+                offset: end,
+                len: range_end - end,
+            };
+            Self::insert_indexed(by_offset, by_class, left);
+            Self::insert_indexed(by_offset, by_class, right);
+            if left.len == self.max_len || right.len == self.max_len {
+                recompute_max = false;
+            }
+        }
+
+        if recompute_max {
+            self.max_len = Self::recompute_max_len_indexed(by_offset, by_class);
+        }
+        self.free_bytes = self.free_bytes.saturating_sub(reserved_len);
+        self.maybe_demote_to_small();
+        Ok(Some(start))
+    }
+
+    fn release(&mut self, offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        if !offset.is_multiple_of(self.alignment) {
+            self.unaligned_ranges_present = true;
+        }
+
+        if let ScratchFreeRangeIndex::Small(ranges) = &mut self.index {
+            let mut start = offset;
+            let mut merged_end = start.saturating_add(len);
+            let mut removed_bytes = 0usize;
+
+            let first_idx = ranges.partition_point(|r| r.offset < start);
+            let mut remove_start = first_idx;
+            if first_idx > 0 {
+                let left = ranges[first_idx - 1];
+                let left_end = left.offset.saturating_add(left.len);
+                if left_end >= start {
+                    remove_start = first_idx - 1;
+                    start = left.offset;
+                    merged_end = merged_end.max(left_end);
+                    removed_bytes = removed_bytes.saturating_add(left.len);
+                }
+            }
+
+            let mut merged_len =
+                merged_end
+                    .saturating_sub(start)
+                    .max(if start == offset { len } else { 0 });
+
+            let mut remove_end = first_idx;
+            while remove_end < ranges.len() && ranges[remove_end].offset <= merged_end {
+                let right = ranges[remove_end];
+                removed_bytes = removed_bytes.saturating_add(right.len);
+                let right_end = right.offset.saturating_add(right.len);
+                if right_end > merged_end {
+                    merged_end = right_end;
+                }
+                merged_len = merged_len.max(merged_end.saturating_sub(start));
+                remove_end += 1;
+            }
+
+            let inserted = ScratchFreeRange {
+                offset: start,
+                len: merged_len,
+            };
+            let new_len = ranges.len() - (remove_end - remove_start) + 1;
+            if remove_start < remove_end {
+                if remove_end - remove_start == 1 {
+                    ranges[remove_start] = inserted;
+                } else {
+                    ranges[remove_start] = inserted;
+                    ranges.drain((remove_start + 1)..remove_end);
+                }
+            } else {
+                ranges.insert(remove_start, inserted);
+            }
+
+            if merged_len > self.max_len {
+                self.max_len = merged_len;
+            }
+            self.free_bytes = self
+                .free_bytes
+                .saturating_sub(removed_bytes)
+                .saturating_add(merged_len);
+
+            if new_len > SCRATCH_SMALL_MAX {
+                self.promote_to_indexed();
+            }
+            return;
+        }
+
+        let mut start = offset;
+        let mut merged_end = start.saturating_add(len);
+        let mut removed_bytes = 0usize;
+
+        let ScratchFreeRangeIndex::Indexed {
+            by_offset,
+            by_class,
+        } = &mut self.index
+        else {
+            unreachable!();
+        };
+
+        if let Some((&left_offset, &left_len)) = by_offset.range(..=start).next_back() {
+            let left_end = left_offset.saturating_add(left_len);
+            if left_end >= start {
+                Self::remove_indexed(by_offset, by_class, left_offset, left_len);
+                start = left_offset;
+                merged_end = merged_end.max(left_end);
+                removed_bytes = removed_bytes.saturating_add(left_len);
+            }
+        }
+
+        let mut merged_len =
+            merged_end
+                .saturating_sub(start)
+                .max(if start == offset { len } else { 0 });
+
+        while let Some((&right_offset, &right_len)) = by_offset.range(start..).next() {
+            if right_offset > merged_end {
+                break;
+            }
+            Self::remove_indexed(by_offset, by_class, right_offset, right_len);
+            removed_bytes = removed_bytes.saturating_add(right_len);
+            let right_end = right_offset.saturating_add(right_len);
+            if right_end > merged_end {
+                merged_end = right_end;
+            }
+            merged_len = merged_len.max(merged_end.saturating_sub(start));
+        }
+
+        Self::insert_indexed(
+            by_offset,
+            by_class,
+            ScratchFreeRange {
+                offset: start,
+                len: merged_len,
+            },
+        );
+        if merged_len > self.max_len {
+            self.max_len = merged_len;
+        }
+        self.free_bytes = self
+            .free_bytes
+            .saturating_sub(removed_bytes)
+            .saturating_add(merged_len);
+        self.maybe_demote_to_small();
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> Vec<ScratchFreeRange> {
+        match &self.index {
+            ScratchFreeRangeIndex::Small(ranges) => ranges.clone(),
+            ScratchFreeRangeIndex::Indexed { by_offset, .. } => by_offset
+                .iter()
+                .map(|(&offset, &len)| ScratchFreeRange { offset, len })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ScratchRegionState {
-    free_ranges: Vec<ScratchFreeRange>,
+    free_ranges: ScratchFreeRangeTree,
 }
 
 impl ScratchRegionState {
+    #[cfg(test)]
     fn new(capacity: usize) -> Self {
+        Self::with_alignment(capacity, 1)
+    }
+
+    fn with_alignment(capacity: usize, alignment: usize) -> Self {
         Self {
-            free_ranges: vec![ScratchFreeRange {
-                offset: 0,
-                len: capacity,
-            }],
+            free_ranges: ScratchFreeRangeTree::with_alignment(capacity, alignment),
         }
+    }
+
+    fn free_bytes(&self) -> usize {
+        self.free_ranges.free_bytes()
+    }
+
+    fn max_free_len(&self) -> usize {
+        self.free_ranges.max_len()
     }
 
     fn reserve(
@@ -887,107 +1548,161 @@ impl ScratchRegionState {
         }
 
         let reserved_len = align_up(length, region.alignment);
-        for range_index in 0..self.free_ranges.len() {
-            let range = self.free_ranges[range_index];
-            let start = align_up(range.offset, region.alignment);
-            let Some(end) = start.checked_add(reserved_len) else {
-                return Err(StoreError::Allocator("allocation overflow".to_string()));
-            };
-            let range_end = range.offset.saturating_add(range.len);
-            if end > range_end {
-                continue;
-            }
+        let Some(start) = self
+            .free_ranges
+            .reserve_first_fit(region.alignment, reserved_len)?
+        else {
+            return Err(StoreError::Allocator(format!(
+                "region capacity exhausted: requested={length}"
+            )));
+        };
 
-            if start == range.offset {
-                if end == range_end {
-                    self.free_ranges.remove(range_index);
-                } else {
-                    self.free_ranges[range_index] = ScratchFreeRange {
-                        offset: end,
-                        len: range_end - end,
-                    };
-                }
-            } else if end == range_end {
-                self.free_ranges[range_index].len = start - range.offset;
-            } else {
-                self.free_ranges[range_index].len = start - range.offset;
-                self.free_ranges.insert(
-                    range_index + 1,
-                    ScratchFreeRange {
-                        offset: end,
-                        len: range_end - end,
-                    },
-                );
-            }
-
-            return Ok((
-                region.allocation_at(start)?,
-                ScratchRegionReservation {
-                    region_index,
-                    offset: start,
-                    len: reserved_len,
-                },
-            ));
-        }
-
-        Err(StoreError::Allocator(format!(
-            "region capacity exhausted: requested={length}"
-        )))
+        Ok((
+            region.allocation_at(start)?,
+            ScratchRegionReservation {
+                region_index,
+                offset: start,
+                len: reserved_len,
+            },
+        ))
     }
 
     fn release(&mut self, reservation: ScratchRegionReservation) {
-        if reservation.len == 0 {
-            return;
+        self.free_ranges
+            .release(reservation.offset, reservation.len);
+    }
+}
+
+const SCRATCH_INLINE_CAP: usize = 8;
+
+#[derive(Debug)]
+enum ReservationAllocations {
+    Inline {
+        buf: [RegionAllocation; SCRATCH_INLINE_CAP],
+        len: u8,
+    },
+    Heap(Vec<RegionAllocation>),
+}
+
+impl ReservationAllocations {
+    fn new_inline() -> Self {
+        Self::Inline {
+            buf: [RegionAllocation {
+                addr: std::ptr::null_mut(),
+            }; SCRATCH_INLINE_CAP],
+            len: 0,
         }
-        let start = reservation.offset;
-        let mut merged_end = start.saturating_add(reservation.len);
-        let idx = self.free_ranges.partition_point(|r| r.offset < start);
+    }
 
-        let merge_left = idx > 0 && {
-            let left = self.free_ranges[idx - 1];
-            left.offset.saturating_add(left.len) >= start
-        };
-
-        let mut right_end_idx = idx;
-        while right_end_idx < self.free_ranges.len()
-            && self.free_ranges[right_end_idx].offset <= merged_end
-        {
-            let right = self.free_ranges[right_end_idx];
-            merged_end = merged_end.max(right.offset.saturating_add(right.len));
-            right_end_idx += 1;
-        }
-
-        if merge_left {
-            let left_offset = self.free_ranges[idx - 1].offset;
-            let left_end = left_offset.saturating_add(self.free_ranges[idx - 1].len);
-            self.free_ranges[idx - 1].len = left_end.max(merged_end) - left_offset;
-            if right_end_idx > idx {
-                self.free_ranges.drain(idx..right_end_idx);
-            }
-        } else if right_end_idx > idx {
-            self.free_ranges[idx] = ScratchFreeRange {
-                offset: start,
-                len: merged_end - start,
-            };
-            if right_end_idx > idx + 1 {
-                self.free_ranges.drain((idx + 1)..right_end_idx);
-            }
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= SCRATCH_INLINE_CAP {
+            Self::new_inline()
         } else {
-            self.free_ranges.insert(
-                idx,
-                ScratchFreeRange {
-                    offset: reservation.offset,
-                    len: reservation.len,
-                },
-            );
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    fn push(&mut self, value: RegionAllocation) {
+        match self {
+            Self::Inline { buf, len } => {
+                let idx = usize::from(*len);
+                if idx < SCRATCH_INLINE_CAP {
+                    buf[idx] = value;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(SCRATCH_INLINE_CAP * 2);
+                    vec.extend_from_slice(&buf[..SCRATCH_INLINE_CAP]);
+                    vec.push(value);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(value),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn as_slice(&self) -> &[RegionAllocation] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
         }
     }
 }
 
 #[derive(Debug)]
+enum ReservationEntries {
+    Inline {
+        buf: [ScratchRegionReservation; SCRATCH_INLINE_CAP],
+        len: u8,
+    },
+    Heap(Vec<ScratchRegionReservation>),
+}
+
+impl ReservationEntries {
+    fn new_inline() -> Self {
+        Self::Inline {
+            buf: [ScratchRegionReservation {
+                region_index: 0,
+                offset: 0,
+                len: 0,
+            }; SCRATCH_INLINE_CAP],
+            len: 0,
+        }
+    }
+
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= SCRATCH_INLINE_CAP {
+            Self::new_inline()
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    fn push(&mut self, value: ScratchRegionReservation) {
+        match self {
+            Self::Inline { buf, len } => {
+                let idx = usize::from(*len);
+                if idx < SCRATCH_INLINE_CAP {
+                    buf[idx] = value;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(SCRATCH_INLINE_CAP * 2);
+                    vec.extend_from_slice(&buf[..SCRATCH_INLINE_CAP]);
+                    vec.push(value);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(value),
+        }
+    }
+
+    fn as_slice(&self) -> &[ScratchRegionReservation] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl Deref for ReservationEntries {
+    type Target = [ScratchRegionReservation];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+#[derive(Debug)]
 pub struct ScratchReservation {
-    allocations: Vec<RegionAllocation>,
-    reservations: Vec<ScratchRegionReservation>,
+    allocations: ReservationAllocations,
+    reservations: ReservationEntries,
     state: Arc<Mutex<ScratchAllocatorState>>,
 }
 
@@ -999,6 +1714,17 @@ impl Deref for ScratchReservation {
     }
 }
 
+struct WaiterGuard<'a> {
+    state: &'a Mutex<ScratchAllocatorState>,
+    bytes: usize,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.state.lock().unregister_waiter(self.bytes);
+    }
+}
+
 pub(crate) struct ScratchWaiter {
     state: Arc<Mutex<ScratchAllocatorState>>,
     bytes: usize,
@@ -1007,28 +1733,35 @@ pub(crate) struct ScratchWaiter {
 impl ScratchWaiter {
     pub(crate) fn wait_until(self, deadline: Instant) {
         let mut state = self.state.lock();
+        if state.max_free_len() >= self.bytes {
+            return;
+        }
         // A release may have raced with dropping the client lock.
         let available = Arc::clone(&state.available);
+        state.register_waiter(self.bytes);
+        let _guard = WaiterGuard {
+            state: &self.state,
+            bytes: self.bytes,
+        };
         available.wait_while_until(
             &mut state,
-            |state| {
-                !state.regions.iter().any(|region| {
-                    region
-                        .free_ranges
-                        .iter()
-                        .any(|range| range.len >= self.bytes)
-                })
-            },
+            |state| state.max_free_len() < self.bytes,
             deadline,
         );
+        drop(state);
     }
 }
 
 impl Drop for ScratchReservation {
     fn drop(&mut self) {
+        if self.reservations.is_empty() {
+            return;
+        }
         let mut state = self.state.lock();
         state.release_all(&self.reservations);
-        state.available.notify_all();
+        if state.should_notify_waiters() {
+            state.available.notify_all();
+        }
     }
 }
 
@@ -3160,6 +3893,7 @@ mod tests {
                 let actual_ranges: Vec<(usize, usize)> = actual
                     .free_ranges
                     .iter()
+                    .into_iter()
                     .map(|r| (r.offset, r.len))
                     .collect();
                 assert_eq!(actual_ranges, reference);
@@ -3175,6 +3909,7 @@ mod tests {
             let actual_ranges: Vec<(usize, usize)> = actual
                 .free_ranges
                 .iter()
+                .into_iter()
                 .map(|r| (r.offset, r.len))
                 .collect();
             assert_eq!(actual_ranges, vec![(0, capacity)]);
@@ -3183,29 +3918,227 @@ mod tests {
 
     #[test]
     fn scratch_region_release_preserves_overflowing_span_without_truncation() {
-        let mut state = super::ScratchRegionState {
-            free_ranges: Vec::new(),
-        };
+        let mut state = super::ScratchRegionState::new(0);
         state.release(super::ScratchRegionReservation {
             region_index: 0,
             offset: usize::MAX - 5,
             len: 10,
         });
-        assert_eq!(state.free_ranges.len(), 1);
-        assert_eq!(state.free_ranges[0].offset, usize::MAX - 5);
-        assert_eq!(state.free_ranges[0].len, 10);
+        let ranges = state.free_ranges.iter();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].offset, usize::MAX - 5);
+        assert_eq!(ranges[0].len, 10);
 
-        let mut at_max = super::ScratchRegionState {
-            free_ranges: Vec::new(),
-        };
+        let mut at_max = super::ScratchRegionState::new(0);
         at_max.release(super::ScratchRegionReservation {
             region_index: 0,
             offset: usize::MAX,
             len: 10,
         });
-        assert_eq!(at_max.free_ranges.len(), 1);
-        assert_eq!(at_max.free_ranges[0].offset, usize::MAX);
-        assert_eq!(at_max.free_ranges[0].len, 10);
+        let at_max_ranges = at_max.free_ranges.iter();
+        assert_eq!(at_max_ranges.len(), 1);
+        assert_eq!(at_max_ranges[0].offset, usize::MAX);
+        assert_eq!(at_max_ranges[0].len, 10);
+    }
+
+    #[test]
+    fn scratch_region_btree_matches_reference_under_deep_multi_leaf_churn() {
+        fn ref_reserve(
+            free_ranges: &mut Vec<(usize, usize)>,
+            alignment: usize,
+            length: usize,
+        ) -> Option<(usize, usize)> {
+            if length == 0 {
+                return None;
+            }
+            let reserved_len = align_up(length, alignment);
+            for idx in 0..free_ranges.len() {
+                let (off, len) = free_ranges[idx];
+                let start = align_up(off, alignment);
+                let end = start.checked_add(reserved_len)?;
+                let range_end = off.saturating_add(len);
+                if end > range_end {
+                    continue;
+                }
+                free_ranges.remove(idx);
+                if start > off {
+                    free_ranges.insert(idx, (off, start - off));
+                }
+                if end < range_end {
+                    let pos = free_ranges
+                        .iter()
+                        .position(|&(o, _)| o > end)
+                        .unwrap_or(free_ranges.len());
+                    free_ranges.insert(pos, (end, range_end - end));
+                }
+                return Some((start, reserved_len));
+            }
+            None
+        }
+
+        fn ref_release(free_ranges: &mut Vec<(usize, usize)>, offset: usize, len: usize) {
+            if len == 0 {
+                return;
+            }
+            free_ranges.push((offset, len));
+            free_ranges.sort_by_key(|&(o, _)| o);
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(free_ranges.len());
+            for (o, l) in free_ranges.drain(..) {
+                if let Some(prev) = merged.last_mut() {
+                    let prev_end = prev.0.saturating_add(prev.1);
+                    if prev_end >= o {
+                        let end = o.saturating_add(l);
+                        prev.1 = prev_end.max(end).saturating_sub(prev.0);
+                        continue;
+                    }
+                }
+                merged.push((o, l));
+            }
+            *free_ranges = merged;
+        }
+
+        let capacity = 512 * 1024;
+        let alignment = 64;
+        let region = RegisteredRegion {
+            base_addr: 0x20_0000,
+            capacity,
+            alignment,
+            target_chunks: Vec::new(),
+            owner: RegionOwner::Transport,
+        };
+        let mut actual = super::ScratchRegionState::with_alignment(capacity, alignment);
+        let mut reference = vec![(0usize, capacity)];
+        let mut live_actual = Vec::new();
+        let mut live_ref = Vec::new();
+
+        // Pre-fragment into 4,096 non-adjacent 64B holes + 256 KiB tail to trigger Indexed tier.
+        let slots = capacity / alignment;
+        let mut all_slots = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            let (_, res) = actual.reserve(&region, 0, alignment).unwrap();
+            let (off, len) = ref_reserve(&mut reference, alignment, alignment).unwrap();
+            all_slots.push((res, (off, len)));
+        }
+        for (idx, (res, (off, len))) in all_slots.into_iter().enumerate() {
+            if idx % 2 == 0 {
+                live_actual.push(res);
+                live_ref.push((off, len));
+            } else {
+                actual.release(res);
+                ref_release(&mut reference, off, len);
+            }
+        }
+        assert_eq!(actual.free_ranges.iter().len(), slots / 2);
+
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for step in 0..4_000 {
+            let release_bias = if live_actual.len() > 512 { 3 } else { 2 };
+            if !live_actual.is_empty() && (next_u64() % release_bias == 0) {
+                let pick = (next_u64() as usize) % live_actual.len();
+                let res = live_actual.swap_remove(pick);
+                let (off, len) = live_ref.swap_remove(pick);
+                actual.release(res);
+                ref_release(&mut reference, off, len);
+            } else {
+                let req = ((next_u64() as usize) % 512) + 1;
+                let a_res = actual.reserve(&region, 0, req).ok();
+                let r_res = ref_reserve(&mut reference, alignment, req);
+                match (a_res, r_res) {
+                    (Some((alloc, res)), Some((off, len))) => {
+                        assert_eq!(alloc.addr as usize, region.base_addr + off);
+                        assert_eq!((res.offset, res.len), (off, len));
+                        live_actual.push(res);
+                        live_ref.push((off, len));
+                    }
+                    (None, None) => {}
+                    (a, r) => panic!("step {step} mismatch: actual={a:?} ref={r:?}"),
+                }
+            }
+            if step % 16 == 0 {
+                let actual_ranges: Vec<(usize, usize)> = actual
+                    .free_ranges
+                    .iter()
+                    .into_iter()
+                    .map(|r| (r.offset, r.len))
+                    .collect();
+                assert_eq!(actual_ranges, reference);
+                let ref_free_bytes: usize = reference.iter().map(|(_, len)| *len).sum();
+                let ref_max_len: usize = reference.iter().map(|(_, len)| *len).max().unwrap_or(0);
+                assert_eq!(actual.free_bytes(), ref_free_bytes);
+                assert_eq!(actual.max_free_len(), ref_max_len);
+            }
+        }
+
+        // Drain everything and verify demotion back to a single coalesced range.
+        while !live_actual.is_empty() {
+            let pick = (next_u64() as usize) % live_actual.len();
+            let res = live_actual.swap_remove(pick);
+            let (off, len) = live_ref.swap_remove(pick);
+            actual.release(res);
+            ref_release(&mut reference, off, len);
+        }
+        let actual_ranges: Vec<(usize, usize)> = actual
+            .free_ranges
+            .iter()
+            .into_iter()
+            .map(|r| (r.offset, r.len))
+            .collect();
+        assert_eq!(actual_ranges, vec![(0, capacity)]);
+        assert_eq!(actual.free_bytes(), capacity);
+        assert_eq!(actual.max_free_len(), capacity);
+    }
+
+    #[test]
+    fn scratch_waiter_notification_tracks_min_threshold_and_clears() {
+        let transport = RecordingTransport::default();
+        let config = LocalMemoryConfig::new()
+            .numa_aware(false)
+            .storage_bytes(0)
+            .scratch_bytes(256)
+            .alignment(16);
+        let state = Arc::new(
+            LocalMemoryState::register(&transport, &SegmentName::new("waiter-notify"), &config)
+                .expect("scratch-only state should register"),
+        );
+
+        let held_all = state.plan_scratch(&[256]).unwrap();
+        assert!(!state.scratch.state.lock().should_notify_waiters());
+
+        let waiter = state.scratch_waiter(128).unwrap();
+        let handle = std::thread::spawn(move || {
+            waiter.wait_until(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        });
+
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.scratch.state.lock().waiters.is_empty() {
+            assert!(std::time::Instant::now() < wait_deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(state.scratch.state.lock().min_waiter_bytes, 128);
+
+        // Releasing a smaller range than min_waiter_bytes must not wake waiters.
+        drop(held_all);
+        let small = state.plan_scratch(&[192]).unwrap();
+        let medium = state.plan_scratch(&[64]).unwrap();
+        drop(medium);
+        assert!(!state.scratch.state.lock().should_notify_waiters());
+
+        // Releasing enough to satisfy 128 bytes wakes the waiter cleanly.
+        drop(small);
+        handle.join().expect("waiter thread should join");
+        assert!(state.scratch.state.lock().waiters.is_empty());
+        assert!(!state.scratch.state.lock().should_notify_waiters());
+
+        let full = state.plan_scratch(&[256]).unwrap();
+        drop(full);
+        drop(state);
+        let _ = transport;
     }
 
     #[test]
