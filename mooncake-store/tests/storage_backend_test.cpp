@@ -6731,6 +6731,97 @@ TEST_F(StorageBackendTest,
 }
 
 TEST_F(StorageBackendTest,
+       OffsetAllocatorStorageBackend_Persist_RemoveAllPreservesRecovery) {
+    // Regression: RemoveAll() previously truncated kv_cache.data without
+    // restoring capacity_ via fallocate/ftruncate, causing
+    // TryRecoverFromMetadata() on the next restart to reject st.st_size !=
+    // capacity_ as kCorrupt and wipe all objects written after RemoveAll().
+    constexpr int64_t kCapacity = 256 * 1024;
+    auto config = MakeOffsetPersistConfig(data_path, kCapacity);
+    OffsetAllocatorBackendConfig backend_cfg;
+    backend_cfg.persist_mode = OffsetPersistMode::kStrict;
+
+    const std::string value_after(4096, 'r');
+    {
+        OffsetAllocatorStorageBackend backend(config, backend_cfg);
+        ASSERT_TRUE(backend.Init());
+        backend.RemoveAll();
+        EXPECT_EQ(fs::file_size(fs::path(data_path) / "kv_cache.data"),
+                  static_cast<uintmax_t>(kCapacity));
+
+        std::vector<std::unique_ptr<char[]>> buffers;
+        auto batch = MakeSingleKeyBatch("key_after", value_after, buffers);
+        auto res = backend.BatchOffload(batch, NoopCompleteHandler(), nullptr);
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(res.value(), 1);
+    }
+
+    OffsetAllocatorStorageBackend recovered(config, backend_cfg);
+    ASSERT_TRUE(recovered.Init());
+    EXPECT_EQ(LoadOne(recovered, "key_after", value_after.size()),
+              std::make_optional(value_after));
+}
+
+TEST_F(StorageBackendTest,
+       OffsetAllocatorStorageBackend_Persist_RemoveAllKeepsArenaOnWriteFail) {
+    // Regression: RemoveAll() previously omitted SetDeleteOnWriteFail(false)
+    // when recreating PosixFile in persisted mode, so a subsequent write error
+    // caused ~PosixFile() to unlink the entire kv_cache.data arena.
+    constexpr int64_t kCapacity = 256 * 1024;
+    auto config = MakeOffsetPersistConfig(data_path, kCapacity);
+    config.use_uring = false;
+    OffsetAllocatorBackendConfig backend_cfg;
+    backend_cfg.persist_mode = OffsetPersistMode::kStrict;
+
+    const fs::path data_file = fs::path(data_path) / "kv_cache.data";
+    const std::string value_ok(4096, 'k');
+    const std::string value_big(64 * 1024, 'x');
+
+    struct RlimitSigGuard {
+        struct rlimit old_lim {};
+        void (*old_sig)(int) = SIG_DFL;
+        bool active = false;
+        ~RlimitSigGuard() {
+            if (active) {
+                setrlimit(RLIMIT_FSIZE, &old_lim);
+                std::signal(SIGXFSZ, old_sig);
+            }
+        }
+    };
+
+    {
+        OffsetAllocatorStorageBackend backend(config, backend_cfg);
+        ASSERT_TRUE(backend.Init());
+        backend.RemoveAll();
+
+        std::vector<std::unique_ptr<char[]>> buffers;
+        auto batch_ok = MakeSingleKeyBatch("key_ok", value_ok, buffers);
+        auto res_ok =
+            backend.BatchOffload(batch_ok, NoopCompleteHandler(), nullptr);
+        ASSERT_TRUE(res_ok.has_value());
+        ASSERT_EQ(res_ok.value(), 1);
+
+        RlimitSigGuard guard;
+        ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &guard.old_lim), 0);
+        guard.old_sig = std::signal(SIGXFSZ, SIG_IGN);
+        struct rlimit small_lim = guard.old_lim;
+        small_lim.rlim_cur = 16 * 1024;
+        if (setrlimit(RLIMIT_FSIZE, &small_lim) != 0) {
+            std::signal(SIGXFSZ, guard.old_sig);
+            GTEST_SKIP() << "Unable to lower RLIMIT_FSIZE in this environment";
+        }
+        guard.active = true;
+
+        auto batch_fail = MakeSingleKeyBatch("key_fail", value_big, buffers);
+        auto res_fail =
+            backend.BatchOffload(batch_fail, NoopCompleteHandler(), nullptr);
+        EXPECT_FALSE(res_fail.has_value());
+    }
+
+    EXPECT_TRUE(fs::exists(data_file));
+}
+
+TEST_F(StorageBackendTest,
        OffsetAllocatorStorageBackend_Persist_RelaxedDestructorCheckpoint) {
     // kRelaxed with a long interval only checkpoints the first batch;
     // the destructor's final checkpoint must cover the rest.
