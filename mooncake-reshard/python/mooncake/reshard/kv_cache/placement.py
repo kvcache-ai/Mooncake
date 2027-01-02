@@ -224,6 +224,7 @@ def _validate_logical_coverage(
             key=attrgetter("head_start"),
         )
         layers = descriptor.global_layer_ids
+        by_layer: dict[int, list[KVCachePlacementPart]]
         if all(part.layer_ids == layers for part in dp_parts):
             # Every layer has the same owners, including their replica metadata.
             by_layer = {layers[0]: dp_parts}
