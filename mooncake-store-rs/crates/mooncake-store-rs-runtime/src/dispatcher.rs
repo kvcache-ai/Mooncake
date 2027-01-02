@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,7 +16,7 @@ use mooncake_store_core::{
     ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, HandoffKind, HandoffPlan,
     NamespaceScope, ObjectKey, StoreError, DEFAULT_DOMAIN, DEFAULT_OBJECT_SET,
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tokio::runtime::Runtime;
 use tracing::warn;
 
@@ -26,7 +26,7 @@ use crate::hot_cache::{HotCacheHandle, HotCacheKey, LocalHotCache};
 use crate::shm::{DummyClientId, OwnedMappedRegion};
 
 type RegionKey = (u64, u64, u64);
-type RegionMap = BTreeMap<RegionKey, OwnedMappedRegion>;
+type RegionMap = BTreeMap<RegionKey, Arc<RegisteredRegion>>;
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 30_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -640,20 +640,30 @@ impl StoreDispatcher {
         client_id: DummyClientId,
         region_id: u64,
         mapped: OwnedMappedRegion,
-    ) -> Option<OwnedMappedRegion> {
-        self.regions
-            .lock()
-            .insert(region_key(client_id, region_id), mapped)
+    ) -> Option<Arc<RegisteredRegion>> {
+        let previous = self.regions.lock().insert(
+            region_key(client_id, region_id),
+            Arc::new(RegisteredRegion::new(mapped)),
+        );
+        if let Some(region) = previous.as_ref() {
+            region.begin_drain();
+        }
+        previous
     }
 
     pub(crate) fn take_region(
         &self,
         client_id: DummyClientId,
         region_id: u64,
-    ) -> Option<OwnedMappedRegion> {
-        self.regions
+    ) -> Option<Arc<RegisteredRegion>> {
+        let removed = self
+            .regions
             .lock()
-            .remove(&region_key(client_id, region_id))
+            .remove(&region_key(client_id, region_id));
+        if let Some(region) = removed.as_ref() {
+            region.begin_drain();
+        }
+        removed
     }
 
     pub(crate) fn hot_cache_fd(&self) -> Result<Option<(OwnedFd, usize)>, StoreError> {
@@ -1433,32 +1443,39 @@ fn execute_batch_put_from(
 ) -> Vec<i32> {
     let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
     let policy = proto_policy(&request.replication);
+    let resolved = {
+        let regions = regions.lock();
+        request
+            .items
+            .iter()
+            .map(|item| {
+                item.buffer
+                    .as_ref()
+                    .and_then(|buffer| acquire_shared_slice(&regions, client_id, buffer).ok())
+            })
+            .collect::<Vec<_>>()
+    };
     let mut statuses = Vec::with_capacity(request.items.len());
-    for item in &request.items {
-        let status = match item.buffer.as_ref() {
-            Some(buffer) => {
-                let regions = regions.lock();
-                match resolve_shared_slice(&regions, client_id, buffer) {
-                    Ok(payload) => {
-                        let started = Instant::now();
-                        let result = scoped_put(client, &scope, &item.key, payload, policy.clone());
-                        if result.is_ok() {
-                            0
-                        } else {
-                            if let Err(error) = result {
-                                eprintln!(
-                                    "[mooncake-store] dummy batch_put_from per-key failed runtime={} key={} bytes={} elapsed_ms={} error={}",
-                                    client.runtime_id(),
-                                    item.key,
-                                    payload.len(),
-                                    started.elapsed().as_millis(),
-                                    error
-                                );
-                            }
-                            -1
-                        }
+    for (item, slice) in request.items.iter().zip(resolved) {
+        let status = match slice {
+            Some(slice) => {
+                let payload = slice.as_slice();
+                let started = Instant::now();
+                let result = scoped_put(client, &scope, &item.key, payload, policy.clone());
+                if result.is_ok() {
+                    0
+                } else {
+                    if let Err(error) = result {
+                        eprintln!(
+                            "[mooncake-store] dummy batch_put_from per-key failed runtime={} key={} bytes={} elapsed_ms={} error={}",
+                            client.runtime_id(),
+                            item.key,
+                            payload.len(),
+                            started.elapsed().as_millis(),
+                            error
+                        );
                     }
-                    Err(_) => -1,
+                    -1
                 }
             }
             None => -1,
@@ -1480,52 +1497,58 @@ fn execute_batch_put_from_multi_buffers(
 ) -> Vec<i32> {
     let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
     let policy = proto_policy(&request.replication);
+    let resolved = {
+        let regions = regions.lock();
+        request
+            .items
+            .iter()
+            .map(|item| {
+                item.buffers.as_ref().and_then(|group| {
+                    let mut slices = Vec::with_capacity(group.buffers.len());
+                    for buffer in &group.buffers {
+                        match acquire_shared_slice(&regions, client_id, buffer) {
+                            Ok(slice) => slices.push(slice),
+                            Err(_) => return None,
+                        }
+                    }
+                    Some(slices)
+                })
+            })
+            .collect::<Vec<_>>()
+    };
     let mut statuses = Vec::with_capacity(request.items.len());
-    for item in &request.items {
-        let status = match item.buffers.as_ref() {
-            Some(group) => {
-                let regions = regions.lock();
-                let mut buffers = Vec::with_capacity(group.buffers.len());
-                let mut invalid = false;
-                for buffer in &group.buffers {
-                    match resolve_shared_slice(&regions, client_id, buffer) {
-                        Ok(slice) => buffers.push(slice),
-                        Err(_) => {
-                            invalid = true;
-                            break;
-                        }
-                    }
+    for (item, slices) in request.items.iter().zip(resolved) {
+        let status = match slices {
+            Some(slices) => {
+                let buffers = slices
+                    .iter()
+                    .map(ResolvedRegionSlice::as_slice)
+                    .collect::<Vec<_>>();
+                let mut request = MultiBufferPutRequest::new(item.key.as_str(), buffers.as_slice());
+                request = request.tenant(scope.tenant());
+                if scope.domain != DEFAULT_DOMAIN {
+                    request = request.domain(scope.domain());
                 }
-                if invalid {
-                    -1
-                } else {
-                    let mut request =
-                        MultiBufferPutRequest::new(item.key.as_str(), buffers.as_slice());
-                    request = request.tenant(scope.tenant());
-                    if scope.domain != DEFAULT_DOMAIN {
-                        request = request.domain(scope.domain());
-                    }
-                    if scope.object_set != DEFAULT_OBJECT_SET {
-                        request = request.object_set(scope.object_set());
-                    }
-                    if let Some(policy) = policy.clone() {
-                        request = request.replication(policy);
-                    }
-                    let bytes = buffers.iter().map(|buffer| buffer.len()).sum::<usize>();
-                    let started = Instant::now();
-                    match client.batch_put_from_multi_buffers(std::slice::from_ref(&request)) {
-                        Ok(_) => 0,
-                        Err(error) => {
-                            eprintln!(
-                                "[mooncake-store] dummy batch_put_from_multi_buffers per-key failed runtime={} key={} bytes={} elapsed_ms={} error={}",
-                                client.runtime_id(),
-                                item.key,
-                                bytes,
-                                started.elapsed().as_millis(),
-                                error
-                            );
-                            -1
-                        }
+                if scope.object_set != DEFAULT_OBJECT_SET {
+                    request = request.object_set(scope.object_set());
+                }
+                if let Some(policy) = policy.clone() {
+                    request = request.replication(policy);
+                }
+                let bytes = buffers.iter().map(|buffer| buffer.len()).sum::<usize>();
+                let started = Instant::now();
+                match client.batch_put_from_multi_buffers(std::slice::from_ref(&request)) {
+                    Ok(_) => 0,
+                    Err(error) => {
+                        eprintln!(
+                            "[mooncake-store] dummy batch_put_from_multi_buffers per-key failed runtime={} key={} bytes={} elapsed_ms={} error={}",
+                            client.runtime_id(),
+                            item.key,
+                            bytes,
+                            started.elapsed().as_millis(),
+                            error
+                        );
+                        -1
                     }
                 }
             }
@@ -1547,16 +1570,25 @@ fn execute_batch_get_into(
     request: pb::BatchGetIntoRequest,
 ) -> Vec<i64> {
     let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
+    let resolved = {
+        let regions = regions.lock();
+        request
+            .items
+            .iter()
+            .map(|item| {
+                item.buffer
+                    .as_ref()
+                    .and_then(|buffer| acquire_shared_slice_mut(&regions, client_id, buffer).ok())
+            })
+            .collect::<Vec<_>>()
+    };
     let mut lengths = Vec::with_capacity(request.items.len());
-    for item in &request.items {
-        let length = match item.buffer.as_ref() {
-            Some(buffer) => {
-                let regions = regions.lock();
-                match resolve_shared_slice_mut(&regions, client_id, buffer) {
-                    Ok(target) => get_into_slice(client, hot_cache, &scope, &item.key, target)
-                        .map_or(-1, |size| size as i64),
-                    Err(_) => -1,
-                }
+    for (item, slice) in request.items.iter().zip(resolved) {
+        let length = match slice {
+            Some(mut slice) => {
+                let target = slice.as_mut_slice();
+                get_into_slice(client, hot_cache, &scope, &item.key, target)
+                    .map_or(-1, |size| size as i64)
             }
             None => -1,
         };
@@ -1573,28 +1605,38 @@ fn execute_batch_get_into_multi_buffers(
     request: pb::BatchGetIntoMultiBuffersRequest,
 ) -> Vec<i64> {
     let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
-    let mut lengths = Vec::with_capacity(request.items.len());
-    for item in &request.items {
-        let length = match item.buffers.as_ref() {
-            Some(group) => {
-                let regions = regions.lock();
-                let mut buffers = Vec::with_capacity(group.buffers.len());
-                let mut invalid = false;
-                for buffer in &group.buffers {
-                    match resolve_shared_slice_mut(&regions, client_id, buffer) {
-                        Ok(slice) => buffers.push(slice),
-                        Err(_) => {
-                            invalid = true;
-                            break;
+    let resolved = {
+        let regions = regions.lock();
+        request
+            .items
+            .iter()
+            .map(|item| {
+                item.buffers.as_ref().and_then(|group| {
+                    let mut slices = Vec::with_capacity(group.buffers.len());
+                    for buffer in &group.buffers {
+                        match acquire_shared_slice_mut(&regions, client_id, buffer) {
+                            Ok(slice) => slices.push(slice),
+                            Err(_) => return None,
                         }
                     }
-                }
-                if invalid {
-                    -1
-                } else {
-                    get_into_slices(client, hot_cache, &scope, &item.key, &mut buffers)
-                        .map_or(-1, |size| size as i64)
-                }
+                    if slices_overlap_same_region(&slices) {
+                        return None;
+                    }
+                    Some(slices)
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut lengths = Vec::with_capacity(request.items.len());
+    for (item, slices) in request.items.iter().zip(resolved) {
+        let length = match slices {
+            Some(mut slices) => {
+                let mut buffers = slices
+                    .iter_mut()
+                    .map(ResolvedRegionSlice::as_mut_slice)
+                    .collect::<Vec<_>>();
+                get_into_slices(client, hot_cache, &scope, &item.key, &mut buffers)
+                    .map_or(-1, |size| size as i64)
             }
             None => -1,
         };
@@ -1890,6 +1932,160 @@ fn resolve_shared_slice_mut<'a>(
     region.slice_mut(offset, len)
 }
 
+fn acquire_shared_slice(
+    regions: &RegionMap,
+    client_id: DummyClientId,
+    buffer: &pb::SharedBufferRef,
+) -> Result<ResolvedRegionSlice, StoreError> {
+    let slice = resolve_shared_slice(regions, client_id, buffer)?;
+    let offset = usize::try_from(buffer.offset)
+        .map_err(|_| StoreError::Allocator("shared buffer offset overflow".to_string()))?;
+    let len = slice.len();
+    let region = regions
+        .get(&region_key(client_id, buffer.region_id))
+        .ok_or_else(|| StoreError::NotFound("shared region not found".to_string()))?;
+    Ok(ResolvedRegionSlice::from_validated(
+        Arc::clone(region),
+        offset,
+        len,
+    ))
+}
+
+fn acquire_shared_slice_mut(
+    regions: &RegionMap,
+    client_id: DummyClientId,
+    buffer: &pb::SharedBufferRef,
+) -> Result<ResolvedRegionSlice, StoreError> {
+    let slice = resolve_shared_slice_mut(regions, client_id, buffer)?;
+    let offset = usize::try_from(buffer.offset)
+        .map_err(|_| StoreError::Allocator("shared buffer offset overflow".to_string()))?;
+    let len = slice.len();
+    let region = regions
+        .get(&region_key(client_id, buffer.region_id))
+        .ok_or_else(|| StoreError::NotFound("shared region not found".to_string()))?;
+    Ok(ResolvedRegionSlice::from_validated(
+        Arc::clone(region),
+        offset,
+        len,
+    ))
+}
+
+pub(crate) struct RegisteredRegion {
+    mapped: OwnedMappedRegion,
+    in_flight: AtomicUsize,
+    draining: AtomicBool,
+    drained: Mutex<()>,
+    drained_cv: Condvar,
+}
+
+impl RegisteredRegion {
+    fn new(mapped: OwnedMappedRegion) -> Self {
+        Self {
+            mapped,
+            in_flight: AtomicUsize::new(0),
+            draining: AtomicBool::new(false),
+            drained: Mutex::new(()),
+            drained_cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn base(&self) -> usize {
+        self.mapped.base()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.mapped.len()
+    }
+
+    fn slice(&self, offset: usize, len: usize) -> Result<&[u8], StoreError> {
+        self.mapped.slice(offset, len)
+    }
+
+    fn slice_mut(&self, offset: usize, len: usize) -> Result<&mut [u8], StoreError> {
+        self.mapped.slice_mut(offset, len)
+    }
+
+    fn begin_drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+        if self.in_flight.load(Ordering::SeqCst) > 0 {
+            let mut guard = self.drained.lock();
+            while self.in_flight.load(Ordering::SeqCst) > 0 {
+                self.drained_cv.wait(&mut guard);
+            }
+        }
+    }
+}
+
+struct ResolvedRegionSlice {
+    region: Arc<RegisteredRegion>,
+    offset: usize,
+    len: usize,
+}
+
+impl ResolvedRegionSlice {
+    fn from_validated(region: Arc<RegisteredRegion>, offset: usize, len: usize) -> Self {
+        region.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self {
+            region,
+            offset,
+            len,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.region
+            .mapped
+            .slice(self.offset, self.len)
+            .expect("validated shared region slice must remain in bounds")
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.region
+            .mapped
+            .slice_mut(self.offset, self.len)
+            .expect("validated shared region slice must remain in bounds")
+    }
+
+    fn as_mut_ptr(&self) -> *mut u8 {
+        (self.region.base() + self.offset) as *mut u8
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for ResolvedRegionSlice {
+    fn drop(&mut self) {
+        if self.region.in_flight.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.region.draining.load(Ordering::SeqCst)
+        {
+            let _guard = self.region.drained.lock();
+            self.region.drained_cv.notify_all();
+        }
+    }
+}
+
+fn slices_overlap_same_region(slices: &[ResolvedRegionSlice]) -> bool {
+    if slices.len() < 2 {
+        return false;
+    }
+    let mut ranges = slices
+        .iter()
+        .map(|slice| {
+            (
+                Arc::as_ptr(&slice.region) as usize,
+                slice.offset,
+                slice.offset.saturating_add(slice.len),
+            )
+        })
+        .collect::<Vec<_>>();
+    ranges.sort_unstable();
+    ranges
+        .windows(2)
+        .any(|pair| pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1)
+}
+
 fn request_client_id(high: u64, low: u64) -> DummyClientId {
     DummyClientId { high, low }
 }
@@ -2016,7 +2212,18 @@ fn execute_get_into_ranges_rpc(
     request: pb::GetIntoRangesRequest,
 ) -> pb::GetIntoRangesReply {
     let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
-    let regions = regions.lock();
+    let resolved_regions = {
+        let regions = regions.lock();
+        request
+            .buffers
+            .iter()
+            .map(|buf_group| {
+                buf_group.buffer.as_ref().and_then(|buffer_ref| {
+                    acquire_shared_slice_mut(&regions, client_id, buffer_ref).ok()
+                })
+            })
+            .collect::<Vec<_>>()
+    };
 
     let mut buffer_ptrs = Vec::with_capacity(request.buffers.len());
     let mut buffer_sizes = Vec::with_capacity(request.buffers.len());
@@ -2025,14 +2232,11 @@ fn execute_get_into_ranges_rpc(
     let mut all_src_offsets = Vec::with_capacity(request.buffers.len());
     let mut all_sizes = Vec::with_capacity(request.buffers.len());
 
-    for buf_group in &request.buffers {
-        let (buffer_ptr, buffer_size) =
-            match buf_group.buffer.as_ref().and_then(|buffer_ref| {
-                resolve_shared_slice_mut(&regions, client_id, buffer_ref).ok()
-            }) {
-                Some(buffer_slice) => (buffer_slice.as_mut_ptr() as usize, buffer_slice.len()),
-                None => (0, 0),
-            };
+    for (buf_group, resolved) in request.buffers.iter().zip(resolved_regions.iter()) {
+        let (buffer_ptr, buffer_size) = match resolved {
+            Some(buffer_slice) => (buffer_slice.as_mut_ptr() as usize, buffer_slice.len()),
+            None => (0, 0),
+        };
         buffer_ptrs.push(buffer_ptr);
         buffer_sizes.push(buffer_size);
         all_keys.push(
@@ -2093,6 +2297,7 @@ fn execute_get_into_ranges_rpc(
         &all_sizes,
         None,
     );
+    drop(resolved_regions);
     let buffer_results = results
         .into_iter()
         .map(|key_results| pb::BufferKeyResults {
@@ -2245,5 +2450,1000 @@ mod tests {
     fn remove_all_preserves_partial_eviction_count_and_reports_failure() {
         assert_eq!(remove_all_result_status(true, 7), (0, 7));
         assert_eq!(remove_all_result_status(false, 3), (-1, 3));
+    }
+
+    struct TestRegionGuard {
+        ptr: usize,
+        size: usize,
+    }
+
+    impl TestRegionGuard {
+        fn write_bytes(&self, offset: usize, data: &[u8]) {
+            assert!(offset + data.len() <= self.size);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    (self.ptr + offset) as *mut u8,
+                    data.len(),
+                );
+            }
+        }
+
+        fn read_bytes(&self, offset: usize, len: usize) -> Vec<u8> {
+            assert!(offset + len <= self.size);
+            let mut out = vec![0u8; len];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (self.ptr + offset) as *const u8,
+                    out.as_mut_ptr(),
+                    len,
+                );
+            }
+            out
+        }
+    }
+
+    impl Drop for TestRegionGuard {
+        fn drop(&mut self) {
+            let _ = crate::shm::free_shared_region(self.ptr);
+        }
+    }
+
+    fn install_registered_test_region(
+        dispatcher: &StoreDispatcher,
+        client: &StoreClient,
+        client_id: crate::shm::DummyClientId,
+        region_id: u64,
+        size: usize,
+    ) -> TestRegionGuard {
+        use mooncake_store_client::MooncakeCompatibilityFacade;
+
+        let ptr = crate::shm::allocate_shared_region(size).unwrap();
+        let registration = crate::shm::shared_region_for_registration(ptr, size).unwrap();
+        let mapped =
+            crate::shm::map_registered_region(registration.fd, registration.registered_len)
+                .unwrap();
+        client
+            .register_buffer(mapped.base() as *mut std::ffi::c_void, mapped.len())
+            .unwrap();
+        assert!(dispatcher
+            .install_region(client_id, region_id, mapped)
+            .is_none());
+        TestRegionGuard { ptr, size }
+    }
+
+    struct PauseOnceMetadata {
+        inner: mooncake_store_rs_metadata::InMemoryMetadataBackend,
+        pause_cas_once: std::sync::atomic::AtomicBool,
+        pause_lookup_once: std::sync::atomic::AtomicBool,
+        release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl PauseOnceMetadata {
+        fn new(release: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+            Self {
+                inner: mooncake_store_rs_metadata::InMemoryMetadataBackend::new(),
+                pause_cas_once: std::sync::atomic::AtomicBool::new(false),
+                pause_lookup_once: std::sync::atomic::AtomicBool::new(false),
+                release,
+                entered: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn arm_pause_cas_once(&self, entered: std::sync::mpsc::Sender<()>) {
+            *self.entered.lock().unwrap() = Some(entered);
+            self.pause_cas_once
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn arm_pause_lookup_once(&self, entered: std::sync::mpsc::Sender<()>) {
+            *self.entered.lock().unwrap() = Some(entered);
+            self.pause_lookup_once
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn maybe_pause(&self, flag: &std::sync::atomic::AtomicBool) {
+            use std::sync::atomic::Ordering;
+            if flag.swap(false, Ordering::SeqCst) {
+                if let Some(sender) = self.entered.lock().unwrap().take() {
+                    let _ = sender.send(());
+                }
+                while !self.release.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    impl mooncake_store_core::MetadataBackend for PauseOnceMetadata {
+        fn route_namespace(&self) -> String {
+            self.inner.route_namespace()
+        }
+
+        fn upsert_client_lease(
+            &self,
+            lease: &mooncake_store_core::ClientLease,
+        ) -> mooncake_store_core::Result<()> {
+            self.inner.upsert_client_lease(lease)
+        }
+
+        fn allocate_client_lease(
+            &self,
+            template: &mooncake_store_core::ClientLease,
+        ) -> mooncake_store_core::Result<mooncake_store_core::ClientRuntimeId> {
+            self.inner.allocate_client_lease(template)
+        }
+
+        fn update_client_state(
+            &self,
+            runtime: &mooncake_store_core::ClientRuntimeId,
+            next: mooncake_store_core::ClientLifecycleState,
+        ) -> mooncake_store_core::Result<()> {
+            self.inner.update_client_state(runtime, next)
+        }
+
+        fn get_client_lease(
+            &self,
+            runtime: &mooncake_store_core::ClientRuntimeId,
+        ) -> mooncake_store_core::Result<Option<mooncake_store_core::ClientLease>> {
+            self.inner.get_client_lease(runtime)
+        }
+
+        fn get_live_runtime_by_stable_id(
+            &self,
+            stable_id: &mooncake_store_core::ClientStableId,
+        ) -> mooncake_store_core::Result<Option<mooncake_store_core::ClientLease>> {
+            self.inner.get_live_runtime_by_stable_id(stable_id)
+        }
+
+        fn list_live_clients(
+            &self,
+        ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ClientLease>> {
+            self.inner.list_live_clients()
+        }
+
+        fn publish_segment(
+            &self,
+            segment: &mooncake_store_core::SegmentAnnouncement,
+        ) -> mooncake_store_core::Result<()> {
+            self.inner.publish_segment(segment)
+        }
+
+        fn unpublish_segment(
+            &self,
+            owner: &mooncake_store_core::ClientRuntimeId,
+            segment: &mooncake_store_core::SegmentName,
+        ) -> mooncake_store_core::Result<()> {
+            self.inner.unpublish_segment(owner, segment)
+        }
+
+        fn get_segment(
+            &self,
+            owner: &mooncake_store_core::ClientRuntimeId,
+            segment: &mooncake_store_core::SegmentName,
+        ) -> mooncake_store_core::Result<Option<mooncake_store_core::SegmentAnnouncement>> {
+            self.inner.get_segment(owner, segment)
+        }
+
+        fn list_segments(
+            &self,
+            owner: Option<&mooncake_store_core::ClientRuntimeId>,
+        ) -> mooncake_store_core::Result<Vec<mooncake_store_core::SegmentAnnouncement>> {
+            self.inner.list_segments(owner)
+        }
+
+        fn update_segment_state(
+            &self,
+            owner: &mooncake_store_core::ClientRuntimeId,
+            segment: &mooncake_store_core::SegmentName,
+            next: mooncake_store_core::SegmentLifecycleState,
+        ) -> mooncake_store_core::Result<()> {
+            self.inner.update_segment_state(owner, segment, next)
+        }
+
+        fn get_route_policy(
+            &self,
+            domain: &mooncake_store_core::RoutePolicyDomain,
+        ) -> mooncake_store_core::Result<Option<mooncake_store_core::RoutePolicy>> {
+            self.inner.get_route_policy(domain)
+        }
+
+        fn put_route_policy_if_absent(
+            &self,
+            domain: &mooncake_store_core::RoutePolicyDomain,
+            policy: &mooncake_store_core::RoutePolicy,
+        ) -> mooncake_store_core::Result<bool> {
+            self.inner.put_route_policy_if_absent(domain, policy)
+        }
+
+        fn put_route_policy(
+            &self,
+            domain: &mooncake_store_core::RoutePolicyDomain,
+            policy: &mooncake_store_core::RoutePolicy,
+        ) -> mooncake_store_core::Result<()> {
+            self.inner.put_route_policy(domain, policy)
+        }
+
+        fn delete_route_policy(
+            &self,
+            domain: &mooncake_store_core::RoutePolicyDomain,
+        ) -> mooncake_store_core::Result<bool> {
+            self.inner.delete_route_policy(domain)
+        }
+
+        fn list_route_policies(
+            &self,
+        ) -> mooncake_store_core::Result<
+            Vec<(
+                mooncake_store_core::RoutePolicyDomain,
+                mooncake_store_core::RoutePolicy,
+            )>,
+        > {
+            self.inner.list_route_policies()
+        }
+
+        fn get_tenant_policy(
+            &self,
+            scope: &mooncake_store_core::TenantPolicyScope,
+        ) -> mooncake_store_core::Result<Option<mooncake_store_core::TenantPolicy>> {
+            self.inner.get_tenant_policy(scope)
+        }
+
+        fn list_tenant_policies(
+            &self,
+            tenant: Option<&str>,
+        ) -> mooncake_store_core::Result<Vec<mooncake_store_core::TenantPolicy>> {
+            self.inner.list_tenant_policies(tenant)
+        }
+
+        fn put_tenant_policy(
+            &self,
+            policy: &mooncake_store_core::TenantPolicy,
+            expected_version: Option<u64>,
+        ) -> mooncake_store_core::Result<mooncake_store_core::TenantPolicy> {
+            self.inner.put_tenant_policy(policy, expected_version)
+        }
+
+        fn delete_tenant_policy(
+            &self,
+            scope: &mooncake_store_core::TenantPolicyScope,
+            expected_version: Option<u64>,
+        ) -> mooncake_store_core::Result<bool> {
+            self.inner.delete_tenant_policy(scope, expected_version)
+        }
+
+        fn get_tenant_quota_state(
+            &self,
+            scope: &mooncake_store_core::TenantPolicyScope,
+        ) -> mooncake_store_core::Result<Option<mooncake_store_core::TenantQuotaState>> {
+            self.inner.get_tenant_quota_state(scope)
+        }
+
+        fn get_tenant_object_accounting(
+            &self,
+            key: &mooncake_store_core::ObjectKey,
+        ) -> mooncake_store_core::Result<Option<mooncake_store_core::TenantObjectAccounting>>
+        {
+            self.inner.get_tenant_object_accounting(key)
+        }
+
+        fn get_tenant_quota_reservation(
+            &self,
+            reservation_id: &str,
+        ) -> mooncake_store_core::Result<Option<mooncake_store_core::TenantQuotaReservation>>
+        {
+            self.inner.get_tenant_quota_reservation(reservation_id)
+        }
+
+        fn list_tenant_eviction_candidates(
+            &self,
+            scope: &mooncake_store_core::TenantPolicyScope,
+            limit: usize,
+        ) -> mooncake_store_core::Result<Vec<mooncake_store_core::TenantObjectAccounting>> {
+            self.inner.list_tenant_eviction_candidates(scope, limit)
+        }
+
+        fn list_tenant_quota_reservations(
+            &self,
+            scope: &mooncake_store_core::TenantPolicyScope,
+        ) -> mooncake_store_core::Result<Vec<mooncake_store_core::TenantQuotaReservation>> {
+            self.inner.list_tenant_quota_reservations(scope)
+        }
+
+        fn reserve_tenant_quota(
+            &self,
+            request: &mooncake_store_core::TenantQuotaReservationRequest,
+        ) -> mooncake_store_core::Result<mooncake_store_core::TenantQuotaReservationOutcome>
+        {
+            self.inner.reserve_tenant_quota(request)
+        }
+
+        fn finalize_tenant_quota(
+            &self,
+            request: &mooncake_store_core::TenantQuotaFinalizeRequest,
+        ) -> mooncake_store_core::Result<mooncake_store_core::TenantQuotaFinalizeOutcome> {
+            self.inner.finalize_tenant_quota(request)
+        }
+
+        fn abort_tenant_quota(
+            &self,
+            reservation_id: &str,
+        ) -> mooncake_store_core::Result<mooncake_store_core::TenantQuotaAbortOutcome> {
+            self.inner.abort_tenant_quota(reservation_id)
+        }
+
+        fn put_handoff(
+            &self,
+            handoff: &mooncake_store_core::HandoffPlan,
+        ) -> mooncake_store_core::Result<()> {
+            self.inner.put_handoff(handoff)
+        }
+
+        fn get_handoff(
+            &self,
+            stable_id: &mooncake_store_core::ClientStableId,
+        ) -> mooncake_store_core::Result<Option<mooncake_store_core::HandoffPlan>> {
+            self.inner.get_handoff(stable_id)
+        }
+
+        fn list_cold_tier_devices(
+            &self,
+            filter: &mooncake_store_core::ColdTierDeviceFilter,
+        ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ColdTierDeviceRecord>> {
+            self.inner.list_cold_tier_devices(filter)
+        }
+    }
+
+    impl mooncake_store_core::RouteStore for PauseOnceMetadata {
+        fn compare_exchange(
+            &self,
+            key: &mooncake_store_core::ObjectKey,
+            expected: Option<mooncake_store_core::RouteVersion>,
+            next: Option<&mooncake_store_core::ObjectRoute>,
+        ) -> mooncake_store_core::Result<mooncake_store_core::RouteWriteResult> {
+            self.maybe_pause(&self.pause_cas_once);
+            self.inner.compare_exchange(key, expected, next)
+        }
+
+        fn get_object_route(
+            &self,
+            key: &mooncake_store_core::ObjectKey,
+        ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
+            self.maybe_pause(&self.pause_lookup_once);
+            self.inner.get_object_route(key)
+        }
+
+        fn list_object_routes(
+            &self,
+        ) -> mooncake_store_core::Result<Vec<mooncake_store_core::ObjectRoute>> {
+            self.inner.list_object_routes()
+        }
+    }
+
+    fn spawn_region_test_dispatcher(
+        name: &str,
+        metadata: std::sync::Arc<PauseOnceMetadata>,
+        segment: &str,
+    ) -> std::sync::Arc<StoreDispatcher> {
+        let transport = std::sync::Arc::new(crate::test_support::TestTransport::new(segment));
+        let client = crate::test_support::build_client_with_metadata_and_transport(
+            name,
+            metadata,
+            transport,
+            mooncake_store_core::ClientLifecycleState::Active,
+        );
+        let dispatcher = std::sync::Arc::new(
+            StoreDispatcher::spawn_with_timeout_config_and_namespace_scope(
+                client,
+                name,
+                super::CompatTimeoutConfig::from_env(),
+                "worker",
+                super::CompatNamespaceScope::new("default", None::<&str>, None::<&str>),
+            )
+            .unwrap(),
+        );
+        dispatcher.register_local_memory().unwrap();
+        dispatcher
+    }
+
+    #[test]
+    fn dispatcher_region_batch_put_from_does_not_hold_region_map_lock_across_io() {
+        use crate::shm::DummyClientId;
+        use mooncake_store_client::MooncakeCompatibilityFacade;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let release = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let metadata = Arc::new(PauseOnceMetadata::new(release.clone()));
+        let dispatcher = spawn_region_test_dispatcher(
+            "region-lock-put",
+            metadata.clone(),
+            "region-lock-put-seg",
+        );
+        dispatcher.client.put("other-key", b"other-val").unwrap();
+
+        let client_a = DummyClientId { high: 1, low: 1 };
+        let client_b = DummyClientId { high: 2, low: 2 };
+        let region_a_id = 101u64;
+        let region_b_id = 202u64;
+        let region_b2_id = 203u64;
+        let region_a = install_registered_test_region(
+            &dispatcher,
+            &dispatcher.client,
+            client_a,
+            region_a_id,
+            4096,
+        );
+        let _region_b = install_registered_test_region(
+            &dispatcher,
+            &dispatcher.client,
+            client_b,
+            region_b_id,
+            4096,
+        );
+        let region_b2 = install_registered_test_region(
+            &dispatcher,
+            &dispatcher.client,
+            client_b,
+            region_b2_id,
+            4096,
+        );
+        region_a.write_bytes(0, b"payload-a");
+
+        metadata.arm_pause_cas_once(entered_tx);
+        let dispatcher_a = dispatcher.clone();
+        let handle = std::thread::spawn(move || {
+            super::execute_batch_put_from(
+                dispatcher_a.client.as_ref(),
+                &dispatcher_a.cache_group,
+                super::CompatNamespaceScope::new("default", None::<&str>, None::<&str>)
+                    .rpc_scope(""),
+                &dispatcher_a.regions,
+                super::pb::BatchPutFromRequest {
+                    client_id_hi: client_a.high,
+                    client_id_lo: client_a.low,
+                    tenant: String::new(),
+                    replication: None,
+                    items: vec![super::pb::SharedPutItem {
+                        key: "blocked-put".to_string(),
+                        buffer: Some(super::pb::SharedBufferRef {
+                            region_id: region_a_id,
+                            offset: 0,
+                            length: 9,
+                        }),
+                    }],
+                },
+            )
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("put_from should enter metadata compare_exchange");
+
+        // While client_a's put is blocked mid-I/O, unrelated region map operations and reads on
+        // client_b must complete without blocking on client_a's network/metadata I/O.
+        struct ReleaseGuard(Arc<AtomicBool>);
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let release_guard = ReleaseGuard(release.clone());
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let dispatcher_b = dispatcher.clone();
+        let region_b_probe = std::thread::spawn(move || {
+            let started = Instant::now();
+            let taken_b = dispatcher_b
+                .take_region(client_b, region_b_id)
+                .expect("client_b region should be removable while client_a I/O is in flight");
+            drop(taken_b);
+            let read_len = super::execute_batch_get_into(
+                dispatcher_b.client.as_ref(),
+                None,
+                super::CompatNamespaceScope::new("default", None::<&str>, None::<&str>)
+                    .rpc_scope(""),
+                &dispatcher_b.regions,
+                super::pb::BatchGetIntoRequest {
+                    client_id_hi: client_b.high,
+                    client_id_lo: client_b.low,
+                    tenant: String::new(),
+                    items: vec![super::pb::SharedGetItem {
+                        key: "other-key".to_string(),
+                        buffer: Some(super::pb::SharedBufferRef {
+                            region_id: region_b2_id,
+                            offset: 16,
+                            length: 9,
+                        }),
+                    }],
+                },
+            );
+            let _ = done_tx.send((read_len, started.elapsed()));
+        });
+        let (read_len, elapsed) = done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("unrelated client_b region operation blocked while client_a put was in flight");
+        region_b_probe.join().unwrap();
+        assert!(elapsed < Duration::from_millis(500));
+        assert_eq!(read_len, vec![9]);
+        assert_eq!(region_b2.read_bytes(16, 9), b"other-val");
+
+        drop(release_guard);
+        let statuses = handle.join().unwrap();
+        assert_eq!(statuses, vec![0]);
+        assert!(dispatcher.take_region(client_a, region_a_id).is_some());
+        assert!(dispatcher.take_region(client_b, region_b2_id).is_some());
+    }
+
+    #[test]
+    fn dispatcher_region_reads_and_ranges_do_not_hold_region_map_lock_across_io() {
+        use crate::shm::DummyClientId;
+        use mooncake_store_client::MooncakeCompatibilityFacade;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        struct ReleaseGuard(Arc<AtomicBool>);
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let release = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let metadata = Arc::new(PauseOnceMetadata::new(release.clone()));
+        let dispatcher = spawn_region_test_dispatcher(
+            "region-lock-read",
+            metadata.clone(),
+            "region-lock-read-seg",
+        );
+        dispatcher.client.put("read-a", b"AAAABBBB").unwrap();
+        dispatcher.client.put("read-b", b"CCCCDDDD").unwrap();
+
+        let client_a = DummyClientId { high: 10, low: 1 };
+        let client_b = DummyClientId { high: 20, low: 2 };
+        let region_a_id = 301u64;
+        let region_b_id = 302u64;
+        let region_a = install_registered_test_region(
+            &dispatcher,
+            &dispatcher.client,
+            client_a,
+            region_a_id,
+            4096,
+        );
+        let region_b = install_registered_test_region(
+            &dispatcher,
+            &dispatcher.client,
+            client_b,
+            region_b_id,
+            4096,
+        );
+        region_b.write_bytes(0, b"put-ok");
+        region_b.write_bytes(64, b"seg-one");
+        region_b.write_bytes(128, b"seg-two");
+
+        let scope =
+            super::CompatNamespaceScope::new("default", None::<&str>, None::<&str>).rpc_scope("");
+
+        // 1. Single-buffer batch_get_into blocked mid-I/O must not block client_b get.
+        metadata.arm_pause_lookup_once(entered_tx);
+        let release_guard = ReleaseGuard(release.clone());
+        let d1 = dispatcher.clone();
+        let s1 = scope.clone();
+        let h1 = std::thread::spawn(move || {
+            super::execute_batch_get_into(
+                d1.client.as_ref(),
+                None,
+                s1,
+                &d1.regions,
+                super::pb::BatchGetIntoRequest {
+                    client_id_hi: client_a.high,
+                    client_id_lo: client_a.low,
+                    tenant: String::new(),
+                    items: vec![super::pb::SharedGetItem {
+                        key: "read-a".to_string(),
+                        buffer: Some(super::pb::SharedBufferRef {
+                            region_id: region_a_id,
+                            offset: 0,
+                            length: 8,
+                        }),
+                    }],
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let d_probe = dispatcher.clone();
+        let s_probe = scope.clone();
+        let probe = std::thread::spawn(move || {
+            let started = Instant::now();
+            let lens = super::execute_batch_get_into(
+                d_probe.client.as_ref(),
+                None,
+                s_probe,
+                &d_probe.regions,
+                super::pb::BatchGetIntoRequest {
+                    client_id_hi: client_b.high,
+                    client_id_lo: client_b.low,
+                    tenant: String::new(),
+                    items: vec![super::pb::SharedGetItem {
+                        key: "read-b".to_string(),
+                        buffer: Some(super::pb::SharedBufferRef {
+                            region_id: region_b_id,
+                            offset: 16,
+                            length: 8,
+                        }),
+                    }],
+                },
+            );
+            let _ = done_tx.send((lens, started.elapsed()));
+        });
+        let (lens, elapsed) = done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("unrelated client_b get blocked while client_a batch_get_into was in flight");
+        probe.join().unwrap();
+        assert!(elapsed < Duration::from_millis(500));
+        assert_eq!(lens, vec![8]);
+        drop(release_guard);
+        assert_eq!(h1.join().unwrap(), vec![8]);
+        assert_eq!(region_a.read_bytes(0, 8), b"AAAABBBB");
+        assert_eq!(region_b.read_bytes(16, 8), b"CCCCDDDD");
+
+        // 2. Multi-buffer batch_get_into_multi_buffers blocked mid-I/O must not block client_b put.
+        let (entered_tx2, entered_rx2) = mpsc::channel();
+        metadata.arm_pause_lookup_once(entered_tx2);
+        let release_guard2 = ReleaseGuard(release.clone());
+        let d2 = dispatcher.clone();
+        let s2 = scope.clone();
+        let h2 = std::thread::spawn(move || {
+            super::execute_batch_get_into_multi_buffers(
+                d2.client.as_ref(),
+                None,
+                s2,
+                &d2.regions,
+                super::pb::BatchGetIntoMultiBuffersRequest {
+                    client_id_hi: client_a.high,
+                    client_id_lo: client_a.low,
+                    tenant: String::new(),
+                    items: vec![super::pb::SharedMultiGetItem {
+                        key: "read-a".to_string(),
+                        buffers: Some(super::pb::SharedBufferGroup {
+                            buffers: vec![
+                                super::pb::SharedBufferRef {
+                                    region_id: region_a_id,
+                                    offset: 64,
+                                    length: 4,
+                                },
+                                super::pb::SharedBufferRef {
+                                    region_id: region_a_id,
+                                    offset: 68,
+                                    length: 4,
+                                },
+                            ],
+                        }),
+                    }],
+                },
+            )
+        });
+        entered_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done_tx2, done_rx2) = mpsc::channel();
+        let d_probe2 = dispatcher.clone();
+        let s_probe2 = scope.clone();
+        let probe2 = std::thread::spawn(move || {
+            let started2 = Instant::now();
+            let statuses = super::execute_batch_put_from(
+                d_probe2.client.as_ref(),
+                &d_probe2.cache_group,
+                s_probe2,
+                &d_probe2.regions,
+                super::pb::BatchPutFromRequest {
+                    client_id_hi: client_b.high,
+                    client_id_lo: client_b.low,
+                    tenant: String::new(),
+                    replication: None,
+                    items: vec![super::pb::SharedPutItem {
+                        key: "from-b-key".to_string(),
+                        buffer: Some(super::pb::SharedBufferRef {
+                            region_id: region_b_id,
+                            offset: 0,
+                            length: 6,
+                        }),
+                    }],
+                },
+            );
+            let _ = done_tx2.send((statuses, started2.elapsed()));
+        });
+        let (statuses, elapsed2) = done_rx2.recv_timeout(Duration::from_millis(500)).expect(
+            "unrelated client_b put blocked while client_a batch_get_into_multi_buffers was in flight",
+        );
+        probe2.join().unwrap();
+        assert!(elapsed2 < Duration::from_millis(500));
+        assert_eq!(statuses, vec![0]);
+        drop(release_guard2);
+        assert_eq!(h2.join().unwrap(), vec![8]);
+        assert_eq!(region_a.read_bytes(64, 8), b"AAAABBBB");
+
+        // Overlapping writable slices within one multi-buffer get request must be rejected cleanly.
+        assert_eq!(
+            super::execute_batch_get_into_multi_buffers(
+                dispatcher.client.as_ref(),
+                None,
+                scope.clone(),
+                &dispatcher.regions,
+                super::pb::BatchGetIntoMultiBuffersRequest {
+                    client_id_hi: client_a.high,
+                    client_id_lo: client_a.low,
+                    tenant: String::new(),
+                    items: vec![super::pb::SharedMultiGetItem {
+                        key: "read-a".to_string(),
+                        buffers: Some(super::pb::SharedBufferGroup {
+                            buffers: vec![
+                                super::pb::SharedBufferRef {
+                                    region_id: region_a_id,
+                                    offset: 200,
+                                    length: 8,
+                                },
+                                super::pb::SharedBufferRef {
+                                    region_id: region_a_id,
+                                    offset: 204,
+                                    length: 8,
+                                },
+                            ],
+                        }),
+                    }],
+                },
+            ),
+            vec![-1]
+        );
+
+        // 3. get_into_ranges_rpc blocked mid-I/O must not block client_b multi-buffer put.
+        let (entered_tx3, entered_rx3) = mpsc::channel();
+        metadata.arm_pause_lookup_once(entered_tx3);
+        let release_guard3 = ReleaseGuard(release.clone());
+        let d3 = dispatcher.clone();
+        let s3 = scope.clone();
+        let h3 = std::thread::spawn(move || {
+            super::execute_get_into_ranges_rpc(
+                d3.client.as_ref(),
+                s3,
+                &d3.regions,
+                super::pb::GetIntoRangesRequest {
+                    client_id_hi: client_a.high,
+                    client_id_lo: client_a.low,
+                    tenant: String::new(),
+                    buffers: vec![super::pb::RangeBufferGroup {
+                        buffer: Some(super::pb::SharedBufferRef {
+                            region_id: region_a_id,
+                            offset: 256,
+                            length: 16,
+                        }),
+                        keys: vec![super::pb::RangeKeyGroup {
+                            key: "read-b".to_string(),
+                            fragments: vec![super::pb::RangeFragment {
+                                dst_offset: 4,
+                                src_offset: 0,
+                                size: 8,
+                            }],
+                        }],
+                    }],
+                },
+            )
+        });
+        entered_rx3.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done_tx3, done_rx3) = mpsc::channel();
+        let d_probe3 = dispatcher.clone();
+        let s_probe3 = scope;
+        let probe3 = std::thread::spawn(move || {
+            let started3 = Instant::now();
+            let statuses = super::execute_batch_put_from_multi_buffers(
+                d_probe3.client.as_ref(),
+                &d_probe3.cache_group,
+                s_probe3,
+                &d_probe3.regions,
+                super::pb::BatchPutFromMultiBuffersRequest {
+                    client_id_hi: client_b.high,
+                    client_id_lo: client_b.low,
+                    tenant: String::new(),
+                    replication: None,
+                    items: vec![super::pb::SharedMultiPutItem {
+                        key: "multi-put-key".to_string(),
+                        buffers: Some(super::pb::SharedBufferGroup {
+                            buffers: vec![
+                                super::pb::SharedBufferRef {
+                                    region_id: region_b_id,
+                                    offset: 64,
+                                    length: 7,
+                                },
+                                super::pb::SharedBufferRef {
+                                    region_id: region_b_id,
+                                    offset: 128,
+                                    length: 7,
+                                },
+                            ],
+                        }),
+                    }],
+                },
+            );
+            let _ = done_tx3.send((statuses, started3.elapsed()));
+        });
+        let (statuses3, elapsed3) = done_rx3.recv_timeout(Duration::from_millis(500)).expect(
+            "unrelated client_b multi-buffer put blocked while client_a get_into_ranges_rpc was in flight",
+        );
+        probe3.join().unwrap();
+        assert!(elapsed3 < Duration::from_millis(500));
+        assert_eq!(statuses3, vec![0]);
+        drop(release_guard3);
+        let range_reply = h3.join().unwrap();
+        assert_eq!(
+            range_reply.buffer_results[0].key_results[0].fragment_results,
+            vec![8]
+        );
+        assert_eq!(region_a.read_bytes(260, 8), b"CCCCDDDD");
+    }
+
+    #[test]
+    fn dispatcher_region_unregister_drains_inflight_io_without_blocking_other_regions() {
+        use crate::shm::DummyClientId;
+        use mooncake_store_client::MooncakeCompatibilityFacade;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        struct ReleaseGuard(Arc<AtomicBool>);
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let release = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let metadata = Arc::new(PauseOnceMetadata::new(release.clone()));
+        let dispatcher =
+            spawn_region_test_dispatcher("region-drain", metadata.clone(), "region-drain-seg");
+        dispatcher.client.put("key-a", b"VALUE_A").unwrap();
+        dispatcher.client.put("key-b", b"VALUE_B").unwrap();
+
+        let client_a = DummyClientId { high: 100, low: 1 };
+        let client_b = DummyClientId { high: 200, low: 2 };
+        let region_a_id = 401u64;
+        let region_b_id = 402u64;
+        let region_a = install_registered_test_region(
+            &dispatcher,
+            &dispatcher.client,
+            client_a,
+            region_a_id,
+            4096,
+        );
+        let region_b = install_registered_test_region(
+            &dispatcher,
+            &dispatcher.client,
+            client_b,
+            region_b_id,
+            4096,
+        );
+
+        let scope =
+            super::CompatNamespaceScope::new("default", None::<&str>, None::<&str>).rpc_scope("");
+        metadata.arm_pause_lookup_once(entered_tx);
+        let release_guard = ReleaseGuard(release.clone());
+        let d_io = dispatcher.clone();
+        let s_io = scope.clone();
+        let io_handle = std::thread::spawn(move || {
+            super::execute_batch_get_into(
+                d_io.client.as_ref(),
+                None,
+                s_io,
+                &d_io.regions,
+                super::pb::BatchGetIntoRequest {
+                    client_id_hi: client_a.high,
+                    client_id_lo: client_a.low,
+                    tenant: String::new(),
+                    items: vec![super::pb::SharedGetItem {
+                        key: "key-a".to_string(),
+                        buffer: Some(super::pb::SharedBufferRef {
+                            region_id: region_a_id,
+                            offset: 32,
+                            length: 7,
+                        }),
+                    }],
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Unregister region_a while its get_into is mid-I/O. It must remove region_a from the
+        // map immediately (preventing new I/O), wait until the in-flight I/O completes before
+        // returning the mapping for unmapping/unregister_buffer, and NOT block client_b.
+        let (unregister_tx, unregister_rx) = mpsc::channel();
+        let unregister_dispatcher = dispatcher.clone();
+        let unregister_handle = std::thread::spawn(move || {
+            let taken = unregister_dispatcher.take_region(client_a, region_a_id);
+            let _ = unregister_tx.send(taken.is_some());
+            taken
+        });
+        assert!(
+            unregister_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "take_region must wait for in-flight I/O on region_a before returning mapping for unmap"
+        );
+
+        let (probe_tx, probe_rx) = mpsc::channel();
+        let d_probe = dispatcher.clone();
+        let s_probe = scope.clone();
+        let probe_handle = std::thread::spawn(move || {
+            let started = Instant::now();
+            let lens = super::execute_batch_get_into(
+                d_probe.client.as_ref(),
+                None,
+                s_probe,
+                &d_probe.regions,
+                super::pb::BatchGetIntoRequest {
+                    client_id_hi: client_b.high,
+                    client_id_lo: client_b.low,
+                    tenant: String::new(),
+                    items: vec![super::pb::SharedGetItem {
+                        key: "key-b".to_string(),
+                        buffer: Some(super::pb::SharedBufferRef {
+                            region_id: region_b_id,
+                            offset: 0,
+                            length: 7,
+                        }),
+                    }],
+                },
+            );
+            let _ = probe_tx.send((lens, started.elapsed()));
+        });
+        let (lens, elapsed) = probe_rx.recv_timeout(Duration::from_millis(500)).expect(
+            "unrelated client_b get blocked while client_a region_a was draining on unregister",
+        );
+        probe_handle.join().unwrap();
+        assert!(elapsed < Duration::from_millis(500));
+        assert_eq!(lens, vec![7]);
+        assert_eq!(region_b.read_bytes(0, 7), b"VALUE_B");
+
+        // A new RPC targeting the removed region_a must fail fast with -1 even before drain completes.
+        let (fail_tx, fail_rx) = mpsc::channel();
+        let d_fail = dispatcher.clone();
+        let s_fail = scope;
+        let fail_handle = std::thread::spawn(move || {
+            let lens = super::execute_batch_get_into(
+                d_fail.client.as_ref(),
+                None,
+                s_fail,
+                &d_fail.regions,
+                super::pb::BatchGetIntoRequest {
+                    client_id_hi: client_a.high,
+                    client_id_lo: client_a.low,
+                    tenant: String::new(),
+                    items: vec![super::pb::SharedGetItem {
+                        key: "key-a".to_string(),
+                        buffer: Some(super::pb::SharedBufferRef {
+                            region_id: region_a_id,
+                            offset: 0,
+                            length: 7,
+                        }),
+                    }],
+                },
+            );
+            let _ = fail_tx.send(lens);
+        });
+        let fail_lens = fail_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("new RPC targeting unregistered region_a blocked instead of failing fast");
+        fail_handle.join().unwrap();
+        assert_eq!(fail_lens, vec![-1]);
+
+        drop(release_guard);
+        assert_eq!(io_handle.join().unwrap(), vec![7]);
+        let taken_a = unregister_handle
+            .join()
+            .unwrap()
+            .expect("take_region should return drained region");
+        assert_eq!(taken_a.len(), 4096);
+        assert_eq!(region_a.read_bytes(32, 7), b"VALUE_A");
     }
 }
