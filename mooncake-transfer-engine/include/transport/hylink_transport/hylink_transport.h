@@ -113,6 +113,7 @@ class HylinkTransport : public Transport {
                               TransferTask& task, PendingTransfer& pending);
     void synchronizePendingTransfers(
         std::vector<PendingTransfer>& pending_transfers);
+    void failUnstartedTask(TransferTask& task);
 
     hipStream_t acquireStream(int device_id);
     void closeMapping(OpenedMapping& mapping);
