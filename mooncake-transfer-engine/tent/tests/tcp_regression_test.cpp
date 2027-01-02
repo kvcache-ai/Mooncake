@@ -17,13 +17,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <endian.h>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "tent/common/config.h"
@@ -86,6 +89,21 @@ class TcpTransportTestPeer {
     }
     static void drain(TcpTransport& tcp) {
         tcp.thread_pool_->enqueue([] {}).get();
+    }
+    static void enableRetry(TcpTransport& tcp) {
+        tcp.params_.max_retry_count = 1;
+        tcp.params_.retry_base_delay_ms = 10000;
+    }
+    static bool waitForBackoff(TcpTransport& tcp) {
+        std::unique_lock<std::mutex> lock(tcp.backoff_mutex_);
+        return tcp.backoff_cv_.wait_for(lock, std::chrono::seconds(5), [&] {
+            return tcp.backoff_wait_count_ != 0;
+        });
+    }
+    static void failSecondEnqueue(TcpTransport& tcp) {
+        tcp.enqueue_hook_for_test_ = [](size_t index) {
+            if (index == 1) throw std::bad_alloc();
+        };
     }
 };
 
@@ -236,6 +254,125 @@ TEST_F(TcpRegression, WorkerThrowFailsBatchAndNextRequestCompletes) {
         EXPECT_TRUE(engine->freeBatch(batch).ok());
         EXPECT_EQ(engine->aliveBatchCountForTest(), 0u);
     }
+}
+
+TEST_F(TcpRegression, CancelQueuedWriteWhileUnregisterDrainsInFlightWrite) {
+    // Block the only worker inside an RPC with an uncertain WRITE outcome.
+    std::promise<void> entered, resume;
+    auto resumed = resume.get_future().share();
+    std::atomic<int> calls{0};
+    CoroRpcAgent receiver;
+    ASSERT_TRUE(
+        receiver
+            .registerFunction(SendDataV2,
+                              [&](const auto&, auto& response) {
+                                  if (++calls == 1) entered.set_value();
+                                  resumed.wait_for(10s);
+                                  response.clear();  // Missing acknowledgement.
+                              })
+            .ok());
+    uint16_t port = 0;
+    ASSERT_TRUE(receiver.start(port).ok());
+    ASSERT_TRUE(metadata->segmentManager()
+                    .updateLocal([&](SegmentDesc& desc) {
+                        desc.rpc_server_addr =
+                            "127.0.0.1:" + std::to_string(port);
+                        return Status::OK();
+                    })
+                    .ok());
+
+    // Only the first request uses this registration. The queued request
+    // must not mask a missing lease on the in-flight request.
+    std::array<char, 16> source{};
+    auto first = writeRequest(source.size());
+    first.source = source.data();
+    ASSERT_TRUE(engine->registerLocalMemory(source.data(), source.size()).ok());
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(tcp->allocateSubBatch(batch, 2).ok());
+    ASSERT_TRUE(tcp->submitTransferTasks(batch, {first, writeRequest()}).ok());
+    EXPECT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(tcp->freeSubBatch(batch).IsInvalidArgument());
+    EXPECT_TRUE(tcp->cancelTransferTask(batch, 0).ok());
+    EXPECT_TRUE(tcp->cancelTransferTask(batch, 1).ok());
+
+    auto removing = std::async(std::launch::async, [&] {
+        return engine->unregisterLocalMemory(source.data(), source.size());
+    });
+    auto& registry = metadata->tcpBufferRegistry();
+    TcpBufferRegistry::Lease probe;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    const auto addr = reinterpret_cast<uint64_t>(source.data());
+    while (std::chrono::steady_clock::now() < deadline &&
+           registry.acquireLocal(addr, source.size(), &probe).ok()) {
+        probe.reset();
+        std::this_thread::yield();
+    }
+    EXPECT_TRUE(registry.acquireLocal(addr, source.size(), &probe)
+                    .IsAddressNotRegistered());
+    probe.reset();
+    EXPECT_EQ(removing.wait_for(30ms), std::future_status::timeout);
+    resume.set_value();
+    TcpTransportTestPeer::drain(*tcp);
+    EXPECT_TRUE(removing.get().ok());
+    TransferStatus status{};
+    EXPECT_TRUE(tcp->getTransferStatus(batch, 0, status).IsRpcServiceError());
+    EXPECT_EQ(status.s, FAILED);
+    EXPECT_TRUE(tcp->getTransferStatus(batch, 1, status).ok());
+    EXPECT_EQ(status.s, CANCELED);
+    EXPECT_EQ(status.transferred_bytes, 0u);
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_TRUE(tcp->freeSubBatch(batch).ok());
+    EXPECT_TRUE(receiver.stop().ok());
+}
+
+TEST_F(TcpRegression, CancelWakesRetryBackoff) {
+    TcpTransportTestPeer::enableRetry(*tcp);
+    // Stale metadata forces a retry without a second server or a port race.
+    ASSERT_TRUE(
+        metadata->segmentManager()
+            .updateLocal([](SegmentDesc& desc) {
+                std::get<MemorySegmentDesc>(desc.detail).transport_attrs[TCP] =
+                    encodeTcpProcessAttr(makeTcpProcessIdentity());
+                return Status::OK();
+            })
+            .ok());
+    auto batch = engine->allocateBatch(1);
+    auto request = writeRequest();
+    request.opcode = Request::READ;
+    ASSERT_TRUE(engine->submitTransfer(batch, {request}).ok());
+    EXPECT_TRUE(TcpTransportTestPeer::waitForBackoff(*tcp));
+    auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(engine->cancelTransfer(batch, 0).ok());
+    TcpTransportTestPeer::drain(*tcp);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
+    TransferStatus status{};
+    EXPECT_TRUE(engine->getTransferStatus(batch, 0, status).ok());
+    EXPECT_EQ(status.s, CANCELED);
+    EXPECT_TRUE(engine->freeBatch(batch).ok());
+}
+
+TEST_F(TcpRegression, PartialEnqueueFailureRollsBackWithoutSending) {
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(tcp->allocateSubBatch(batch, 3).ok());
+    auto request = writeRequest();
+    ASSERT_TRUE(tcp->submitTransferTasks(batch, {request}).ok());
+    TcpTransportTestPeer::drain(*tcp);
+    data[0] = 'X';
+    auto invalid = request;
+    invalid.length = 0;
+    EXPECT_TRUE(tcp->submitTransferTasks(batch, {request, invalid})
+                    .IsInvalidArgument());
+    invalid = request;
+    invalid.source = data.data() + data.size() - 1;
+    EXPECT_TRUE(tcp->submitTransferTasks(batch, {request, invalid})
+                    .IsAddressNotRegistered());
+    TcpTransportTestPeer::failSecondEnqueue(*tcp);
+    EXPECT_TRUE(
+        tcp->submitTransferTasks(batch, {request, request}).IsInternalError());
+    TcpTransportTestPeer::drain(*tcp);
+    EXPECT_EQ(batch->size(), 1u);
+    EXPECT_EQ(data[4096], '\0');
+    EXPECT_TRUE(tcp->freeSubBatch(batch).ok());
 }
 
 TEST_F(TcpRegression, ServerChecksEveryRegistrationPermission) {

@@ -950,60 +950,65 @@ TEST(TcpTransportIdentityTest, RealRpcLeasesDrainRemoveAndUninstall) {
                         return Status::OK();
                     })
                     .ok());
-    std::array<char, 8> received{};
-    std::atomic<bool> block_first_read{true};
-    std::promise<void> read_entered;
-    std::promise<void> read_resume;
-    auto read_resumed = read_resume.get_future().share();
-    TcpBufferRegistryTestPeer::setAcquireHook(
-        metadata->tcpBufferRegistry(), [&](uint64_t acquired) {
-            if (acquired != registration || !block_first_read.exchange(false))
-                return;
-            read_entered.set_value();
-            read_resumed.wait();
+    // A third RPC can land on the blocked worker in a two-thread pool.
+    // Check each protocol against its own in-flight read.
+    for (bool use_v2 : {false, true}) {
+        SCOPED_TRACE(use_v2);
+        std::array<char, 8> received{};
+        std::atomic<bool> block_first_read{true};
+        std::promise<void> read_entered;
+        std::promise<void> read_resume;
+        auto read_resumed = read_resume.get_future().share();
+        TcpBufferRegistryTestPeer::setAcquireHook(
+            metadata->tcpBufferRegistry(), [&](uint64_t acquired) {
+                if (acquired != registration ||
+                    !block_first_read.exchange(false))
+                    return;
+                read_entered.set_value();
+                read_resumed.wait();
+            });
+        auto read = std::async(std::launch::async, [&] {
+            return ControlClient::recvData(name, buffer.addr, received.data(),
+                                           received.size());
         });
-    auto read = std::async(std::launch::async, [&] {
-        return ControlClient::recvData(name, buffer.addr, received.data(),
-                                       received.size());
-    });
-    if (read_entered.get_future().wait_for(std::chrono::seconds(5)) !=
-        std::future_status::ready) {
+        if (read_entered.get_future().wait_for(std::chrono::seconds(5)) !=
+            std::future_status::ready) {
+            TcpBufferRegistryTestPeer::setAcquireHook(
+                metadata->tcpBufferRegistry(), nullptr);
+            read_resume.set_value();
+            (void)read.get();
+            FAIL() << "V1 READ handler did not acquire its registration lease";
+            return;
+        }
+
+        auto uninstalling = std::async(std::launch::async,
+                                       [&] { return transport.uninstall(); });
+        EXPECT_EQ(uninstalling.wait_for(std::chrono::milliseconds(100)),
+                  std::future_status::ready);
+        EXPECT_FALSE(
+            TcpBufferRegistryTestPeer::closing(metadata->tcpBufferRegistry()));
+
+        std::array<char, 8> concurrent{};
+        auto status = use_v2 ? ControlClient::recvDataV2(
+                                   name, buffer.addr, concurrent.data(),
+                                   concurrent.size(), identity)
+                             : ControlClient::recvData(name, buffer.addr,
+                                                       concurrent.data(),
+                                                       concurrent.size());
+        EXPECT_TRUE(status.ok()) << status.ToString();
+        EXPECT_EQ(concurrent, source);
+
+        read_resume.set_value();
+        ASSERT_EQ(read.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        EXPECT_TRUE(read.get().ok());
+        EXPECT_EQ(received, source);
+        auto still_registered = uninstalling.get();
+        EXPECT_TRUE(still_registered.IsInvalidArgument())
+            << still_registered.ToString();
         TcpBufferRegistryTestPeer::setAcquireHook(metadata->tcpBufferRegistry(),
                                                   nullptr);
-        read_resume.set_value();
-        (void)read.get();
-        FAIL() << "V1 READ handler did not acquire its registration lease";
-        return;
     }
-
-    auto uninstalling =
-        std::async(std::launch::async, [&] { return transport.uninstall(); });
-    EXPECT_EQ(uninstalling.wait_for(std::chrono::milliseconds(100)),
-              std::future_status::ready);
-    EXPECT_FALSE(
-        TcpBufferRegistryTestPeer::closing(metadata->tcpBufferRegistry()));
-
-    std::array<char, 8> concurrent_v1{};
-    auto v1 = ControlClient::recvData(name, buffer.addr, concurrent_v1.data(),
-                                      concurrent_v1.size());
-    EXPECT_TRUE(v1.ok()) << v1.ToString();
-    EXPECT_EQ(concurrent_v1, source);
-    std::array<char, 8> concurrent_v2{};
-    auto v2 = ControlClient::recvDataV2(name, buffer.addr, concurrent_v2.data(),
-                                        concurrent_v2.size(), identity);
-    EXPECT_TRUE(v2.ok()) << v2.ToString();
-    EXPECT_EQ(concurrent_v2, source);
-
-    read_resume.set_value();
-    ASSERT_EQ(read.wait_for(std::chrono::seconds(5)),
-              std::future_status::ready);
-    EXPECT_TRUE(read.get().ok());
-    EXPECT_EQ(received, source);
-    auto still_registered = uninstalling.get();
-    EXPECT_TRUE(still_registered.IsInvalidArgument())
-        << still_registered.ToString();
-    TcpBufferRegistryTestPeer::setAcquireHook(metadata->tcpBufferRegistry(),
-                                              nullptr);
     EXPECT_TRUE(transport.removeMemoryBuffer(buffer).ok());
     EXPECT_TRUE(
         metadata->segmentManager()
@@ -1080,6 +1085,30 @@ TEST(TcpTransportIdentityTest, DestructorForceClosesLiveRegistrations) {
     EXPECT_TRUE(std::all_of(target.begin(), target.end(),
                             [](char value) { return value == 'r'; }));
     EXPECT_TRUE(replacement.uninstall().ok());
+}
+
+TEST(TcpBufferRegistryTest, LocalLeaseSelectsHighestCoveringRegistration) {
+    TcpBufferRegistry registry;
+    uint64_t outer, inner, duplicate, selected = 0;
+    TcpBufferRegistryTestPeer::setAcquireHook(
+        registry, [&](uint64_t id) { selected = id; });
+    TcpBufferRegistry::Lease lease;
+    ASSERT_TRUE(registry.add(100, 64, kLocalReadWrite, &outer).ok());
+    ASSERT_TRUE(registry.acquireLocal(100, 64, &lease).ok());
+    EXPECT_EQ(selected, outer);
+    EXPECT_TRUE(
+        registry.acquireLocal(101, 64, &lease).IsAddressNotRegistered());
+    ASSERT_TRUE(registry.add(120, 8, kGlobalReadOnly, &inner).ok());
+    ASSERT_TRUE(registry.add(120, 8, kGlobalReadWrite, &duplicate).ok());
+    ASSERT_TRUE(registry.acquireLocal(121, 7, &lease).ok());
+    EXPECT_EQ(selected, std::max(inner, duplicate));
+    ASSERT_TRUE(registry.acquireLocal(121, 8, &lease).ok());
+    EXPECT_EQ(selected, outer);
+    lease.reset();
+    ASSERT_TRUE(registry.remove(outer).ok());
+    EXPECT_TRUE(registry.acquireLocal(121, 8, &lease).IsAddressNotRegistered());
+    registry.close(true);
+    EXPECT_TRUE(registry.acquireLocal(121, 7, &lease).IsTooManyRequests());
 }
 
 TEST(TcpBufferRegistryTest, RemoveDrainsLeaseAndRejectsNewAcquire) {

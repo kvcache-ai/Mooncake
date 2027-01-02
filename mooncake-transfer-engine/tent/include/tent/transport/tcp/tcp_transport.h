@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <iostream>
@@ -28,6 +29,7 @@
 
 #include "tent/common/concurrent/thread_pool.h"
 #include "tent/runtime/control_plane.h"
+#include "tent/runtime/tcp_data_plane.h"
 #include "tent/runtime/transport.h"
 
 namespace mooncake {
@@ -57,6 +59,8 @@ struct TcpTask {
     std::atomic<size_t> transferred_bytes{0};
     bool non_replayable_failure{false};  // Published by status_word.
     uint64_t target_addr = 0;
+    TcpBufferRegistry::Lease local_lease;
+    std::atomic<bool> cancel_requested{false};
 
     TcpTask() = default;
     TcpTask(TcpTask &&other) noexcept
@@ -67,7 +71,10 @@ struct TcpTask {
           transferred_bytes(
               other.transferred_bytes.load(std::memory_order_relaxed)),
           non_replayable_failure(other.non_replayable_failure),
-          target_addr(other.target_addr) {}
+          target_addr(other.target_addr),
+          local_lease(std::move(other.local_lease)),
+          cancel_requested(
+              other.cancel_requested.load(std::memory_order_relaxed)) {}
     TcpTask(const TcpTask &) = delete;
     TcpTask &operator=(const TcpTask &) = delete;
 };
@@ -119,6 +126,10 @@ class TcpTransport : public Transport {
 
     virtual Status receiveNotification(std::vector<Notification> &notify_list);
 
+    bool supportsCancellation() const override { return true; }
+
+    Status cancelTransferTask(SubBatchRef batch, int task_id) override;
+
     bool supportsParallelBatchSubmit() const override { return true; }
 
    private:
@@ -140,6 +151,10 @@ class TcpTransport : public Transport {
     TcpParams params_;
     std::mutex registration_mutex_;
     std::mutex lifecycle_mutex_;
+    std::mutex backoff_mutex_;
+    std::condition_variable backoff_cv_;
+    size_t backoff_wait_count_{0};
+    std::function<void(size_t)> enqueue_hook_for_test_;
     std::unique_ptr<ThreadPool> thread_pool_;
     std::atomic<bool> shutting_down_{false};
 

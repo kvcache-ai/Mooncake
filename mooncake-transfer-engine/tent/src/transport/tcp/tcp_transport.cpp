@@ -26,6 +26,8 @@
 #include <memory>
 #include <optional>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "tent/common/status.h"
 #include "tent/runtime/control_plane.h"
@@ -71,6 +73,40 @@ static bool IsLoopbackEndpoint(const std::string &endpoint) {
            host == "localhost" || host == "::1";
 }
 
+// Gates worker execution for a multi-task submitTransferTasks() call so no
+// worker can touch task_ptr or issue RPCs until every task in the batch is
+// enqueued and committed. On partial enqueue failure, abort() releases any
+// already-enqueued workers to exit without dereferencing rolled-back tasks.
+struct SubmitGate {
+    enum class State { kStaging, kCommitted, kAborted };
+
+    bool waitForCommit() {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [&] { return state != State::kStaging; });
+        return state == State::kCommitted;
+    }
+
+    void commit() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            state = State::kCommitted;
+        }
+        cv.notify_all();
+    }
+
+    void abort() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            state = State::kAborted;
+        }
+        cv.notify_all();
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    State state{State::kStaging};
+};
+
 }  // namespace
 
 TcpTransport::TcpTransport() : installed_(false) {}
@@ -96,7 +132,6 @@ Status TcpTransport::install(std::string &local_segment_name,
         return Status::InvalidArgument("TCP metadata is null" LOC_MARK);
     }
 
-    metadata_ = metadata;
     local_segment_name_ = local_segment_name;
     local_topology_ = local_topology;
 
@@ -116,22 +151,19 @@ Status TcpTransport::install(std::string &local_segment_name,
     }
 
     if (params_.max_concurrent_tasks == 0) {
-        metadata_.reset();
         return Status::InvalidArgument(
             "transports/tcp/max_concurrent_tasks must be greater than "
             "0" LOC_MARK);
     }
-    Status reopened = metadata_->tcpBufferRegistry().reopen();
+    Status reopened = metadata->tcpBufferRegistry().reopen();
     if (!reopened.ok()) {
-        metadata_.reset();
         return reopened;
     }
 
     std::optional<std::string> previous_attr;
-    auto local = metadata_->segmentManager().getLocal();
+    auto local = metadata->segmentManager().getLocal();
     if (!local || local->type != SegmentType::Memory) {
-        metadata_->tcpBufferRegistry().close();
-        metadata_.reset();
+        metadata->tcpBufferRegistry().close();
         return Status::InvalidMetadataType(
             "TCP requires a local memory segment" LOC_MARK);
     }
@@ -140,8 +172,8 @@ Status TcpTransport::install(std::string &local_segment_name,
     if (previous != attrs.end()) previous_attr = previous->second;
 
     const std::string process_attr =
-        encodeTcpProcessAttr(metadata_->tcpProcessIdentity());
-    Status published = metadata_->segmentManager().updateLocal(
+        encodeTcpProcessAttr(metadata->tcpProcessIdentity());
+    Status published = metadata->segmentManager().updateLocal(
         [&](SegmentDesc &desc) -> Status {
             if (desc.type != SegmentType::Memory) {
                 return Status::InvalidMetadataType(
@@ -153,10 +185,10 @@ Status TcpTransport::install(std::string &local_segment_name,
             return Status::OK();
         });
     if (published.ok()) {
-        published = metadata_->segmentManager().synchronizeLocal();
+        published = metadata->segmentManager().synchronizeLocal();
     }
     if (!published.ok()) {
-        Status rollback = metadata_->segmentManager().updateLocal(
+        Status rollback = metadata->segmentManager().updateLocal(
             [&](SegmentDesc &desc) -> Status {
                 auto &current =
                     std::get<MemorySegmentDesc>(desc.detail).transport_attrs;
@@ -169,25 +201,33 @@ Status TcpTransport::install(std::string &local_segment_name,
                 return Status::OK();
             });
         if (rollback.ok()) {
-            rollback = metadata_->segmentManager().synchronizeLocal();
+            rollback = metadata->segmentManager().synchronizeLocal();
         }
         if (!rollback.ok()) {
             LOG(ERROR) << "TCP metadata rollback failed: "
                        << rollback.ToString();
         }
-        metadata_->tcpBufferRegistry().close();
-        metadata_.reset();
+        metadata->tcpBufferRegistry().close();
         return published;
     }
 
-    metadata_->setUnsafeLegacyTcpDataRpcEnabled(
+    metadata->setUnsafeLegacyTcpDataRpcEnabled(
         params_.allow_unsafe_legacy_data_rpc);
 
-    shutting_down_.store(false, std::memory_order_release);
-    thread_pool_ = std::make_unique<ThreadPool>(params_.max_concurrent_tasks);
+    auto pool = std::make_unique<ThreadPool>(params_.max_concurrent_tasks);
+    {
+        std::lock_guard<std::mutex> guard(lifecycle_mutex_);
+        metadata_ = metadata;
+        shutting_down_.store(false, std::memory_order_release);
+        thread_pool_ = std::move(pool);
+    }
+    {
+        std::lock_guard<std::mutex> backoff_lock(backoff_mutex_);
+        backoff_wait_count_ = 0;
+    }
 
     installed_ = true;
-    metadata_->setNotifyCallback([&](const Notification &message) -> int {
+    metadata->setNotifyCallback([&](const Notification &message) -> int {
         RWSpinlock::WriteGuard guard(notify_lock_);
         notify_list_.push_back(message);
         return 0;
@@ -215,20 +255,25 @@ Status TcpTransport::uninstallImpl(bool force) {
     std::lock_guard<std::mutex> registration_lock(registration_mutex_);
     Status result = Status::OK();
     if (installed_) {
-        if (metadata_) {
-            auto &registry = metadata_->tcpBufferRegistry();
+        std::shared_ptr<ControlService> metadata;
+        {
+            std::lock_guard<std::mutex> guard(lifecycle_mutex_);
+            metadata = metadata_;
+        }
+        if (metadata) {
+            auto &registry = metadata->tcpBufferRegistry();
             if (!force && !registry.empty()) {
                 return Status::InvalidArgument(
                     "Cannot uninstall TCP transport with registered "
                     "buffers" LOC_MARK);
             }
-            metadata_->setUnsafeLegacyTcpDataRpcEnabled(false);
-            registry.close(force);
-            metadata_->setNotifyCallback(nullptr);
+            metadata->setUnsafeLegacyTcpDataRpcEnabled(false);
+            metadata->setNotifyCallback(nullptr);
         }
         quiesce();
-        if (metadata_) {
-            Status removed = metadata_->segmentManager().updateLocal(
+        if (metadata) {
+            metadata->tcpBufferRegistry().close(force);
+            Status removed = metadata->segmentManager().updateLocal(
                 [](SegmentDesc &desc) -> Status {
                     if (desc.type != SegmentType::Memory) {
                         return Status::InvalidMetadataType(
@@ -240,11 +285,14 @@ Status TcpTransport::uninstallImpl(bool force) {
                     return Status::OK();
                 });
             if (removed.ok()) {
-                removed = metadata_->segmentManager().synchronizeLocal();
+                removed = metadata->segmentManager().synchronizeLocal();
             }
             if (!removed.ok()) result = removed;
         }
-        metadata_.reset();
+        {
+            std::lock_guard<std::mutex> guard(lifecycle_mutex_);
+            metadata_.reset();
+        }
         installed_ = false;
     }
     return result;
@@ -255,6 +303,10 @@ Status TcpTransport::quiesce() {
     {
         std::lock_guard<std::mutex> guard(lifecycle_mutex_);
         shutting_down_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> backoff_lock(backoff_mutex_);
+            backoff_cv_.notify_all();
+        }
         thread_pool = std::move(thread_pool_);
     }
     // Join outside the admission lock so completion callbacks can return.
@@ -276,6 +328,14 @@ Status TcpTransport::freeSubBatch(SubBatchRef &batch) {
     auto tcp_batch = dynamic_cast<TcpSubBatch *>(batch);
     if (!tcp_batch)
         return Status::InvalidArgument("Invalid TCP sub-batch" LOC_MARK);
+    for (const auto &task : tcp_batch->task_list) {
+        const auto state = task.status_word.load(std::memory_order_acquire);
+        if (state == TransferStatusEnum::INITIAL ||
+            state == TransferStatusEnum::PENDING) {
+            return Status::InvalidArgument(
+                "Cannot free TCP sub-batch with pending tasks" LOC_MARK);
+        }
+    }
     Slab<TcpSubBatch>::Get().deallocate(tcp_batch);
     batch = nullptr;
     return Status::OK();
@@ -286,29 +346,137 @@ Status TcpTransport::submitTransferTasks(
     auto tcp_batch = dynamic_cast<TcpSubBatch *>(batch);
     if (!tcp_batch)
         return Status::InvalidArgument("Invalid TCP sub-batch" LOC_MARK);
+
+    std::shared_ptr<ControlService> metadata;
+    {
+        std::lock_guard<std::mutex> guard(lifecycle_mutex_);
+        if (shutting_down_.load(std::memory_order_acquire) || !metadata_ ||
+            !thread_pool_) {
+            return Status::InternalError(
+                "TCP transport is shutting down" LOC_MARK);
+        }
+        if (tcp_batch->task_list.size() > tcp_batch->max_size ||
+            request_list.size() >
+                tcp_batch->max_size - tcp_batch->task_list.size()) {
+            return Status::TooManyRequests("Exceed batch capacity" LOC_MARK);
+        }
+        metadata = metadata_;
+    }
+
+    if (request_list.empty()) return Status::OK();
+
+    // Phase 1: Validate every request and acquire all local buffer leases
+    // before mutating tcp_batch->task_list or enqueuing work. On any error,
+    // RAII leases release cleanly with zero batch side effects.
+    std::vector<TcpBufferRegistry::Lease> local_leases(request_list.size());
+    for (size_t i = 0; i < request_list.size(); ++i) {
+        const auto &request = request_list[i];
+        if ((request.opcode != Request::READ &&
+             request.opcode != Request::WRITE) ||
+            request.source == nullptr || request.length == 0) {
+            return Status::InvalidArgument(
+                "Invalid TCP transfer request" LOC_MARK);
+        }
+        const uint64_t local_addr =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(request.source));
+        CHECK_STATUS(metadata->tcpBufferRegistry().acquireLocal(
+            local_addr, request.length, &local_leases[i]));
+    }
+
+    // Phase 2: Re-check lifecycle and capacity under lifecycle_mutex_, move
+    // leases into tasks, and dispatch to thread_pool_.
     std::lock_guard<std::mutex> guard(lifecycle_mutex_);
-    if (shutting_down_.load(std::memory_order_acquire)) {
+    if (shutting_down_.load(std::memory_order_acquire) || !metadata_ ||
+        !thread_pool_) {
         return Status::InternalError("TCP transport is shutting down" LOC_MARK);
     }
-    if (request_list.size() + tcp_batch->task_list.size() > tcp_batch->max_size)
+    if (tcp_batch->task_list.size() > tcp_batch->max_size ||
+        request_list.size() >
+            tcp_batch->max_size - tcp_batch->task_list.size()) {
         return Status::TooManyRequests("Exceed batch capacity" LOC_MARK);
+    }
+
+    // Allocate the commit gate before mutating task_list when submitting more
+    // than one task so partial enqueue failure can roll back completely before
+    // any worker accesses task_ptr or sends an RPC.
+    std::shared_ptr<SubmitGate> gate;
+    if (request_list.size() > 1) {
+        try {
+            gate = std::make_shared<SubmitGate>();
+        } catch (const std::exception &error) {
+            return Status::InternalError(
+                std::string("TCP submit gate allocation failed: ") +
+                error.what() + LOC_MARK);
+        } catch (...) {
+            return Status::InternalError(
+                "TCP submit gate allocation failed" LOC_MARK);
+        }
+    }
 
     // Emplace all tasks first, then dispatch — pointers are stable because
     // task_list was reserved to max_size in allocateSubBatch.
-    size_t start_idx = tcp_batch->task_list.size();
-    for (auto &request : request_list) {
-        tcp_batch->task_list.emplace_back();
-        auto &task = tcp_batch->task_list.back();
-        task.request = request;
-        task.progress_batch_id = batch->progress_batch_id;
-        task.notify_progress = batch->notify_progress;
-        task.status_word.store(TransferStatusEnum::PENDING,
-                               std::memory_order_release);
+    const size_t start_idx = tcp_batch->task_list.size();
+    auto rollback_staged = [&]() {
+        while (tcp_batch->task_list.size() > start_idx) {
+            tcp_batch->task_list.pop_back();
+        }
+        if (gate) {
+            gate->abort();
+        }
+    };
+
+    try {
+        for (size_t i = 0; i < request_list.size(); ++i) {
+            tcp_batch->task_list.emplace_back();
+            auto &task = tcp_batch->task_list.back();
+            task.request = request_list[i];
+            task.progress_batch_id = batch->progress_batch_id;
+            task.notify_progress = batch->notify_progress;
+            task.local_lease = std::move(local_leases[i]);
+            task.cancel_requested.store(false, std::memory_order_relaxed);
+            task.status_word.store(TransferStatusEnum::PENDING,
+                                   std::memory_order_release);
+        }
+    } catch (const std::exception &error) {
+        rollback_staged();
+        return Status::InternalError(std::string("TCP task staging failed: ") +
+                                     error.what() + LOC_MARK);
+    } catch (...) {
+        rollback_staged();
+        return Status::InternalError("TCP task staging failed" LOC_MARK);
     }
 
     for (size_t i = start_idx; i < tcp_batch->task_list.size(); ++i) {
         TcpTask *task_ptr = &tcp_batch->task_list[i];
-        thread_pool_->enqueue([this, task_ptr]() { startTransfer(task_ptr); });
+        try {
+            if (enqueue_hook_for_test_) {
+                enqueue_hook_for_test_(i - start_idx);
+            }
+            if (gate) {
+                thread_pool_->enqueue([this, task_ptr, gate]() {
+                    if (!gate->waitForCommit()) {
+                        return;
+                    }
+                    startTransfer(task_ptr);
+                });
+            } else {
+                thread_pool_->enqueue(
+                    [this, task_ptr]() { startTransfer(task_ptr); });
+            }
+        } catch (const std::exception &error) {
+            rollback_staged();
+            LOG(WARNING) << "TCP thread_pool enqueue failed: " << error.what();
+            return Status::InternalError(
+                std::string("TCP thread_pool enqueue failed: ") + error.what() +
+                LOC_MARK);
+        } catch (...) {
+            rollback_staged();
+            return Status::InternalError(
+                "TCP thread_pool enqueue failed" LOC_MARK);
+        }
+    }
+    if (gate) {
+        gate->commit();
     }
     return Status::OK();
 }
@@ -325,6 +493,25 @@ Status TcpTransport::getTransferStatus(SubBatchRef batch, int task_id,
         task.transferred_bytes.load(std::memory_order_acquire);
     if (status.s == TransferStatusEnum::FAILED && task.non_replayable_failure)
         return Status::RpcServiceError("TCP WRITE outcome is unknown" LOC_MARK);
+    return Status::OK();
+}
+
+Status TcpTransport::cancelTransferTask(SubBatchRef batch, int task_id) {
+    auto tcp_batch = dynamic_cast<TcpSubBatch *>(batch);
+    if (!tcp_batch || task_id < 0 ||
+        task_id >= static_cast<int>(tcp_batch->task_list.size())) {
+        return Status::InvalidArgument("Invalid task id" LOC_MARK);
+    }
+    auto &task = tcp_batch->task_list[task_id];
+    if (task.status_word.load(std::memory_order_acquire) !=
+        TransferStatusEnum::PENDING) {
+        return Status::OK();
+    }
+    task.cancel_requested.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(backoff_mutex_);
+        backoff_cv_.notify_all();
+    }
     return Status::OK();
 }
 
@@ -380,41 +567,61 @@ Status TcpTransport::removeMemoryBuffer(BufferDesc &desc) {
 
 void TcpTransport::startTransfer(TcpTask *task) {
     // Terminal publication allows freeBatch() to destroy task immediately.
-    // The worker must own the callback and keep no task accesses after it.
+    // The worker must own the callback and release the local buffer lease
+    // strictly before storing the terminal status_word.
     auto notify_progress = std::move(task->notify_progress);
     const auto progress_batch_id = task->progress_batch_id;
+    auto local_lease = std::move(task->local_lease);
+    const size_t request_length = task->request.length;
+
     bool completed = false;
-    try {
-        if (task->request.target_id == LOCAL_SEGMENT_ID &&
-            IsLoopbackEndpoint(local_segment_name_)) {
-            LOG_FIRST_N(WARNING, 1)
-                << "TCP transfer targets LOCAL_SEGMENT_ID on loopback endpoint "
-                << local_segment_name_
-                << ". When running multiple store instances on the same host "
-                   "with "
-                   "MC_STORE_MEMCPY=0, TCP local transfers will fail. Enable "
-                   "MC_STORE_MEMCPY or SHM, or use a non-loopback address.";
+    bool canceled = false;
+    if (task->cancel_requested.load(std::memory_order_acquire)) {
+        canceled = true;
+    } else {
+        try {
+            if (task->request.target_id == LOCAL_SEGMENT_ID &&
+                IsLoopbackEndpoint(local_segment_name_)) {
+                LOG_FIRST_N(WARNING, 1)
+                    << "TCP transfer targets LOCAL_SEGMENT_ID on loopback "
+                       "endpoint "
+                    << local_segment_name_
+                    << ". When running multiple store instances on the same "
+                       "host with MC_STORE_MEMCPY=0, TCP local transfers will "
+                       "fail. Enable MC_STORE_MEMCPY or SHM, or use a "
+                       "non-loopback address.";
+            }
+            auto status = doTransferWithRetry(task);
+            completed = status.ok();
+            if (!completed) {
+                canceled =
+                    !task->non_replayable_failure &&
+                    task->cancel_requested.load(std::memory_order_acquire);
+                VLOG(1) << "TCP transfer failed: " << status.ToString();
+                LOG_EVERY_N(WARNING, 100)
+                    << "TCP transfer failed: " << status.ToString();
+            }
+        } catch (const std::exception &error) {
+            // enqueue() stores exceptions in a future which the submit path
+            // does not consume. Convert failures here while task is still
+            // owned.
+            LOG(WARNING) << "TCP worker exception: " << error.what();
+        } catch (...) {
+            LOG(WARNING) << "TCP worker exception: unknown exception";
         }
-        auto status = doTransferWithRetry(task);
-        completed = status.ok();
-        if (!completed) {
-            VLOG(1) << "TCP transfer failed: " << status.ToString();
-            LOG_EVERY_N(WARNING, 100)
-                << "TCP transfer failed: " << status.ToString();
-        }
-    } catch (const std::exception &error) {
-        // enqueue() stores exceptions in a future which the submit path does
-        // not consume. Convert failures here while task is still owned.
-        LOG(WARNING) << "TCP worker exception: " << error.what();
-    } catch (...) {
-        LOG(WARNING) << "TCP worker exception: unknown exception";
     }
+
+    local_lease.reset();
+
     if (completed) {
         // Store bytes before status: a reader who acquires COMPLETED will
         // also see the final transferred_bytes value.
-        task->transferred_bytes.store(task->request.length,
+        task->transferred_bytes.store(request_length,
                                       std::memory_order_release);
         task->status_word.store(TransferStatusEnum::COMPLETED,
+                                std::memory_order_release);
+    } else if (canceled) {
+        task->status_word.store(TransferStatusEnum::CANCELED,
                                 std::memory_order_release);
     } else {
         task->status_word.store(TransferStatusEnum::FAILED,
@@ -426,6 +633,8 @@ void TcpTransport::startTransfer(TcpTask *task) {
 Status TcpTransport::doTransferWithRetry(TcpTask *task) {
     if (shutting_down_.load(std::memory_order_acquire))
         return Status::InternalError("Transport shutting down");
+    if (task->cancel_requested.load(std::memory_order_acquire))
+        return Status::InternalError("Transfer canceled");
 
     std::string rpc_server_addr;
     std::optional<TcpDataPlaneIdentity> identity;
@@ -447,6 +656,8 @@ Status TcpTransport::doTransferWithRetry(TcpTask *task) {
     for (size_t attempt = 0; attempt <= params_.max_retry_count; ++attempt) {
         if (shutting_down_.load(std::memory_order_acquire))
             return Status::InternalError("Transport shutting down");
+        if (task->cancel_requested.load(std::memory_order_acquire))
+            return Status::InternalError("Transfer canceled");
 
         if (attempt > 0) {
             VLOG(1) << "TCP transfer retry attempt " << attempt << "/"
@@ -455,13 +666,21 @@ Status TcpTransport::doTransferWithRetry(TcpTask *task) {
             LOG_EVERY_N(INFO, 100)
                 << "TCP transfer retry attempt " << attempt << "/"
                 << params_.max_retry_count << ", backoff " << delay_ms << "ms";
-            // Sleep in small increments so shutdown is not delayed
-            for (uint64_t i = 0; i < delay_ms; i += 100) {
-                if (shutting_down_.load(std::memory_order_acquire))
-                    return Status::InternalError("Transport shutting down");
-                std::this_thread::sleep_for(std::chrono::milliseconds(
-                    std::min(static_cast<uint64_t>(100), delay_ms - i)));
+            {
+                std::unique_lock<std::mutex> lock(backoff_mutex_);
+                ++backoff_wait_count_;
+                backoff_cv_.notify_all();
+                backoff_cv_.wait_for(
+                    lock, std::chrono::milliseconds(delay_ms), [&] {
+                        return shutting_down_.load(std::memory_order_acquire) ||
+                               task->cancel_requested.load(
+                                   std::memory_order_acquire);
+                    });
             }
+            if (shutting_down_.load(std::memory_order_acquire))
+                return Status::InternalError("Transport shutting down");
+            if (task->cancel_requested.load(std::memory_order_acquire))
+                return Status::InternalError("Transfer canceled");
             delay_ms = nextTcpRetryDelay(delay_ms, params_.retry_max_delay_ms);
         }
 
@@ -493,6 +712,17 @@ Status TcpTransport::doTransferWithRetry(TcpTask *task) {
         LOG_EVERY_N(WARNING, 1000) << "TCP transfer attempt " << attempt
                                    << " failed: " << status.ToString();
 
+        if (task->request.opcode == Request::WRITE &&
+            status.IsRpcServiceError() && !status.IsRpcConnectionError()) {
+            task->non_replayable_failure = true;
+            return status;
+        }
+
+        if (shutting_down_.load(std::memory_order_acquire))
+            return Status::InternalError("Transport shutting down");
+        if (task->cancel_requested.load(std::memory_order_acquire))
+            return Status::InternalError("Transfer canceled");
+
         if (status.IsNeedsRefreshCache()) {
             CHECK_STATUS(metadata_->segmentManager().invalidateRemote(
                 task->request.target_id));
@@ -502,12 +732,6 @@ Status TcpTransport::doTransferWithRetry(TcpTask *task) {
                 task->request.target_id, rpc_server_addr, identity);
             if (!resolve.ok()) return resolve;
             continue;
-        }
-
-        if (task->request.opcode == Request::WRITE &&
-            status.IsRpcServiceError() && !status.IsRpcConnectionError()) {
-            task->non_replayable_failure = true;
-            return status;
         }
 
         if (!status.IsRpcServiceError() && !status.IsInternalError()) {
@@ -580,7 +804,16 @@ Status TcpTransport::findRemoteSegment(
 
 Status TcpTransport::sendNotification(SegmentID target_id,
                                       const Notification &message) {
-    return metadata_->segmentManager().withCachedSegment(
+    std::shared_ptr<ControlService> metadata;
+    {
+        std::lock_guard<std::mutex> guard(lifecycle_mutex_);
+        if (shutting_down_.load(std::memory_order_acquire) || !metadata_) {
+            return Status::InternalError(
+                "TCP transport is not available" LOC_MARK);
+        }
+        metadata = metadata_;
+    }
+    return metadata->segmentManager().withCachedSegment(
         target_id, [&](SegmentDesc *segment) {
             auto rpc_server_addr = segment->rpc_server_addr;
             if (rpc_server_addr.empty()) {
