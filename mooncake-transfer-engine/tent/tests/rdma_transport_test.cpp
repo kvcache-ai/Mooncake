@@ -41,6 +41,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -398,7 +399,11 @@ class RdmaTransportTestPeer {
                                    bool accept_submits = false) {
         workers.worker_context_ = new WorkerContext[n];
         workers.num_workers_ = n;
+        setCpuTopology(workers, {});
         workers.running_ = accept_submits;
+    }
+    static void setCpuTopology(Workers& workers, const CpuTopology& topology) {
+        workers.placement_ = WorkerPlacement(workers.num_workers_, topology);
     }
     static void destroyWorkerContexts(Workers& workers) {
         workers.running_ = false;  // These contexts have no worker threads.
@@ -1235,6 +1240,24 @@ class RdmaWorkerChoiceTest : public RdmaSliceMetadataLifetimeTest {
         return -1;
     }
 
+    void runCallerOnSocket(int socket) {
+        RdmaTransportTestPeer::setCpuTopology(
+            *workers_,
+            {{{0, 0}, {1, 1}}, std::vector<int>(CPU_SETSIZE, socket)});
+    }
+
+    std::set<int> socketsUsedBy(const std::vector<size_t>& lengths) {
+        EXPECT_TRUE(transport_.freeSubBatch(batch_).ok());
+        EXPECT_TRUE(transport_.allocateSubBatch(batch_, 8).ok());
+        submitAndGetFirstWorker(lengths);
+        auto* batch = static_cast<RdmaSubBatch*>(batch_);
+        std::set<int> sockets;
+        for (auto* first : batch->slice_chain)
+            for (auto* slice = first; slice; slice = slice->next)
+                sockets.insert(slice->owner_worker.load() % 2);
+        return sockets;
+    }
+
     void finishOneSliceOn(int worker) {
         RdmaTransportTestPeer::addInflight(*workers_, worker, -1);
     }
@@ -1279,6 +1302,87 @@ TEST_F(RdmaWorkerChoiceTest, SmallSliceFollowsALargeOneToTheNextWorker) {
     EXPECT_EQ(
         firstWorkerOf(static_cast<RdmaSubBatch*>(batch_)->task_list.back()),
         1 - home);
+}
+
+TEST_F(RdmaWorkerChoiceTest, EveryRequestSizeStaysOnTheCallersSocket) {
+    useWorkers(6);
+    RdmaTransportTestPeer::params(transport_)->workers.block_size = 128 * 1024;
+    for (int socket : {0, 1, 0}) {
+        runCallerOnSocket(socket);
+        EXPECT_EQ(socketsUsedBy({kSmall, kSmall, kSmall, kSmall, kSmall}),
+                  std::set<int>{socket});
+        EXPECT_EQ(socketsUsedBy({6 * kLarge}), std::set<int>{socket});
+        EXPECT_EQ(socketsUsedBy({96 * 1024, 96 * 1024, 96 * 1024, 96 * 1024}),
+                  std::set<int>{socket});
+    }
+}
+
+TEST_F(RdmaWorkerChoiceTest, CallerOnASocketWithoutWorkersUsesAllWorkers) {
+    useWorkers(1);
+    runCallerOnSocket(1);
+    EXPECT_EQ(submitAndGetFirstWorker({kSmall}), 0);
+}
+
+TEST_F(RdmaWorkerChoiceTest, CallersOnOneSocketStartAtDifferentWorkers) {
+    useWorkers(6);
+    runCallerOnSocket(1);
+    std::set<int> first_workers;
+    for (int caller = 0; caller < 3; ++caller)
+        std::thread([&] {
+            first_workers.insert(submitAndGetFirstWorker({kSmall}));
+        }).join();
+    EXPECT_EQ(first_workers, (std::set<int>{1, 3, 5}));
+}
+
+std::vector<int> nodesOfWorkers(const WorkerPlacement& placement,
+                                int num_workers) {
+    std::vector<int> nodes;
+    for (int worker = 0; worker < num_workers; ++worker)
+        nodes.push_back(placement.nodeOfWorker(worker));
+    return nodes;
+}
+
+TEST(WorkerPlacementTest, SocketsGetEqualSharesOfTheWorkers) {
+    WorkerPlacement placement(6, {{{0, 0}, {1, 0}, {2, 1}, {3, 1}}, {}});
+    EXPECT_EQ(nodesOfWorkers(placement, 6),
+              (std::vector<int>{0, 2, 1, 3, 0, 2}));
+    EXPECT_EQ(placement.workersForSocket(0), (std::vector<int>{0, 2, 4}));
+    EXPECT_EQ(placement.workersForSocket(1), (std::vector<int>{1, 3, 5}));
+}
+
+TEST(WorkerPlacementTest, SharesStayEqualWhenSocketsHaveUnequalNodeCounts) {
+    WorkerPlacement placement(6, {{{0, 0}, {1, 0}, {2, 1}}, {}});
+    EXPECT_EQ(nodesOfWorkers(placement, 6),
+              (std::vector<int>{0, 2, 1, 2, 0, 2}));
+}
+
+TEST(WorkerPlacementTest, OneSocketRotatesOverItsNodesAndSharesAllWorkers) {
+    WorkerPlacement placement(6, {{{0, 0}, {1, 0}, {2, 0}, {3, 0}}, {}});
+    EXPECT_EQ(nodesOfWorkers(placement, 6),
+              (std::vector<int>{0, 1, 2, 3, 0, 1}));
+    EXPECT_EQ(placement.workersForSocket(0),
+              (std::vector<int>{0, 1, 2, 3, 4, 5}));
+}
+
+TEST(WorkerPlacementTest, UnknownTopologySharesAllWorkers) {
+    WorkerPlacement placement(3, {});
+    EXPECT_EQ(nodesOfWorkers(placement, 3), (std::vector<int>{0, 0, 0}));
+    EXPECT_EQ(placement.workersForSocket(placement.socketOfCpu(0)),
+              (std::vector<int>{0, 1, 2}));
+}
+
+TEST(WorkerPlacementTest, CpuWithUnreadableSocketSharesAllWorkers) {
+    const WorkerPlacement placement(
+        4, {{{0, 0}, {1, kUnknownSocket}}, {0, kUnknownSocket}});
+    EXPECT_EQ(placement.workersForSocket(placement.socketOfCpu(1)).size(), 4u);
+}
+
+TEST(WorkerPlacementTest, UnknownCpuSharesAllWorkers) {
+    WorkerPlacement placement(4, {{{0, 0}, {1, 1}}, {0, 1}});
+    EXPECT_EQ(placement.socketOfCpu(1), 1);
+    for (int cpu : {-1, 2})
+        EXPECT_EQ(placement.workersForSocket(placement.socketOfCpu(cpu)),
+                  (std::vector<int>{0, 1, 2, 3}));
 }
 
 TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {

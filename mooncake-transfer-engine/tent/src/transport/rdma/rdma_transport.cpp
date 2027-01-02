@@ -18,6 +18,7 @@
 
 #include <glog/logging.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/time.h>
@@ -33,7 +34,10 @@
 #include <cstring>
 #include <future>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <sstream>
+#include <unordered_map>
 
 #include "tent/common/config_lifecycle.h"
 #include "tent/common/status.h"
@@ -766,22 +770,36 @@ Status RdmaTransport::freeSubBatch(SubBatchRef& batch) {
 
 static constexpr uint64_t kSmallSliceBytes = 64 * 1024;
 
-static int leastBusyWorker(const Workers& workers,
-                           const std::vector<RdmaSliceList>& unsent,
-                           int first_worker) {
-    const int num_workers = static_cast<int>(unsent.size());
-    int least_busy = 0;
+static size_t callerIdOnSocket(int socket) {
+    thread_local std::optional<int> last_socket;
+    thread_local size_t caller_id;
+    if (last_socket != socket) {
+        static std::mutex mutex;
+        static std::unordered_map<int, size_t> num_callers;
+        std::lock_guard<std::mutex> lock(mutex);
+        caller_id = num_callers[socket]++;
+        last_socket = socket;
+    }
+    return caller_id;
+}
+
+static size_t leastBusyCandidateIndex(const Workers& workers,
+                                      const std::vector<int>& candidates,
+                                      const std::vector<RdmaSliceList>& unsent,
+                                      size_t first_index) {
+    size_t least_busy_index = 0;
     int64_t fewest_slices = std::numeric_limits<int64_t>::max();
-    for (int i = 0; i < num_workers; ++i) {
-        const int worker = (first_worker + i) % num_workers;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const size_t index = (first_index + i) % candidates.size();
+        const int worker = candidates[index];
         const int64_t slices =
             unsent[worker].num_slices + workers.inflightSlices(worker);
         if (slices < fewest_slices) {
-            least_busy = worker;
+            least_busy_index = index;
             fewest_slices = slices;
         }
     }
-    return least_busy;
+    return least_busy_index;
 }
 
 Status RdmaTransport::submitTransferTasks(
@@ -834,17 +852,20 @@ Status RdmaTransport::submitTransferRange(
         slice_tails[lane] = nullptr;
     };
 
+    const auto& placement = workers_->placement();
+    const int caller_socket = placement.socketOfCpu(sched_getcpu());
+    const auto& caller_workers = placement.workersForSocket(caller_socket);
+
     // Distribute starting worker across threads to avoid contention
-    static std::atomic<int> g_caller_threads(0);
-    thread_local int tl_caller_id = g_caller_threads.fetch_add(1);
-    int next_worker_idx = tl_caller_id;
+    const size_t caller_id = callerIdOnSocket(caller_socket);
+    size_t next_worker_idx = caller_id;
     // Consecutive single-slice requests go to one worker in runs. Their
     // tasks and slices are a few cache lines each and lie next to each other
     // in memory, so a worker then walks straight through its own lines
     // instead of sharing every one of them with the next worker. A short
-    // list still spreads over all workers.
+    // list still spreads over all workers of the caller's socket.
     const size_t run_length = std::clamp<size_t>(
-        request_list.size() / (2 * num_workers), 1, first_watermark);
+        request_list.size() / (2 * caller_workers.size()), 1, first_watermark);
     size_t in_run = 0;
     auto task_storage = RdmaTaskStorage::Get().local();
     auto slice_storage = RdmaSliceStorage::Get().local();
@@ -899,8 +920,8 @@ Status RdmaTransport::submitTransferRange(
             num_slices == 1 && request.length > kSmallSliceBytes;
         const bool in_runs = num_slices == 1 && !large_single_slice;
         if (large_single_slice)
-            next_worker_idx =
-                leastBusyWorker(*workers_, slice_lists, tl_caller_id);
+            next_worker_idx = leastBusyCandidateIndex(*workers_, caller_workers,
+                                                      slice_lists, caller_id);
 
         uint64_t offset = 0;
         for (uint64_t slice_idx = 0; slice_idx < num_slices; ++slice_idx) {
@@ -930,7 +951,8 @@ Status RdmaTransport::submitTransferRange(
                                          std::memory_order_relaxed);
             }
             offset += length;
-            int part_id = next_worker_idx % num_workers;
+            int part_id =
+                caller_workers[next_worker_idx % caller_workers.size()];
             auto& list = slice_lists[part_id];
             auto& tail = slice_tails[part_id];
             list.num_slices++;
