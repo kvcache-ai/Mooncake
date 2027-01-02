@@ -6358,8 +6358,8 @@ TEST(AscendBoundAffinityRunnerTest,
     int owner = 0;
     ClearAllocationAffinityPools(&owner);
 
-    auto pool = std::make_shared<AscendThreadPool>(1, "aff-uaf-",
-                                                   std::vector<int>{});
+    auto pool =
+        std::make_shared<AscendThreadPool>(1, "aff-uaf-", std::vector<int>{});
     auto runner = MakeAllocationRunner(pool);
 
     AllocationAffinityPools pools;
