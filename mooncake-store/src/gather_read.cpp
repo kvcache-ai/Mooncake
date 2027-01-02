@@ -31,15 +31,6 @@
 #include "transfer_task.h"
 #include "types.h"
 namespace mooncake::store {
-// Owner-side limits reported to readers for reader-side admission control.
-// Kept internal to the RPC implementation so callers only use GatherReadClient.
-struct GatherServiceInfo {
-    uint64_t owner_window_bytes = 0;
-    uint32_t workers = 0;
-    uint32_t pipeline_depth = 0;
-    uint64_t chunk_bytes = 0;
-};
-
 namespace {
 
 void FinishBudgetLease(const std::shared_ptr<OwnerPushBudgetLease>& lease,
@@ -1191,25 +1182,35 @@ class GatherReadClient::Impl {
             timeout.count() <= 0)
             throw std::invalid_argument(
                 "invalid gather client configuration (classic TE required)");
-        auto error = async_simple::coro::syncAwait(client->connect(endpoint));
-        if (error.val()) throw std::runtime_error(std::string(error.message()));
+        const auto connect = [&] {
+            auto error =
+                async_simple::coro::syncAwait(client->connect(endpoint));
+            if (error.val())
+                throw std::runtime_error(std::string(error.message()));
+        };
+        connect();
+        // Probe before open so a failed query leaves no session behind.
+        // Only a missing method identifies a legacy owner. Other failures
+        // must reach the pool's prewarm backoff instead of being cached.
+        auto info = async_simple::coro::syncAwait(
+            client->call<&GatherReadService::Impl::info>());
+        if (info && info->owner_window_bytes > 0) {
+            owner_window_bytes_ = info->owner_window_bytes;
+        } else if (!info && info.error().code ==
+                                coro_rpc::errc::function_not_registered) {
+            // coro_rpc closes the connection on an unregistered method.
+            connect();
+        } else {
+            throw std::runtime_error(
+                "cannot query gather service info: " +
+                (info ? "invalid owner window" : info.error().msg));
+        }
         auto opened = async_simple::coro::syncAwait(
             client->call<&GatherReadService::Impl::open>(expected_owner));
         if (!opened || opened->empty())
             throw std::runtime_error("cannot open gather session");
         session = std::move(*opened);
         this->endpoint = endpoint;
-        // Query the owner's app-level in-flight window once, before the
-        // connection is published. The data path then reads the cached value
-        // without issuing another RPC or holding a lock. Old owners do not
-        // register the info handler; they simply leave the window unknown.
-        auto info = async_simple::coro::syncAwait(
-            client->call<&GatherReadService::Impl::info>());
-        if (info.has_value() && info.value().owner_window_bytes > 0) {
-            owner_window_bytes_ = info.value().owner_window_bytes;
-        } else {
-            VLOG(1) << "Gather service info unavailable endpoint=" << endpoint;
-        }
     }
     ~Impl() {
         if (!poisoned && !session.empty()) {

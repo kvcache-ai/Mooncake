@@ -7,9 +7,12 @@
 #include "http_metadata_server.h"
 #include "test_server_helpers.h"
 #include <gtest/gtest.h>
+#include <ylt/coro_rpc/coro_rpc_server.hpp>
+#include <ylt/struct_pack/md5_constexpr.hpp>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <string_view>
 #include <atomic>
 #include <thread>
 
@@ -407,6 +410,73 @@ TEST_F(GatherReadTest, ReportsOwnerInFlightWindow) {
     ASSERT_TRUE(window.has_value());
     EXPECT_EQ(*window, 2 * 4096 * 2);
 }
+
+namespace {
+// Use the private gather service's wire names so we can omit or fail info
+// without injecting faults into the production service.
+struct GatherHandshakeStub {
+    std::atomic<unsigned> opens{0};
+    std::atomic<coro_rpc::errc> error{coro_rpc::errc::ok};
+    std::atomic<uint64_t> window{16384};
+    coro_rpc::coro_rpc_server server{1, 0, "127.0.0.1"};
+
+    static constexpr uint32_t Key(std::string_view name) {
+        return struct_pack::MD5::MD5Hash32Constexpr(name.data(), name.size());
+    }
+
+    std::string Open(const std::string&) {
+        ++opens;
+        return "session";
+    }
+    void Close(std::string) {}
+    void Info(coro_rpc::context<GatherServiceInfo> reply) {
+        const auto failure = error.load();
+        if (failure != coro_rpc::errc::ok)
+            reply.response_error(failure);
+        else
+            reply.response_msg(GatherServiceInfo{window.load(), 2, 2, 4096});
+    }
+
+    std::string Start(bool legacy) {
+        server.register_handler<&GatherHandshakeStub::Open>(
+            this, Key("mooncake::store::GatherReadService::Impl::open"));
+        server.register_handler<&GatherHandshakeStub::Close>(
+            this, Key("mooncake::store::GatherReadService::Impl::close"));
+        if (!legacy)
+            server.register_handler<&GatherHandshakeStub::Info>(
+                this, Key("mooncake::store::GatherReadService::Impl::info"));
+        server.async_start();
+        EXPECT_FALSE(server.get_errc());
+        return "127.0.0.1:" + std::to_string(server.port());
+    }
+};
+}  // namespace
+
+TEST_F(GatherReadTest, InfoFailuresRejectSetupAndNextConnectionRecovers) {
+    GatherHandshakeStub stub;
+    const auto endpoint = stub.Start(/*legacy=*/false);
+    for (auto error : {coro_rpc::errc::timed_out, coro_rpc::errc::io_error}) {
+        stub.error = error;
+        EXPECT_THROW(GatherReadClient(reader, endpoint), std::runtime_error);
+    }
+    stub.error = coro_rpc::errc::ok;
+    stub.window = 0;
+    EXPECT_THROW(GatherReadClient(reader, endpoint), std::runtime_error);
+    EXPECT_EQ(stub.opens.load(), 0u);
+
+    stub.window = 16384;
+    GatherReadClient retry(reader, endpoint);
+    EXPECT_EQ(retry.ownerWindowBytes(), 16384u);
+    EXPECT_EQ(stub.opens.load(), 1u);
+}
+
+TEST_F(GatherReadTest, MissingInfoStillOpensLegacySession) {
+    GatherHandshakeStub stub;
+    GatherReadClient legacy(reader, stub.Start(/*legacy=*/true));
+    EXPECT_FALSE(legacy.ownerWindowBytes().has_value());
+    EXPECT_EQ(stub.opens.load(), 1u);
+}
+
 TEST_F(GatherReadTest, MissingRdmaTransportRejectsBeforeWrite) {
     auto disconnected = std::make_shared<TransferEngine>(false);
     ASSERT_EQ(disconnected->init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
