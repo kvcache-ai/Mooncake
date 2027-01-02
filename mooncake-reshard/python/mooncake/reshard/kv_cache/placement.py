@@ -6,6 +6,8 @@ import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
+from itertools import groupby
+from operator import attrgetter
 
 from ..contracts import (
     ParticipantId,
@@ -215,37 +217,34 @@ def _validate_logical_coverage(
         raise ValueError("KV-cache placement validation work limit exceeded")
     selected_dp_ranks = sorted({item.rank.dp for item in topology.participants})
     for dp_rank in selected_dp_ranks:
-        dp_parts = tuple(part for part in parts if part.rank.dp == dp_rank)
-        for layer_id in descriptor.global_layer_ids:
-            boundaries = sorted(
-                {0, descriptor.total_kv_heads}
-                | {
-                    boundary
-                    for part in dp_parts
-                    if layer_id in part.layer_ids
-                    for boundary in (part.head_start, part.head_start + part.head_count)
-                }
-            )
-            for head in boundaries[:-1]:
-                owners = [
-                    part
-                    for part in dp_parts
-                    if layer_id in part.layer_ids
-                    and part.head_start <= head < part.head_start + part.head_count
-                ]
-                if not owners:
+        # A part contributes the same head interval to each of its layers.
+        # Sorting once preserves head order in every layer's subsequence.
+        dp_parts = sorted(
+            (part for part in parts if part.rank.dp == dp_rank),
+            key=attrgetter("head_start"),
+        )
+        layers = descriptor.global_layer_ids
+        if all(part.layer_ids == layers for part in dp_parts):
+            # Every layer has the same owners, including their replica metadata.
+            by_layer = {layers[0]: dp_parts}
+        else:
+            by_layer = {layer: [] for layer in layers}
+            for part in dp_parts:
+                for layer in part.layer_ids:
+                    by_layer[layer].append(part)
+
+        for layer_id, layer_parts in by_layer.items():
+            head = 0
+            for start, group in groupby(layer_parts, key=attrgetter("head_start")):
+                if start > head:
+                    break
+                owners = list(group)
+                width = owners[0].head_count
+                if start < head or any(part.head_count != width for part in owners):
                     raise ValueError(
-                        "KV-cache placement misses "
-                        f"dp={dp_rank} layer={layer_id} head={head}"
+                        "overlapping replica head intervals must match exactly"
                     )
                 if len(owners) > 1:
-                    if (
-                        len({(part.head_start, part.head_count) for part in owners})
-                        != 1
-                    ):
-                        raise ValueError(
-                            "overlapping replica head intervals must match exactly"
-                        )
                     ordinals = {part.replica_ordinal for part in owners}
                     counts = {part.replica_count for part in owners}
                     if counts != {len(owners)} or ordinals != set(range(len(owners))):
@@ -254,6 +253,12 @@ def _validate_logical_coverage(
                         )
                 elif owners[0].replica_count != 1:
                     raise ValueError("incomplete declared KV-head replica set")
+                head += width
+            if head != descriptor.total_kv_heads:
+                raise ValueError(
+                    "KV-cache placement misses "
+                    f"dp={dp_rank} layer={layer_id} head={head}"
+                )
 
 
 def _placement_content(
