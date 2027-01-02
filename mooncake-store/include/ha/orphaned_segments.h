@@ -67,6 +67,8 @@ class OrphanedSegments {
 
     bool empty() const { return by_name_.empty() && by_id_.empty(); }
 
+    bool ContainsId(const UUID& id) const { return by_id_.contains(id); }
+
     // Visits each orphaned segment that still accounts for non-zero memory.
     template <typename Func>
     void ForEachChargedSegment(Func&& fn) const {

@@ -94,6 +94,8 @@ After initial discovery, the client monitors leader view changes through a backe
 
 The storage-owning client triggers memory-segment recovery automatically: when the new master's heartbeat response reports `NEED_REMOUNT`, the client asynchronously calls `ReMountSegment` for its mounted segments. `LOCAL_DISK` SSD offload uses a separate `FileStorage` heartbeat path: if the master reports `SEGMENT_NOT_FOUND`, it registers the local-disk segment again and starts a metadata scan to re-register offloaded objects. Recovery still depends on the owning client and storage backend; see [SSD metadata recovery](ssd-offload.md#metadata-recovery-on-restart).
 
+If a mount was durable but its reply was lost, retrying `MountSegment` with the same UUID returns `UNAVAILABLE_IN_CURRENT_STATUS` while the restored segment awaits adoption. To preserve its generation and buffers, the owner must retain the original memory and include the segment in its first `ReMountSegment` request to the new primary. Later remount requests in the same session do not add omitted segments.
+
 Requests can fail while election, recovery, or reconnection is in progress. Master readiness, client reconnection, and payload replica readability are separate milestones. End-to-end reads can require additional time after the master becomes ready while owners remount segments or scan disk metadata.
 
 ## Batch OpLog

@@ -1664,6 +1664,11 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
         {
             std::shared_lock<std::shared_mutex> snapshot_lock(
                 master_state_mutex_);
+            // Only ReMountSegment can adopt a restored segment and its buffers.
+            if (orphaned_segments_.ContainsId(segment.id)) {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
             auto segment_access = segment_pool_.AcquireWriteAccess();
             LOG(INFO) << "client_id=" << client_id
                       << ", action=mount_segment, segment_name="

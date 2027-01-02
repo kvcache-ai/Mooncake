@@ -3029,6 +3029,59 @@ TEST_F(MasterServiceHATest, PromotionDoesNotReuseAnUnmountedGeneration) {
     EXPECT_TRUE(handoff.metadata_store->Exists("default", "after"));
 }
 
+TEST_F(MasterServiceHATest, MountRetryAfterPromotionPreservesGeneration) {
+    const std::string cluster = "mount_retry_after_promotion";
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster)
+                      .build();
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    const auto segment = MakeSegment("retry");
+    const auto owner = generate_uuid();
+    BatchOpLogPromotionHandoff handoff;
+    handoff.metadata_store = std::make_unique<StandbyMetadataStore>();
+    OpLogApplier standby(handoff.metadata_store.get(), cluster);
+    OpLogBatchStandbyReader reader(cluster, *backend, standby);
+    auto replay_mount = [&] {
+        const auto poll = reader.PollOnce();
+        ASSERT_EQ(ErrorCode::OK, poll.error);
+        ASSERT_EQ(1u, poll.applied_entries);
+        handoff.applied_cursor = poll.durable_prefix;
+        handoff.segments = standby.GetSegmentRegistry().GetAllSegments(
+            &handoff.segment_history);
+    };
+    {
+        MasterService primary(config);
+        auto* writer = InstallGatedWriter(primary, backend);
+        ASSERT_NE(nullptr, writer);
+        ASSERT_TRUE(primary.MountSegment(segment, owner));
+        ASSERT_TRUE(writer->RunCallbacksThrough(1));
+        ASSERT_NO_FATAL_FAILURE(replay_mount());
+    }
+    ASSERT_EQ(1u, handoff.segments.size());
+    const auto generation = handoff.segments.front().segment_generation;
+    ASSERT_NE(0u, generation.value_or(0));
+    {
+        MasterService promoted(config);
+        auto* writer = InstallGatedWriter(promoted, backend);
+        ASSERT_NE(nullptr, writer);
+        ASSERT_TRUE(promoted.RestoreFromBatchOpLogPromotion(handoff));
+
+        // The first mount was durable, but its reply was lost before failover.
+        EXPECT_EQ(tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS),
+                  promoted.MountSegment(segment, owner));
+        EXPECT_TRUE(promoted.ReMountSegment({segment}, owner));
+        ASSERT_TRUE(writer->RunCallbacksThrough(2));
+        ASSERT_NO_FATAL_FAILURE(replay_mount());
+    }
+    MasterService next(config);
+    EXPECT_TRUE(next.RestoreFromBatchOpLogPromotion(handoff));
+    ASSERT_EQ(1u, handoff.segments.size());
+    EXPECT_EQ(segment.id, handoff.segments.front().segment_id);
+    EXPECT_EQ(generation, handoff.segments.front().segment_generation);
+}
+
 TEST_F(MasterServiceHATest, SharedEndpointRemountPreservesBothChunks) {
     auto first = MakeSegment("shared");
     auto second = MakeSegment("shared", first.base + first.size, 12 << 20);
