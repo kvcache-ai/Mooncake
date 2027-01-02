@@ -147,6 +147,19 @@ static inline std::string genCpuNodeName(int node) {
     return kWildcardLocation;
 }
 
+MemoryType AscendPlatform::getMemoryType(void* addr) {
+    if (addr == nullptr) {
+        return MTYPE_CPU;
+    }
+    aclrtPtrAttributes attributes{};
+    auto ret = aclrtPointerGetAttributes(addr, &attributes);
+    if (ret != ACL_SUCCESS) {
+        return MTYPE_CPU;
+    }
+    return attributes.location.type == ACL_MEM_LOCATION_TYPE_DEVICE ? MTYPE_CUDA
+                                                                    : MTYPE_CPU;
+}
+
 const std::vector<RangeLocation> AscendPlatform::getLocation(
     void* start, size_t len, bool skip_prefault) {
     return getLocation(start, len, skip_prefault, kWildcardLocation);

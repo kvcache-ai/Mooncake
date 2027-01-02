@@ -42,6 +42,7 @@
 #include "ascend_allocator.h"
 #endif
 #include "tent/common/config.h"
+#include "tent/platform/ascend.h"
 #include "tent/runtime/control_plane.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/transport/ascend/ascend_direct_transport.h"
@@ -63,6 +64,7 @@ bool g_context_bound = true;
 // it to exercise the HIXL host/device classification.
 aclrtMemLocationType g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
 int g_pointer_attr_calls = 0;
+bool g_pointer_attr_fail = false;
 int g_stream_creates = 0;
 int g_stream_destroys = 0;
 int g_memcpy_async_calls = 0;
@@ -100,6 +102,7 @@ void ResetAcl() {
     g_context = ContextForDevice(0);
     g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
     g_pointer_attr_calls = 0;
+    g_pointer_attr_fail = false;
     g_stream_creates = 0;
     g_stream_destroys = 0;
     g_memcpy_async_calls = 0;
@@ -156,6 +159,9 @@ aclError aclrtPointerGetAttributes(const void* ptr,
                                    aclrtPtrAttributes* attributes) {
     (void)ptr;
     ++g_pointer_attr_calls;
+    if (g_pointer_attr_fail) {
+        return 1;
+    }
     attributes->location.id = 0;
     attributes->location.type = g_pointer_location_type;
     return ACL_ERROR_NONE;
@@ -1827,6 +1833,7 @@ TEST_F(AscendDirectTransportTest,
     // "npu:2" location must bypass attribute probing and register as device.
     g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
     g_pointer_attr_calls = 0;
+    g_pointer_attr_fail = false;
     MemoryOptions npu_opts;
     npu_opts.location = "npu:2";
     ASSERT_TRUE(
@@ -1839,6 +1846,7 @@ TEST_F(AscendDirectTransportTest,
     // Non-numeric npu suffix (e.g. "npu:xxx") is also honored as-is.
     g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
     g_pointer_attr_calls = 0;
+    g_pointer_attr_fail = false;
     MemoryOptions npu_custom_opts;
     npu_custom_opts.location = "npu:xxx";
     ASSERT_TRUE(engine
@@ -1853,6 +1861,7 @@ TEST_F(AscendDirectTransportTest,
     // "npu:0".
     g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
     g_pointer_attr_calls = 0;
+    g_pointer_attr_fail = false;
     MemoryOptions bare_npu_opts;
     bare_npu_opts.location = "npu";
     ASSERT_TRUE(engine
@@ -1893,6 +1902,7 @@ TEST_F(AscendDirectTransportTest,
     // fall back to probing.
     g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
     g_pointer_attr_calls = 0;
+    g_pointer_attr_fail = false;
     MemoryOptions segments_opts;
     segments_opts.location = "segments:4096:0,1";
     ASSERT_TRUE(engine
@@ -2790,6 +2800,36 @@ TEST(TentAscendAffinityPlanTest, SingleDeviceA5KeepsOriginalUrmaBehavior) {
     ResetAcl();
 }
 #endif  // TENT_HAS_ASCEND_ALLOCATOR
+
+TEST(AscendPlatformMemoryTypeTest, ClassifiesDeviceHostAndFallback) {
+    ResetAcl();
+    AscendPlatform platform(std::make_shared<Config>());
+    int host_slot = 0;
+    void* addr = &host_slot;
+
+    g_pointer_location_type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    EXPECT_EQ(platform.getMemoryType(addr), MTYPE_CUDA);
+
+    g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
+    EXPECT_EQ(platform.getMemoryType(addr), MTYPE_CPU);
+
+    g_pointer_location_type = ACL_MEM_LOCATION_TYPE_UNREGISTERED;
+    EXPECT_EQ(platform.getMemoryType(addr), MTYPE_CPU);
+
+    g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST_NUMA;
+    EXPECT_EQ(platform.getMemoryType(addr), MTYPE_CPU);
+
+    g_pointer_attr_fail = true;
+    g_pointer_location_type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    EXPECT_EQ(platform.getMemoryType(addr), MTYPE_CPU);
+
+    g_pointer_attr_fail = false;
+    g_pointer_attr_calls = 0;
+    EXPECT_EQ(platform.getMemoryType(nullptr), MTYPE_CPU);
+    EXPECT_EQ(g_pointer_attr_calls, 0);
+
+    ResetAcl();
+}
 
 }  // namespace
 }  // namespace tent
