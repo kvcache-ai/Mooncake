@@ -2,13 +2,14 @@
 #define MEMFABRIC_TRANSPORT_H_
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <limits>
 #include <memory>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -35,18 +36,26 @@ struct MemFabricConfig {
 struct MemFabricCopyCompletion {
     std::atomic<TransferStatusEnum> status{TransferStatusEnum::PENDING};
 };
+
+struct MemFabricNativeGroup {
+    uint64_t batch_id;
+    TransferStatusEnum status = TransferStatusEnum::PENDING;
+};
+
 struct MemFabricTask {
+    static constexpr size_t kNoNativeGroup = std::numeric_limits<size_t>::max();
+
     std::shared_ptr<MemFabricCopyCompletion> gva_completion;
-    Request request;
-    volatile TransferStatusEnum status_word = TransferStatusEnum::PENDING;
-    uint64_t batch_id = 0;
+    size_t native_group_idx = kNoNativeGroup;
     size_t length = 0;
-    size_t transferred_bytes = 0;
+    // Only GVA tasks and immediate submission failures have per-task state.
+    TransferStatusEnum status_word = TransferStatusEnum::PENDING;
 };
 
 struct MemFabricSubBatch : public Transport::SubBatch {
     std::vector<MemFabricTask> task_list;
-    std::unordered_map<uint64_t, TransferStatusEnum> batch_status_cache;
+    // Protected by inflight_mu_. Indices survive appends and native ID reuse.
+    std::vector<MemFabricNativeGroup> native_groups;
     size_t pending_batch_count = 0;
     size_t capacity = 0;
     size_t size() const override { return task_list.size(); }
@@ -117,6 +126,10 @@ class MemFabricTransport : public Transport {
     // Caller holds inflight_mu_; shared by public polling and quiesce().
     Status getTransferStatusLocked(SubBatchRef batch, int task_id,
                                    TransferStatus& status);
+    Status pollNativeGroupLocked(MemFabricSubBatch& batch,
+                                 MemFabricNativeGroup& group);
+    void pollPendingLocked(MemFabricSubBatch& batch,
+                           std::chrono::steady_clock::time_point deadline);
 
     // SMEM retains native registrations until handle destruction. Keep their
     // aligned coverage across logical remove/re-add calls as well.
