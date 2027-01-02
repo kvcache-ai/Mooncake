@@ -5405,7 +5405,7 @@ class RdmaWorkersSharedQpTest : public ::testing::Test {
         ibv_context native{};
         ibv_pd pd{};
         ibv_cq cq{};
-        ibv_qp qp[8]{};
+        ibv_qp qp[16]{};
         int next_qp = 0;
         int post_send_rc = 0;
         int post_send_bad_wr_index = -1;
@@ -7450,6 +7450,449 @@ TEST_F(RdmaWorkersSharedQpTest, TwoPostersOnOneQueuePairKeepPostingOrder) {
     EXPECT_TRUE(RdmaEndPointTestPeer::queueEmpty(endpoint_, 0));
     EXPECT_EQ(RdmaEndPointTestPeer::wrDepth(endpoint_, 0), 0);
     EXPECT_EQ(RdmaEndPointTestPeer::inflightSlices(endpoint_), 0);
+}
+
+// A peer that registers a range again can get new keys for it. This side learns
+// that from an update notification, and the notification can be lost. These
+// tests leave it out: the peer below changes its segment with updateLocal()
+// alone, which notifies nobody, so the workers keep the copy they cached.
+// Each thread has a copy of its own, and there is one that all threads share.
+// When a lane finds neither, a background thread reads the segment again, and
+// the slice stays on the queue for a later pass.
+class RdmaStaleRemoteKeyTest : public RdmaWorkersSharedQpTest {
+   protected:
+    static constexpr uint32_t kLocalKey = 101;
+    static constexpr uint32_t kOldKey = 201;
+    static constexpr uint32_t kNewKey = 301;
+    // The local segment's own remote key: wrong in any request to the peer.
+    static constexpr uint32_t kOwnKey = 401;
+    static constexpr const char* kNic = "mc-absent-rnic-1";
+    // How long a test waits for a background read of the peer's segment.
+    static constexpr std::chrono::seconds kLookupLimit{10};
+
+    void SetUp() override {
+        RdmaWorkersSharedQpTest::SetUp();
+        if (HasFatalFailure()) return;
+        RdmaTransportTestPeer::setSliceTimeout(*workers_, UINT64_MAX);
+
+        metadata_ = std::make_shared<ControlService>("p2p", "", nullptr);
+        RdmaTransportTestPeer::bindMetadata(transport_, metadata_);
+        uint16_t local_port = 0;
+        ASSERT_TRUE(metadata_->start(local_port).ok());
+        const auto local_name = "127.0.0.1:" + std::to_string(local_port);
+        ASSERT_TRUE(metadata_->segmentManager()
+                        .updateLocal([&](SegmentDesc& segment) {
+                            return fill(segment, local_name, "stale-key-local",
+                                        /*with_buffer=*/true, kOwnKey);
+                        })
+                        .ok());
+
+        peer_ = std::make_shared<ControlService>("p2p", "", nullptr);
+        uint16_t peer_port = 0;
+        ASSERT_TRUE(peer_->start(peer_port).ok());
+        peer_name_ = "127.0.0.1:" + std::to_string(peer_port);
+        publishPeer(/*with_buffer=*/true, kOldKey);
+        ASSERT_TRUE(metadata_->segmentManager()
+                        .openRemote(target_id_, peer_name_)
+                        .ok());
+        // Read the segment here, as the thread that submits a transfer does.
+        // That leaves both copies with the old key. A peer that does not
+        // answer would show up below as a request that was never posted. Say
+        // so here instead.
+        SegmentDescRef desc;
+        const auto status =
+            metadata_->segmentManager().getRemoteCached(desc, target_id_);
+        ASSERT_TRUE(status.ok()) << "no answer from the peer at " << peer_name_
+                                 << ": " << status.ToString();
+    }
+
+    void TearDown() override {
+        // A failed expectation can leave a work request on the wire.
+        // Complete it, so the base fixture finds nothing in flight.
+        if (workers_) {
+            for (auto* slice : slices_) {
+                if (slice->word != PENDING ||
+                    slice->completions_owed.load() == 0)
+                    continue;
+                ibv_wc wc{};
+                wc.wr_id = reinterpret_cast<uint64_t>(slice);
+                wc.status = IBV_WC_SUCCESS;
+                cq_completions.push_back(wc);
+            }
+            if (!cq_completions.empty())
+                RdmaTransportTestPeer::pollCompletions(*workers_, 0);
+        }
+        RdmaWorkersSharedQpTest::TearDown();
+    }
+
+    Status fill(SegmentDesc& segment, const std::string& name,
+                const std::string& machine_id, bool with_buffer,
+                uint32_t rkey) {
+        segment.type = SegmentType::Memory;
+        segment.name = name;
+        segment.rpc_server_addr = name;
+        segment.machine_id = machine_id;
+        auto& memory = std::get<MemorySegmentDesc>(segment.detail);
+        memory.topology = Topology();
+        CHECK_STATUS(memory.topology.parse(
+            R"({"nics":[{"name":"mc-tcp-0","type":1},
+            {"name":"mc-absent-rnic-1","type":0}],
+            "mems":[{"name":"cpu:0","type":0,
+            "device_list":{"rank0":[1]}}]})"));
+        memory.buffers.clear();
+        if (with_buffer) {
+            BufferDesc desc;
+            desc.addr = reinterpret_cast<uint64_t>(buffer_.data());
+            desc.length = buffer_.size();
+            desc.location = "cpu:0";
+            desc.lkey = {0, kLocalKey};
+            desc.rkey = {0, rkey};
+            memory.buffers = {desc};
+        }
+        return Status::OK();
+    }
+
+    // What the peer's segment says from now on. Nobody is notified.
+    void publishPeer(bool with_buffer, uint32_t rkey) {
+        ASSERT_TRUE(peer_->segmentManager()
+                        .updateLocal([&](SegmentDesc& segment) {
+                            return fill(segment, peer_name_, "stale-key-peer",
+                                        with_buffer, rkey);
+                        })
+                        .ok());
+    }
+
+    // A slice for the peer's buffer, waiting on a lane's queue.
+    RdmaSlice* queueSlice(int lane_id = 0) {
+        auto* slice = makeSlice();
+        slice->source_addr = buffer_.data();
+        slice->target_addr = reinterpret_cast<uint64_t>(buffer_.data());
+        slice->length = buffer_.size();
+        slice->task->request.target_id = target_id_;
+        slice->owner_worker = lane_id;
+        slice->counted_lane = lane_id;
+        slice->enqueue_ts = getCurrentTimeInNano();
+        auto& lane = RdmaTransportTestPeer::workerContext(*workers_, lane_id);
+        lane.inflight_slices.fetch_add(1);
+        RdmaSliceList list{slice, 1};
+        lane.queues[PRIO_HIGH].push(list);
+        return slice;
+    }
+
+    // The connection to the peer, as if the handshake had been done: an
+    // error retires the endpoint, and there is no RDMA peer here to answer
+    // a new handshake.
+    std::shared_ptr<RdmaEndPoint> connectPeer() {
+        auto endpoint = context_->endpointStore()->getOrInsert(
+            MakeNicPath(peer_name_, kNic));
+        if (endpoint) RdmaEndPointTestPeer::markReady(endpoint);
+        return endpoint;
+    }
+
+    // A lane posts what is on its queue; returns how many work requests
+    // reached the queue pair in this pass.
+    size_t post(int lane_id = 0) {
+        const size_t before = post_order.size();
+        RdmaTransportTestPeer::postSend(*workers_, lane_id);
+        return post_order.size() - before;
+    }
+
+    // Lets a lane pass over its queue until `done` says so, for a slice that
+    // waits for the peer's segment to be read. Returns how many work requests
+    // reached the queue pair meanwhile.
+    template <typename Done>
+    size_t postUntil(Done done, int lane_id = 0) {
+        const size_t before = post_order.size();
+        const auto deadline = std::chrono::steady_clock::now() + kLookupLimit;
+        while (true) {
+            RdmaTransportTestPeer::postSend(*workers_, lane_id);
+            if (done()) break;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                ADD_FAILURE() << "lane " << lane_id << " still waits after "
+                              << kLookupLimit.count() << " s";
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return post_order.size() - before;
+    }
+
+    // The same, until `count` work requests have reached the queue pair, or
+    // the lane has no slice left, neither queued nor on the wire.
+    size_t postAfterLookup(size_t count, int lane_id = 0) {
+        const size_t wanted = post_order.size() + count;
+        return postUntil(
+            [&] {
+                return post_order.size() >= wanted ||
+                       inflightSlices(lane_id) == 0;
+            },
+            lane_id);
+    }
+
+    // The same, until `slice` has failed or has gone out on the wire again.
+    size_t postUntilSettled(const RdmaSlice* slice, int lane_id = 0) {
+        const size_t before = post_order.size();
+        return postUntil(
+            [&] {
+                return slice->word != PENDING || post_order.size() != before;
+            },
+            lane_id);
+    }
+
+    // A lane polls one completion for the work request posted last.
+    void complete(ibv_wc_status status, int lane_id = 0) {
+        ASSERT_FALSE(post_order.empty());
+        ibv_wc wc{};
+        wc.wr_id = reinterpret_cast<uint64_t>(post_order.back());
+        wc.status = status;
+        cq_completions.push_back(wc);
+        RdmaTransportTestPeer::pollCompletions(*workers_, lane_id);
+    }
+
+    int64_t inflightSlices(int lane_id) {
+        return RdmaTransportTestPeer::workerContext(*workers_, lane_id)
+            .inflight_slices.load();
+    }
+
+    std::shared_ptr<ControlService> metadata_;
+    std::shared_ptr<ControlService> peer_;
+    std::string peer_name_;
+    SegmentID target_id_ = 0;
+    std::vector<char> buffer_ = std::vector<char>(4096);
+};
+
+// The rejected slice is tried again by the lane that polled the rejection.
+// The peer's keys have to be read again first: with a cached copy the retry
+// carries the old key once more and is rejected again.
+TEST_F(RdmaStaleRemoteKeyTest, RetryAfterRemoteAccessErrorUsesTheNewKey) {
+    auto* slice = queueSlice();
+    ASSERT_NE(connectPeer(), nullptr);
+    ASSERT_EQ(post(), 1u);
+    ASSERT_EQ(slice->target_rkey, kOldKey);
+
+    publishPeer(/*with_buffer=*/true, kNewKey);
+    complete(IBV_WC_REM_ACCESS_ERR);
+    ASSERT_EQ(slice->word, PENDING);
+    ASSERT_EQ(slice->retry_count, 1);
+
+    ASSERT_NE(connectPeer(), nullptr);
+    // The first pass finds no copy, and a lane does not wait for the peer.
+    ASSERT_EQ(post(), 0u);
+    ASSERT_EQ(postAfterLookup(1), 1u);
+    EXPECT_EQ(slice->target_rkey, kNewKey);
+    EXPECT_EQ(slice->source_lkey, kLocalKey);
+    EXPECT_EQ(selector_->getInflightBytes(kDev), buffer_.size());
+
+    complete(IBV_WC_SUCCESS);
+    EXPECT_EQ(slice->word, COMPLETED);
+    EXPECT_EQ(slice->retry_count, 1);
+    EXPECT_EQ(inflightSlices(0), 0);
+    EXPECT_EQ(selector_->getInflightBytes(kDev), 0u);
+}
+
+// The rejection takes the queue pair down, so what was posted behind it comes
+// back flushed. Those retries need the new key as well, and a second
+// rejection has to lead to another look.
+TEST_F(RdmaStaleRemoteKeyTest, EveryRejectionLeadsToAFreshLookup) {
+    auto* rejected = queueSlice();
+    auto* flushed = queueSlice();
+    ASSERT_NE(connectPeer(), nullptr);
+    ASSERT_EQ(post(), 2u);
+    ASSERT_EQ(rejected->target_rkey, kOldKey);
+    ASSERT_EQ(flushed->target_rkey, kOldKey);
+
+    int retries = 0;
+    // Two rejections only: a third in a row would pause the one rail there is.
+    for (uint32_t key : {kNewKey, kNewKey + 1}) {
+        SCOPED_TRACE(key);
+        publishPeer(/*with_buffer=*/true, key);
+        ibv_wc wc[2]{};
+        wc[0].wr_id = reinterpret_cast<uint64_t>(rejected);
+        wc[0].status = IBV_WC_REM_ACCESS_ERR;
+        wc[1].wr_id = reinterpret_cast<uint64_t>(flushed);
+        wc[1].status = IBV_WC_WR_FLUSH_ERR;
+        cq_completions.assign(wc, wc + 2);
+        RdmaTransportTestPeer::pollCompletions(*workers_, 0);
+        ++retries;
+        ASSERT_EQ(rejected->retry_count, retries);
+        ASSERT_EQ(flushed->retry_count, retries);
+
+        ASSERT_NE(connectPeer(), nullptr);
+        ASSERT_EQ(postAfterLookup(2), 2u);
+        EXPECT_EQ(rejected->target_rkey, key);
+        EXPECT_EQ(flushed->target_rkey, key);
+    }
+
+    // The completion of the last one posted stands for the one before it.
+    complete(IBV_WC_SUCCESS);
+    EXPECT_EQ(rejected->word, COMPLETED);
+    EXPECT_EQ(flushed->word, COMPLETED);
+    EXPECT_EQ(inflightSlices(0), 0);
+}
+
+// A slice that fails for good on a remote access error may have failed on a
+// stale key as well: the next request must not start with the same copy.
+TEST_F(RdmaStaleRemoteKeyTest, LastRetryStillDropsTheCachedKeys) {
+    RdmaTransportTestPeer::params(transport_)->workers.max_retry_count = 1;
+    auto* first = queueSlice();
+    ASSERT_NE(connectPeer(), nullptr);
+    ASSERT_EQ(post(), 1u);
+    ASSERT_EQ(first->target_rkey, kOldKey);
+
+    publishPeer(/*with_buffer=*/true, kNewKey);
+    complete(IBV_WC_REM_ACCESS_ERR);
+    ASSERT_EQ(first->word, FAILED);
+
+    auto* second = queueSlice();
+    ASSERT_NE(connectPeer(), nullptr);
+    ASSERT_EQ(postAfterLookup(1), 1u);
+    EXPECT_EQ(second->target_rkey, kNewKey);
+    complete(IBV_WC_SUCCESS);
+    EXPECT_EQ(second->word, COMPLETED);
+}
+
+// If the peer has let go of the buffer, the retry finds that out from the
+// fresh copy and fails where it looks up its route, instead of going back
+// on the wire with a key that no longer exists.
+TEST_F(RdmaStaleRemoteKeyTest, RetryIsNotPostedWhenTheBufferIsGone) {
+    auto* slice = queueSlice();
+    ASSERT_NE(connectPeer(), nullptr);
+    ASSERT_EQ(post(), 1u);
+
+    publishPeer(/*with_buffer=*/false, 0);
+    complete(IBV_WC_REM_ACCESS_ERR);
+    ASSERT_EQ(slice->word, PENDING);
+
+    ASSERT_NE(connectPeer(), nullptr);
+    EXPECT_EQ(postUntilSettled(slice), 0u);
+    EXPECT_EQ(slice->word, FAILED);
+    EXPECT_EQ(slice->retry_count, 1);
+
+    // The buffer is all that was missing: with it back, the lane writes again.
+    publishPeer(/*with_buffer=*/true, kNewKey);
+    auto* next = queueSlice();
+    ASSERT_EQ(postAfterLookup(1), 1u);
+    EXPECT_EQ(next->target_rkey, kNewKey);
+    complete(IBV_WC_SUCCESS);
+    EXPECT_EQ(next->word, COMPLETED);
+}
+
+// The retry after a rejection depends on the peer's metadata. If that cannot
+// be read again, the request fails without going back on the wire.
+TEST_F(RdmaStaleRemoteKeyTest, RetryIsNotPostedWhenTheKeysCannotBeReadAgain) {
+    auto* slice = queueSlice();
+    ASSERT_NE(connectPeer(), nullptr);
+    ASSERT_EQ(post(), 1u);
+
+    peer_.reset();
+    complete(IBV_WC_REM_ACCESS_ERR);
+    ASSERT_EQ(slice->word, PENDING);
+
+    ASSERT_NE(connectPeer(), nullptr);
+    EXPECT_EQ(postUntilSettled(slice), 0u);
+    EXPECT_EQ(slice->word, FAILED);
+    EXPECT_EQ(slice->retry_count, 1);
+    EXPECT_EQ(inflightSlices(0), 0);
+}
+
+// Only a remote access error says anything about the keys. After any other
+// error the retry uses the cached copy: it must not come to depend on the
+// peer's metadata being reachable.
+TEST_F(RdmaStaleRemoteKeyTest, OtherErrorsKeepTheCachedKeys) {
+    auto* slice = queueSlice();
+    ASSERT_NE(connectPeer(), nullptr);
+    ASSERT_EQ(post(), 1u);
+    ASSERT_EQ(slice->target_rkey, kOldKey);
+
+    publishPeer(/*with_buffer=*/true, kNewKey);
+    int retries = 0;
+    // Only the first two count against the rail; a third would pause it.
+    for (auto status :
+         {IBV_WC_RETRY_EXC_ERR, IBV_WC_REM_OP_ERR, IBV_WC_WR_FLUSH_ERR}) {
+        SCOPED_TRACE(status);
+        complete(status);
+        ASSERT_EQ(slice->word, PENDING);
+        ASSERT_EQ(slice->retry_count, ++retries);
+
+        ASSERT_NE(connectPeer(), nullptr);
+        // One pass is enough: the lane still has its copy.
+        ASSERT_EQ(post(), 1u);
+        EXPECT_EQ(slice->target_rkey, kOldKey);
+    }
+    complete(IBV_WC_SUCCESS);
+    EXPECT_EQ(slice->word, COMPLETED);
+}
+
+// Only the copies of the rejected peer's segment go. Dropping more would hold
+// up the requests of every lane to every other peer until its segment has been
+// read again.
+TEST_F(RdmaStaleRemoteKeyTest, OtherSegmentsStayCached) {
+    // Any other segment will do, and a file needs no other process. Opening it
+    // drops all copies, so it comes first.
+    auto& segments = metadata_->segmentManager();
+    SegmentID other_id = 0;
+    ASSERT_TRUE(
+        segments
+            .openRemote(other_id, kLocalFileSegmentPrefix + "/proc/self/exe")
+            .ok());
+    SegmentDescRef before;
+    ASSERT_TRUE(segments.getRemoteCached(before, other_id).ok());
+
+    auto* slice = queueSlice();
+    ASSERT_NE(connectPeer(), nullptr);
+    ASSERT_EQ(postAfterLookup(1), 1u);
+    complete(IBV_WC_REM_ACCESS_ERR);
+    ASSERT_EQ(slice->word, PENDING);
+
+    SegmentDescRef after;
+    bool pending = false;
+    EXPECT_TRUE(segments.tryGetRemoteCached(after, other_id, pending).ok());
+    EXPECT_EQ(after, before);
+}
+
+// The copy that is dropped has to be the one the retry is routed with. With
+// a queue pair that two lanes share, the lane that polls a rejection is not
+// always the lane that posted the request: the rejected slice then goes to
+// the polling lane's queue, and it is that lane's thread, with its own cached
+// copy, that routes the retry.
+TEST_F(RdmaStaleRemoteKeyTest, RetryIsRoutedByTheLaneThatPolled) {
+    // The transport's own settings say six completion queues, this context
+    // has one, and here both lanes poll it. A real transport gets into this
+    // position with qp_pools: a lane posts to a queue pair of a small pool,
+    // and another lane polls that queue pair's completion queue.
+    RdmaTransportTestPeer::params(transport_)->device.num_cq_list = 1;
+
+    // This thread is lane 1. Its own copy of the peer's segment has the old
+    // key, and so has the one that all threads share: both have to go.
+    auto* warm = queueSlice(/*lane_id=*/1);
+    ASSERT_NE(connectPeer(), nullptr);
+    ASSERT_EQ(post(/*lane_id=*/1), 1u);
+    ASSERT_EQ(warm->target_rkey, kOldKey);
+    complete(IBV_WC_SUCCESS, /*lane_id=*/1);
+    ASSERT_EQ(warm->word, COMPLETED);
+
+    // Lane 0 posts from a thread of its own, so with a copy of its own.
+    auto* slice = queueSlice(/*lane_id=*/0);
+    size_t posted = 0;
+    std::thread([&] { posted = post(/*lane_id=*/0); }).join();
+    ASSERT_EQ(posted, 1u);
+    ASSERT_EQ(slice->target_rkey, kOldKey);
+
+    // Lane 1 polls the rejection and is the one to try again.
+    publishPeer(/*with_buffer=*/true, kNewKey);
+    complete(IBV_WC_REM_ACCESS_ERR, /*lane_id=*/1);
+    ASSERT_EQ(slice->word, PENDING);
+    EXPECT_EQ(slice->retry_count, 1);
+    EXPECT_EQ(slice->counted_lane.load(), 1);
+
+    ASSERT_NE(connectPeer(), nullptr);
+    ASSERT_EQ(postAfterLookup(1, /*lane_id=*/1), 1u);
+    EXPECT_EQ(slice->target_rkey, kNewKey);
+
+    complete(IBV_WC_SUCCESS, /*lane_id=*/1);
+    EXPECT_EQ(slice->word, COMPLETED);
+    EXPECT_EQ(inflightSlices(0), 0);
+    EXPECT_EQ(inflightSlices(1), 0);
 }
 
 // Stops one verb until the test lets it go, to look at the endpoint store
