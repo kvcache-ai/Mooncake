@@ -428,10 +428,45 @@ static inline uint8_t fillData(void* addr, size_t length) {
     return seed;
 }
 
+// Device memset can return before the fill is visible to RDMA. Wait once
+// after filling the entire layout, outside the transfer timer.
+static inline void syncDeviceFill(void* addr) {
+#if defined(USE_CUDA) || defined(USE_SUNRISE)
+    if (isCudaMemory(addr)) {
+#ifdef USE_CUDA
+        useCudaDeviceOf(addr);
+#endif
+        auto err = cudaStreamSynchronize(nullptr);
+        LOG_ASSERT(err == cudaSuccess)
+            << "cudaStreamSynchronize failed: " << cudaGetErrorString(err);
+        return;
+    }
+#endif
+#ifdef USE_HIP
+    if (isHipMemory(addr)) {
+        auto err = hipStreamSynchronize(nullptr);
+        LOG_ASSERT(err == hipSuccess)
+            << "hipStreamSynchronize failed: " << hipGetErrorString(err);
+    }
+#endif
+}
+
+// The first byte fixes the value. Checking every adjacent pair then
+// validates the entire run without building a second full-size buffer.
+static inline void verifyUniformData(const void* addr, size_t length,
+                                     uint8_t seed) {
+    if (length == 0) return;
+    const auto* bytes = static_cast<const uint8_t*>(addr);
+    if (bytes[0] != seed ||
+        (length > 1 && memcmp(bytes, bytes + 1, length - 1))) {
+        LOG(FATAL) << "Inconsistent data detected";
+    }
+}
+
 static inline void verifyData(void* addr, size_t length, uint8_t seed) {
-    std::vector<uint8_t> ref_data(length, seed);
 #ifdef USE_XPU
     if (isXpuMemory(addr)) {
+        std::vector<uint8_t> ref_data(length, seed);
         fillData(ref_data.data(), length, seed);
         std::vector<uint8_t> act_data(length);
         copyXpuData(act_data.data(), addr, length);
@@ -443,6 +478,7 @@ static inline void verifyData(void* addr, size_t length, uint8_t seed) {
 #endif
 #ifdef USE_MLU
     if (isMluMemory(addr)) {
+        std::vector<uint8_t> ref_data(length, seed);
         fillData(ref_data.data(), length, seed);
         std::vector<uint8_t> act_data(length);
         copyMluData(act_data.data(), addr, length, false);
@@ -459,9 +495,7 @@ static inline void verifyData(void* addr, size_t length, uint8_t seed) {
         auto err = cudaMemcpy(act_data.data(), addr, length, cudaMemcpyDefault);
         LOG_ASSERT(err == cudaSuccess)
             << "cudaMemcpy failed: " << cudaGetErrorString(err);
-        if (memcmp(act_data.data(), ref_data.data(), length)) {
-            LOG(FATAL) << "Inconsistent data detected";
-        }
+        verifyUniformData(act_data.data(), length, seed);
         return;
     }
 #elif defined(USE_SUNRISE)
@@ -471,9 +505,7 @@ static inline void verifyData(void* addr, size_t length, uint8_t seed) {
             cudaMemcpy(act_data.data(), addr, length, cudaMemcpyDeviceToHost);
         LOG_ASSERT(err == cudaSuccess)
             << "cudaMemcpy failed: " << cudaGetErrorString(err);
-        if (memcmp(act_data.data(), ref_data.data(), length)) {
-            LOG(FATAL) << "Inconsistent data detected";
-        }
+        verifyUniformData(act_data.data(), length, seed);
         return;
     }
 #endif
@@ -483,16 +515,17 @@ static inline void verifyData(void* addr, size_t length, uint8_t seed) {
         auto err = hipMemcpy(act_data.data(), addr, length, hipMemcpyDefault);
         LOG_ASSERT(err == hipSuccess)
             << "hipMemcpy failed: " << hipGetErrorString(err);
-        if (memcmp(act_data.data(), ref_data.data(), length)) {
-            LOG(FATAL) << "Inconsistent data detected";
-        }
+        verifyUniformData(act_data.data(), length, seed);
         return;
     }
 #endif
-    if (XferBenchConfig::xport_type == "hp_tcp" &&
-        XferBenchConfig::check_consistency) {
-        fillData(ref_data.data(), length, seed);
+    if (XferBenchConfig::xport_type != "hp_tcp" ||
+        !XferBenchConfig::check_consistency) {
+        verifyUniformData(addr, length, seed);
+        return;
     }
+    std::vector<uint8_t> ref_data(length);
+    fillData(ref_data.data(), length, seed);
     if (memcmp(addr, ref_data.data(), length)) {
         LOG(FATAL) << "Inconsistent data detected";
     }
