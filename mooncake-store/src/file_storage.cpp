@@ -1574,8 +1574,7 @@ namespace {
 // Per-RPC caps keep requests and replies well under the 4 MiB message limit.
 constexpr size_t kReclaimQueryKeys = 10'000;
 constexpr size_t kReclaimQueryKeyBytes = 512 * 1024;
-// A pass stops querying after this long and resumes from its cursor, so the
-// heartbeat stays well inside the master's client TTL.
+// Checked between query batches and before each synchronous journal retry.
 constexpr auto kReclaimPassBudget = std::chrono::seconds(2);
 }  // namespace
 
@@ -1584,7 +1583,7 @@ bool FileStorage::FindDeadKeys(
     const std::vector<std::pair<int64_t, std::string>>& bucket_keys,
     bool offload_targets,
     std::unordered_map<int64_t, std::vector<std::string>>* dead_keys,
-    const BucketStorageBackend::RecoveringStreams& recovering) {
+    StreamRecovery* recovery) {
     std::unordered_map<TenantId, std::vector<size_t>, TenantIdHash>
         indices_by_tenant;
     for (size_t i = 0; i < bucket_keys.size(); ++i) {
@@ -1596,8 +1595,9 @@ bool FileStorage::FindDeadKeys(
             std::get_if<LocalDiskDescriptor>(&replica.descriptor_variant);
         return disk != nullptr && disk->transport_endpoint == local_rpc_addr_;
     };
-    std::optional<std::unordered_map<std::string, ColdWriteRequest>> journal;
-    std::unordered_map<int64_t, std::vector<std::string>> stale_streams;
+    // Batch queries group keys by tenant. Retry in cursor order so a
+    // repeatedly failing stream cannot starve the streams that follow it.
+    std::vector<std::pair<size_t, bool>> journal_candidates;
     for (const auto& [tenant_id, indices] : indices_by_tenant) {
         for (size_t begin = 0, end = 0; begin < indices.size(); begin = end) {
             std::vector<std::string> keys;
@@ -1612,16 +1612,21 @@ bool FileStorage::FindDeadKeys(
             }
             auto results = client_->BatchQueryReadOnly(keys, tenant_id.value());
             for (size_t i = 0; i < results.size(); ++i) {
-                const auto& [bucket_id, storage_key] =
-                    bucket_keys[indices[begin + i]];
+                const auto index = indices[begin + i];
+                const auto& [bucket_id, storage_key] = bucket_keys[index];
                 if (!results[i]) {
-                    if (results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
-                        if (dead_keys && !offload_targets) {
+                    const auto error = results[i].error();
+                    if (error != ErrorCode::OBJECT_NOT_FOUND &&
+                        error != ErrorCode::REPLICA_IS_NOT_READY)
+                        return false;
+                    if (error == ErrorCode::OBJECT_NOT_FOUND && dead_keys) {
+                        if (!offload_targets) {
                             (*dead_keys)[bucket_id].push_back(storage_key);
                         }
-                    } else if (results[i].error() !=
-                               ErrorCode::REPLICA_IS_NOT_READY) {
-                        return false;
+                    } else if (recovery &&
+                               recovery->streams.contains(bucket_id)) {
+                        journal_candidates.emplace_back(index,
+                                                        /*readable=*/false);
                     }
                     continue;
                 }
@@ -1630,8 +1635,8 @@ bool FileStorage::FindDeadKeys(
                     std::none_of(replicas.begin(), replicas.end(), is_ours)) {
                     (*dead_keys)[bucket_id].push_back(storage_key);
                 }
-                auto stream = recovering.find(bucket_id);
-                if (stream == recovering.end()) continue;
+                if (!recovery || !recovery->streams.contains(bucket_id))
+                    continue;
 
                 bool has_disk = false;
                 for (const auto& replica : replicas) {
@@ -1645,28 +1650,43 @@ bool FileStorage::FindDeadKeys(
                                                      disk.object_size);
                     }
                 }
-                if (has_disk) continue;
-                if (!journal) {
-                    auto entries = cold_write_journal_->List();
-                    if (!entries) {
-                        LOG(WARNING) << "Cannot read cold write journal "
-                                        "for stream recovery: "
-                                     << entries.error();
-                        return false;
-                    }
-                    journal.emplace(std::move(*entries));
-                }
-                // A re-put may have replaced the object between queries.
-                // Only a reservation can identify the original write.
-                const auto entry = journal->find(storage_key);
-                if (entry == journal->end()) {
-                    stale_streams[bucket_id].push_back(storage_key);
-                } else if (RecoverJournaledColdWrite(*client_, entry->second)) {
-                    backend.ConfirmStreamReplica(
-                        bucket_id, storage_key,
-                        stream->second.metadata.data_size);
-                }
+                if (!has_disk)
+                    journal_candidates.emplace_back(index, /*readable=*/true);
             }
+        }
+    }
+    if (journal_candidates.empty()) return true;
+    auto journal = cold_write_journal_->List();
+    if (!journal) {
+        LOG(WARNING) << "Cannot read cold write journal for stream recovery: "
+                     << journal.error();
+        return false;
+    }
+    std::sort(journal_candidates.begin(), journal_candidates.end());
+    std::unordered_map<int64_t, std::vector<std::string>> stale_streams;
+    for (const auto& [index, readable] : journal_candidates) {
+        const auto& [bucket_id, storage_key] = bucket_keys[index];
+        const auto entry = journal->find(storage_key);
+        if (entry == journal->end()) {
+            // A readable replacement without a disk replica makes our copy
+            // stale.
+            if (readable) stale_streams[bucket_id].push_back(storage_key);
+            continue;
+        }
+        if (recovery->resume_after) continue;
+        if (std::chrono::steady_clock::now() >= recovery->deadline) {
+            // CollectReclaimCandidates starts strictly after the cursor.
+            recovery->resume_after = bucket_id - 1;
+            continue;
+        }
+        const auto result = recovery->retry(*client_, entry->second);
+        if (result) {
+            backend.ConfirmStreamReplica(
+                bucket_id, storage_key,
+                recovery->streams.at(bucket_id).metadata.data_size);
+        } else if (result.error() == ErrorCode::RPC_FAIL ||
+                   result.error() == ErrorCode::RPC_TIMEOUT) {
+            recovery->resume_after = bucket_id;
         }
     }
     if (!stale_streams.empty()) {
@@ -1694,6 +1714,12 @@ void FileStorage::DropStaleCopiesOfOffloadTargets(
 }
 
 void FileStorage::ReclaimRemovedObjects() {
+    ReclaimRemovedObjects(
+        {std::chrono::steady_clock::now() + kReclaimPassBudget,
+         RecoverJournaledColdWrite});
+}
+
+void FileStorage::ReclaimRemovedObjects(StreamRecovery recovery) {
     auto bucket_backend =
         std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
     if (!bucket_backend) {
@@ -1726,14 +1752,14 @@ void FileStorage::ReclaimRemovedObjects() {
         }
         if (reclaim) --reclaim_passes_left_;
 
-        BucketStorageBackend::RecoveringStreams recovering;
         auto candidates = bucket_backend->CollectReclaimCandidates(
             reclaim_cursor_,
-            reclaim ? reclaim_keys_per_pass_ : kReclaimQueryKeys, &recovering,
+            reclaim ? reclaim_keys_per_pass_ : kReclaimQueryKeys,
+            &recovery.streams,
             /*recovery_only=*/!reclaim);
         // RemoveDeadBuckets will delete these streams this pass. Skip
         // registration even if the journal still holds their reservation.
-        std::erase_if(recovering, [&](const auto& stream) {
+        std::erase_if(recovery.streams, [&](const auto& stream) {
             auto it = verdicts.find(stream.first);
             return it != verdicts.end() && !it->second.empty();
         });
@@ -1752,15 +1778,15 @@ void FileStorage::ReclaimRemovedObjects() {
             // and the previous one's verdicts; a later pass takes them again.
             if (!FindDeadKeys(
                     *bucket_backend, bucket_keys, /*offload_targets=*/false,
-                    reclaim ? &reclaim_dead_keys_ : nullptr, recovering)) {
+                    reclaim ? &reclaim_dead_keys_ : nullptr, &recovery)) {
                 LOG(WARNING)
                     << "Reclaim pass skipped: could not verify every key";
                 reclaim_dead_keys_.clear();
                 return;
             }
             bucket_keys.clear();
-            reclaim_cursor_ = bucket_id;
-            if (std::chrono::steady_clock::now() >= now + kReclaimPassBudget) {
+            reclaim_cursor_ = recovery.resume_after.value_or(bucket_id);
+            if (std::chrono::steady_clock::now() >= recovery.deadline) {
                 break;
             }
         }

@@ -442,6 +442,16 @@ class FileStorage {
     // Resolve uncertain streams even when removed-object reclaim is off.
     // When enabled, record dead keys and delete dead buckets on the next tick.
     void ReclaimRemovedObjects();
+    struct StreamRecovery {
+        std::chrono::steady_clock::time_point deadline;
+        std::function<tl::expected<void, ErrorCode>(Client&,
+                                                    const ColdWriteRequest&)>
+            retry;
+        BucketStorageBackend::RecoveringStreams streams{};
+        // Set at the journal cutoff. Metadata verdicts can still be collected.
+        std::optional<int64_t> resume_after{};
+    };
+    void ReclaimRemovedObjects(StreamRecovery recovery);
 
     // True unless a metadata rescan is running or still owed to a master
     // that lost our LOCAL_DISK segment.
@@ -454,7 +464,7 @@ class FileStorage {
         const std::vector<std::pair<int64_t, std::string>>& bucket_keys,
         bool offload_targets,
         std::unordered_map<int64_t, std::vector<std::string>>* dead_keys,
-        const BucketStorageBackend::RecoveringStreams& recovering = {});
+        StreamRecovery* recovery = nullptr);
 
     // Unmaps stale local copies of offload targets, so a removed key that
     // was put again is offloaded afresh instead of skipped (#4487).
