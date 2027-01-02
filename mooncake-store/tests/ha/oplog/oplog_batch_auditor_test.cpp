@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "ha/oplog/oplog_batch_codec.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
 #include "tools/oplog_batch_auditor.h"
 
 namespace mooncake {
@@ -86,6 +87,100 @@ TEST(OpLogBatchAuditorTest, AcceptsContiguousHistoryAfterLegacyCutover) {
     EXPECT_EQ(report.batch_count, 2);
     EXPECT_EQ(report.entry_count, 3);
     EXPECT_TRUE(report.errors.empty());
+}
+
+std::string SnapshotAt(uint64_t batch_id, uint64_t seq) {
+    ha::BatchOpLogSnapshotDescriptor descriptor;
+    descriptor.snapshot_id = ha::BuildBatchOpLogSnapshotId(batch_id, 10);
+    descriptor.last_included_batch_id = batch_id;
+    descriptor.last_included_seq = seq;
+    descriptor.manifest_key = "snapshot/manifest.json";
+    descriptor.manifest_size = 1;
+    return ha::EncodeBatchOpLogSnapshotDescriptor(descriptor);
+}
+
+TEST(OpLogBatchAuditorTest, ChecksRetainedSuffixDuringAndAfterPruning) {
+    const std::string cluster = "audit-test";
+    std::vector<KvPair> kvs = {
+        {BuildBatchRecordKey(cluster, 3),
+         EncodeOpLogBatchRecord(MakeBatch(3, 6, 2))},
+        {BuildDurablePrefixKey(cluster), EncodeDurablePrefix({3, 7})},
+        {ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster), "2"},
+        {ha::BuildBatchOpLogSnapshotFallbackKey(cluster), SnapshotAt(2, 5)},
+        {ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster), "101"},
+    };
+    auto report = AuditOpLogNamespace(cluster, kvs, 100);
+    EXPECT_TRUE(report.ok);
+    EXPECT_EQ(report.batch_count, 1);
+    EXPECT_EQ(report.entry_count, 2);
+
+    kvs.push_back({BuildBatchRecordKey(cluster, 2),
+                   EncodeOpLogBatchRecord(MakeBatch(2, 3, 3))});
+    EXPECT_TRUE(AuditOpLogNamespace(cluster, kvs, 100).ok);
+    kvs.back().value = EncodeOpLogBatchRecord(MakeBatch(2, 3, 2));
+    EXPECT_FALSE(AuditOpLogNamespace(cluster, kvs, 100).ok);
+}
+
+TEST(OpLogBatchAuditorTest, NeverInfersPruningFromTheFirstRemainingBatch) {
+    const std::string cluster = "audit-test";
+    std::vector<KvPair> kvs = {
+        {BuildBatchRecordKey(cluster, 3),
+         EncodeOpLogBatchRecord(MakeBatch(3, 6, 2))},
+        {BuildDurablePrefixKey(cluster), EncodeDurablePrefix({3, 7})},
+        {ha::BuildBatchOpLogSnapshotFallbackKey(cluster), SnapshotAt(2, 5)},
+    };
+    EXPECT_FALSE(AuditOpLogNamespace(cluster, kvs, 100).ok);
+    kvs.push_back(
+        {ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster), "1"});
+    EXPECT_FALSE(AuditOpLogNamespace(cluster, kvs, 100).ok);
+    kvs.back().value = "2";
+    kvs.front().value = EncodeOpLogBatchRecord(MakeBatch(3, 7, 1));
+    const auto report = AuditOpLogNamespace(cluster, kvs, 100);
+    EXPECT_FALSE(report.ok);
+    ASSERT_FALSE(report.errors.empty());
+    EXPECT_EQ(report.errors.front(), "sequence gap before batch 3");
+}
+
+TEST(OpLogBatchAuditorTest, ChecksBatchesBetweenFloorAndRotatedFallback) {
+    const std::string cluster = "audit-test";
+    std::vector<KvPair> kvs = {
+        {ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster), "1"},
+        {ha::BuildBatchOpLogSnapshotFallbackKey(cluster), SnapshotAt(3, 7)},
+        {BuildDurablePrefixKey(cluster), EncodeDurablePrefix({4, 8})},
+        {BuildBatchRecordKey(cluster, 4),
+         EncodeOpLogBatchRecord(MakeBatch(4, 8, 1))},
+        {BuildBatchRecordKey(cluster, 3),
+         EncodeOpLogBatchRecord(MakeBatch(3, 6, 2))},
+        {BuildBatchRecordKey(cluster, 2),
+         EncodeOpLogBatchRecord(MakeBatch(2, 3, 3))},
+    };
+    // The newer fallback cannot prove the sequence at the old floor.
+    const auto report = AuditOpLogNamespace(cluster, kvs, 100);
+    EXPECT_FALSE(report.ok);
+    ASSERT_FALSE(report.errors.empty());
+    EXPECT_TRUE(report.errors.front().starts_with(
+        "cannot verify sequence at compaction_floor"));
+    kvs.insert(kvs.begin(), {BuildBatchRecordKey(cluster, 1),
+                             EncodeOpLogBatchRecord(MakeBatch(1, 1, 2))});
+    EXPECT_TRUE(AuditOpLogNamespace(cluster, kvs, 100).ok);
+    kvs.pop_back();
+    EXPECT_FALSE(AuditOpLogNamespace(cluster, kvs, 100).ok);
+}
+
+TEST(OpLogBatchAuditorTest, RejectsInvalidFloorAndUnprovenEmptySuffix) {
+    const std::string cluster = "audit-test";
+    std::vector<KvPair> kvs = {
+        {BuildDurablePrefixKey(cluster), EncodeDurablePrefix({1, 2})},
+        {ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster), "1"},
+        {ha::BuildBatchOpLogSnapshotFallbackKey(cluster), SnapshotAt(1, 2)},
+    };
+    EXPECT_TRUE(AuditOpLogNamespace(cluster, kvs, 100).ok);
+    kvs.pop_back();
+    EXPECT_FALSE(AuditOpLogNamespace(cluster, kvs, 100).ok);
+    kvs.push_back({BuildBatchRecordKey(cluster, 1),
+                   EncodeOpLogBatchRecord(MakeBatch(1, 1, 2))});
+    kvs[1].value = "1x";
+    EXPECT_FALSE(AuditOpLogNamespace(cluster, kvs, 100).ok);
 }
 
 TEST(OpLogBatchAuditorTest, SerializesMachineReadableReport) {

@@ -14,6 +14,7 @@
 
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_types.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
 
 namespace mooncake {
 namespace {
@@ -26,6 +27,65 @@ void AddError(OpLogAuditReport* report, std::string error) {
     } else {
         report->truncated_errors = true;
     }
+}
+
+// A missing covered batch accounts for at least one sequence number.
+// At the same batch, both sources must describe exactly the same cursor.
+bool CanReach(const DurablePrefix& from, const DurablePrefix& to) {
+    if (from.batch_id == to.batch_id) return from.last_seq == to.last_seq;
+    return from.batch_id < to.batch_id && from.last_seq < to.last_seq &&
+           to.last_seq - from.last_seq >= to.batch_id - from.batch_id;
+}
+
+std::optional<DurablePrefix> ResolveAuditStart(
+    uint64_t floor, std::optional<std::string_view> fallback,
+    const std::map<uint64_t, OpLogBatchRecord>& batches,
+    OpLogAuditReport* report) {
+    const DurablePrefix initial{0, report->legacy_max_seq};
+    if (floor == 0) return initial;
+    if (!report->durable_prefix || floor > report->durable_prefix->batch_id) {
+        AddError(report, "compaction_floor requires a covering durable_prefix");
+        return std::nullopt;
+    }
+
+    // The floor is a batch ID. A batch can contain several entries.
+    std::optional<uint64_t> floor_seq;
+    if (const auto it = batches.find(floor); it != batches.end()) {
+        floor_seq = it->second.last_seq;
+    }
+    if (fallback) {
+        const auto snapshot = ha::DecodeBatchOpLogSnapshotDescriptor(*fallback);
+        if (!snapshot) {
+            AddError(report, "invalid snapshot fallback: " + snapshot.error());
+            return std::nullopt;
+        }
+        const auto id = snapshot->last_included_batch_id;
+        const auto seq = snapshot->last_included_seq;
+        const auto record = batches.find(id);
+        if (id < floor || id > report->durable_prefix->batch_id ||
+            (record != batches.end() && record->second.last_seq != seq)) {
+            AddError(report,
+                     "snapshot fallback cursor conflicts with batch history");
+            return std::nullopt;
+        }
+        if (id == floor) floor_seq = seq;
+    }
+    // Publication can rotate fallback before the floor advances. A newer
+    // snapshot cannot authorize skipping any of the intervening batches.
+    if (!floor_seq) {
+        AddError(report, "cannot verify sequence at compaction_floor " +
+                             std::to_string(floor) +
+                             ": no matching batch or fallback cursor");
+        return std::nullopt;
+    }
+    const DurablePrefix cursor{floor, *floor_seq};
+    if (!CanReach(initial, cursor) ||
+        !CanReach(cursor, *report->durable_prefix)) {
+        AddError(report,
+                 "compaction_floor cursor conflicts with batch history");
+        return std::nullopt;
+    }
+    return cursor;
 }
 
 bool ParsePaddedId(std::string_view value, uint64_t* id) {
@@ -114,10 +174,33 @@ OpLogAuditReport AuditOpLogNamespace(const std::string& cluster_id,
     const std::string prefix = "/oplog/" + normalized + "/";
     const std::string batch_prefix = prefix + "batches/";
     const std::string durable_key = prefix + "durable_prefix";
+    const auto floor_key =
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey(normalized);
+    const auto fallback_key =
+        ha::BuildBatchOpLogSnapshotFallbackKey(normalized);
+    const auto maintenance_key =
+        ha::BuildBatchOpLogSnapshotMaintenanceKey(normalized);
+    uint64_t floor = 0;
+    std::optional<std::string_view> fallback;
     std::map<uint64_t, OpLogBatchRecord> batches;
     size_t raw_batch_count = 0;
 
     for (const auto& kv : kvs) {
+        if (kv.key == floor_key) {
+            const auto* end = kv.value.data() + kv.value.size();
+            const auto parsed = std::from_chars(kv.value.data(), end, floor);
+            if (parsed.ec != std::errc() || parsed.ptr != end) {
+                AddError(&report, "invalid snapshot compaction_floor");
+                floor = 0;
+            }
+            continue;
+        }
+        if (kv.key == fallback_key) {
+            fallback = kv.value;
+            continue;
+        }
+        // "snapshot/maintenance" has the same width as a legacy key.
+        if (kv.key == maintenance_key) continue;
         if (kv.key == durable_key) {
             DurablePrefix durable;
             std::string reason;
@@ -184,35 +267,48 @@ OpLogAuditReport AuditOpLogNamespace(const std::string& cluster_id,
         return report;
     }
 
-    uint64_t expected_batch_id = 1;
-    uint64_t expected_first_seq = report.legacy_max_seq + 1;
+    const auto start = ResolveAuditStart(floor, fallback, batches, &report);
+    if (!start) return report;
+    DurablePrefix cursor = *start;
+    DurablePrefix covered{0, report.legacy_max_seq};
     for (const auto& [batch_id, batch] : batches) {
+        // The decoder guarantees nonzero batch IDs and sequence numbers.
+        const DurablePrefix before{batch_id - 1, batch.first_seq - 1};
+        const DurablePrefix after{batch_id, batch.last_seq};
+        if (batch_id <= floor) {
+            // Deletion is asynchronous. Check remaining records without
+            // requiring already covered keys to exist.
+            if (!CanReach(covered, before) || !CanReach(after, cursor)) {
+                AddError(&report, "inconsistent covered batch " +
+                                      std::to_string(batch_id));
+            }
+            covered = after;
+            report.entry_count += batch.entries.size();
+            continue;
+        }
         if (report.durable_prefix.has_value() &&
             batch_id > report.durable_prefix->batch_id) {
             report.orphan_batches.push_back(batch_id);
             continue;
         }
-        if (batch_id != expected_batch_id) {
+        if (before.batch_id != cursor.batch_id) {
             AddError(&report,
                      "batch id gap before " + std::to_string(batch_id));
             break;
         }
-        if (batch.first_seq != expected_first_seq) {
+        if (before.last_seq != cursor.last_seq) {
             AddError(&report,
                      "sequence gap before batch " + std::to_string(batch_id));
             break;
         }
         report.entry_count += batch.entries.size();
-        expected_batch_id = batch_id + 1;
-        expected_first_seq = batch.last_seq + 1;
+        cursor = after;
     }
 
     if (!report.orphan_batches.empty()) {
         AddError(&report, "batch records exist beyond durable_prefix");
     }
-    if (report.durable_prefix.has_value() &&
-        (expected_batch_id != report.durable_prefix->batch_id + 1 ||
-         expected_first_seq != report.durable_prefix->last_seq + 1)) {
+    if (report.durable_prefix && cursor != *report.durable_prefix) {
         AddError(&report, "durable_prefix does not match batch history");
     }
 
