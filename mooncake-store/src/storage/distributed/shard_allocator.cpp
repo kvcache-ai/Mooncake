@@ -48,7 +48,9 @@ tl::expected<void, ErrorCode> ShardAllocator::Init(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    mount_path_ = config.fsdir;
+    roots_ = config.root_dirs;
+    if (roots_.empty()) roots_.push_back(config.fsdir);
+    const auto& primary_root = roots_.front();
     shard_capacity_ = config.shard_capacity;
     alignment_ = config.alignment;
     eviction_enabled_ = config.eviction_enabled;
@@ -58,9 +60,9 @@ tl::expected<void, ErrorCode> ShardAllocator::Init(
     eviction_check_interval_ = config.eviction_check_interval;
 
     std::error_code ec;
-    std::filesystem::create_directories(mount_path_, ec);
+    std::filesystem::create_directories(primary_root, ec);
     if (ec) {
-        LOG(ERROR) << "Failed to create DFS mount path " << mount_path_ << ": "
+        LOG(ERROR) << "Failed to create DFS mount path " << primary_root << ": "
                    << ec.message();
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
@@ -79,11 +81,11 @@ tl::expected<void, ErrorCode> ShardAllocator::Init(
 #endif
     }
 
-    auto adapter_init = fs_adapter_->Init(mount_path_);
+    auto adapter_init = fs_adapter_->Init(primary_root);
     if (!adapter_init) {
         LOG(ERROR) << "Failed to initialize DFS fs adapter "
                    << config.fs_adapter_type
-                   << " for mount_path=" << mount_path_
+                   << " for mount_path=" << primary_root
                    << ", error=" << adapter_init.error();
         return tl::make_unexpected(adapter_init.error());
     }
@@ -91,25 +93,30 @@ tl::expected<void, ErrorCode> ShardAllocator::Init(
     // Recover the capacity layout only. Allocation handles and key metadata
     // remain empty; snapshot/oplog recovery is deliberately still unsupported.
     // Keep the exact paths of older layouts whose padding depended on count.
-    auto files = fs_adapter_->ListFiles(mount_path_);
-    if (!files) return tl::make_unexpected(files.error());
     std::map<int, std::string> existing_paths;
     constexpr std::string_view prefix = "dfs_shard_";
     constexpr std::string_view suffix = ".data";
-    for (const auto& name : *files) {
-        std::string_view view(name);
-        if (!view.starts_with(prefix) || !view.ends_with(suffix)) continue;
-        const auto digits = view.substr(
-            prefix.size(), view.size() - prefix.size() - suffix.size());
-        int index = -1;
-        const auto [end, error] = std::from_chars(
-            digits.data(), digits.data() + digits.size(), index);
-        if (digits.size() < 2 || digits.front() < '0' || digits.front() > '9' ||
-            error != std::errc{} || end != digits.data() + digits.size() ||
-            index < 0 || index == std::numeric_limits<int>::max() ||
-            !existing_paths.emplace(index, mount_path_ + "/" + name).second) {
-            LOG(ERROR) << "Invalid or ambiguous DFS shard filename " << name;
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    for (const auto& root : roots_) {
+        auto files = fs_adapter_->ListFiles(root);
+        if (!files) return tl::make_unexpected(files.error());
+        for (const auto& name : *files) {
+            std::string_view view(name);
+            if (!view.starts_with(prefix) || !view.ends_with(suffix)) continue;
+            const auto digits = view.substr(
+                prefix.size(), view.size() - prefix.size() - suffix.size());
+            int index = -1;
+            const auto [end, error] = std::from_chars(
+                digits.data(), digits.data() + digits.size(), index);
+            if (digits.size() < 2 || digits.front() < '0' ||
+                digits.front() > '9' || error != std::errc{} ||
+                end != digits.data() + digits.size() || index < 0 ||
+                index == std::numeric_limits<int>::max() ||
+                config.RootForShard(index) != root ||
+                !existing_paths.emplace(index, root + "/" + name).second) {
+                LOG(ERROR) << "Invalid, misplaced or ambiguous DFS shard "
+                           << root << "/" << name;
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
         }
     }
 
@@ -133,8 +140,7 @@ tl::expected<void, ErrorCode> ShardAllocator::Init(
         for (int i = 0; i < target_count; ++i) {
             const auto existing = existing_paths.find(i);
             const std::string path = existing == existing_paths.end()
-                                         ? mount_path_ + "/dfs_shard_" +
-                                               FormatShardIdx(i, 0) + ".data"
+                                         ? ShardPath(i)
                                          : existing->second;
             auto shard = CreateShard(path, created_files);
             if (!shard) {
@@ -153,6 +159,12 @@ tl::expected<void, ErrorCode> ShardAllocator::Init(
     }
     initialized_.store(true, std::memory_order_release);
     return {};
+}
+
+std::string ShardAllocator::ShardPath(int index) const {
+    // Older clients compare the exact path, including a trailing root slash.
+    return roots_[index % roots_.size()] + "/dfs_shard_" +
+           FormatShardIdx(index, 0) + ".data";
 }
 
 int ShardAllocator::GetShardCount() const {
@@ -179,8 +191,7 @@ tl::expected<int, ErrorCode> ShardAllocator::ExpandShards(int target_count) {
         ready->reserve(target_count);
         ready->assign(current->begin(), current->end());
         for (int i = static_cast<int>(current->size()); i < target_count; ++i) {
-            const std::string path =
-                mount_path_ + "/dfs_shard_" + FormatShardIdx(i, 0) + ".data";
+            const std::string path = ShardPath(i);
             auto shard = CreateShard(path, created_files);
             if (!shard) {
                 // Files from before this operation are never truncated or

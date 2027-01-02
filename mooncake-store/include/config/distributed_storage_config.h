@@ -1,8 +1,10 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace mooncake {
 
@@ -24,6 +26,10 @@ struct DistributedStorageConfig {
     std::chrono::seconds eviction_check_interval{5};
     std::string object_storage_config_path;
 
+    // An explicitly configured, ordered list of POSIX roots. When empty,
+    // fsdir remains the backward-compatible single-root configuration.
+    std::vector<std::string> root_dirs;
+
     bool UsesObjectStorage() const {
         return fs_adapter_type == "oss" || fs_adapter_type == "s3" ||
                fs_adapter_type == "kvcs-lowlevel";
@@ -32,6 +38,7 @@ struct DistributedStorageConfig {
 
     bool Validate() const;
     bool ValidateForAllocator() const;
+    const std::string& RootForShard(size_t shard_idx) const;
     static DistributedStorageConfig FromEnvironment();
     std::string FormatStr() const;
 };

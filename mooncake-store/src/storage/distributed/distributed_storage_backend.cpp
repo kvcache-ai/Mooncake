@@ -230,7 +230,7 @@ DistributedStorageBackend::DistributedStorageBackend(
       fs_adapter_(std::move(fs_adapter)),
       object_storage_adapter_(std::move(object_storage_adapter)),
       distributed_config_(distributed_config),
-      root_dir_(distributed_config.fsdir) {
+      root_dir_(distributed_config.RootForShard(0)) {
     CHECK((fs_adapter_ != nullptr) != (object_storage_adapter_ != nullptr))
         << "DistributedStorageBackend: exactly one I/O adapter is required";
     if (object_storage_adapter_) {
@@ -257,6 +257,11 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::Init() {
     if (initialized_) {
         LOG(WARNING) << "DistributedStorageBackend is already initialized";
         return {};
+    }
+
+    if (!distributed_config_.root_dirs.empty() &&
+        !distributed_config_.Validate()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
     if (UsesObjectStorage()) {
@@ -343,7 +348,9 @@ DistributedStorageBackend::GetOrOpenShard(
 
     const auto path =
         std::filesystem::path(descriptor.file_path).lexically_normal();
-    auto root = std::filesystem::path(root_dir_).lexically_normal();
+    auto root = std::filesystem::path(
+                    distributed_config_.RootForShard(descriptor.shard_idx))
+                    .lexically_normal();
     if (root.filename().empty()) root = root.parent_path();
     auto parent = path.parent_path();
     if (parent.empty()) parent = ".";
@@ -396,9 +403,11 @@ DistributedStorageBackend::ValidateAndOpenShardFile(
     if (*file_size != distributed_config_.shard_capacity) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto root = std::filesystem::path(root_dir_).lexically_normal();
-    if (root.filename().empty()) root = root.parent_path();
+    // GetOrOpenShard checked the normalized parent against the shard's
+    // assigned root before caching this path. Reopens use that same path.
     const auto path = std::filesystem::path(file_path);
+    const auto root = path.parent_path().empty() ? std::filesystem::path(".")
+                                                 : path.parent_path();
     std::error_code ec;
     const auto canonical_root = std::filesystem::canonical(root, ec);
     if (ec) return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
