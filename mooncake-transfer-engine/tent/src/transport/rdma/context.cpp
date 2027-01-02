@@ -33,7 +33,7 @@
 #include <cstdlib>
 #include <dlfcn.h>
 
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
 #include "cuda_driver.h"
 #include <cuda_runtime.h>
 #include "tent/platform/cuda_utils.h"
@@ -577,7 +577,7 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
         return nullptr;
     }
 
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
     // Keep the existing NVIDIA peer-memory preference and explicit override.
     CUmemorytype memType;
     CUresult result = MOONCAKE_CUDA_SYMBOL(cuPointerGetAttribute)(
@@ -693,6 +693,15 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
                 PLOG(ERROR)
                     << "Failed to register dma-buf device memory from " << addr
                     << " to " << end << " in RDMA device " << device_name_;
+#if defined(USE_CUDA) || defined(USE_HYGON)
+                if (cuda_device && !peermem_attempted &&
+                    useCudaPeerMemoryModule(/*dmabuf_unavailable=*/true)) {
+                    LOG(INFO) << "Falling back to peer-memory MR registration "
+                                 "for RDMA device "
+                              << device_name_;
+                    return register_cuda_mr();
+                }
+#endif
                 return nullptr;
             }
             mr_set_mutex_.lock();
@@ -708,9 +717,9 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
         }
     }
 
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
     // No DMA-BUF registration was available for this buffer. Only now
-    // consider the additional PPU peer-memory provider.
+    // consider the additional peer-memory provider (e.g. alixpu_peermem).
     if (cuda_device && !peermem_attempted &&
         useCudaPeerMemoryModule(/*dmabuf_unavailable=*/true))
         return register_cuda_mr();

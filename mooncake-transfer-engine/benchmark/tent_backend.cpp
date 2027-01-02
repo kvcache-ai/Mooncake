@@ -26,7 +26,7 @@
 #include "tent/runtime/topology.h"
 #include "tent/runtime/transport_selector.h"
 
-#if defined(USE_CUDA) || defined(USE_SUNRISE)
+#if defined(USE_CUDA) || defined(USE_SUNRISE) || defined(USE_HYGON)
 #include "cuda_alike.h"
 #endif
 
@@ -152,7 +152,7 @@ static int resolveSegTypeParams(const std::string& seg_type,
             LOG(INFO) << "TENT DRAM allocation restricted to cpu:"
                       << indices.front();
         return 0;
-#if defined(USE_CUDA) || defined(USE_SUNRISE)
+#if defined(USE_CUDA) || defined(USE_SUNRISE) || defined(USE_HYGON)
     } else if (seg_type == "VRAM" || seg_type == "vram") {
         device_prefix = "cuda";
         int gpu_count = 0;
@@ -430,7 +430,7 @@ static inline int getNumaNodeFromPciDevice(const std::string& pci_bdf) {
     return numa_node;
 }
 
-#if defined(USE_CUDA) || defined(USE_SUNRISE)
+#if defined(USE_CUDA) || defined(USE_SUNRISE) || defined(USE_HYGON)
 static inline int getGpuDeviceNumaID(int gpu_id) {
     char pci_bus_id[20];
     auto err = cudaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), gpu_id);

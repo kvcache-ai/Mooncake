@@ -313,6 +313,8 @@ TEST(DiagnosticVersionTest, SnapshotIsOfflineBuildMetadata) {
     EXPECT_FALSE(snapshot.build.version.empty());
     EXPECT_FALSE(snapshot.build.commit.empty());
     EXPECT_TRUE(snapshot.build.features.at("tent"));
+    EXPECT_NE(snapshot.build.features.find("hygon"),
+              snapshot.build.features.end());
     ASSERT_EQ(snapshot.checks.size(), 1);
     EXPECT_EQ(snapshot.checks.front().outcome, CheckOutcome::kPass);
 }

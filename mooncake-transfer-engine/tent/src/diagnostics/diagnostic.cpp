@@ -528,6 +528,11 @@ DiagnosticSnapshot makeVersionSnapshot() {
 #else
         {"hip", false},
 #endif
+#ifdef TENT_FEATURE_HYGON
+        {"hygon", true},
+#else
+        {"hygon", false},
+#endif
 #ifdef TENT_FEATURE_RDMA
         {"rdma", true},
 #else

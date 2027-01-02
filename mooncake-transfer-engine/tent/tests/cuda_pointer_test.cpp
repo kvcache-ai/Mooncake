@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <vector>
 #include <map>
 #include <utility>
@@ -74,12 +75,14 @@ TEST(CudaPeerMemoryTest, DetectsPeerMemoryProvidersAndHonorsOverride) {
         EXPECT_TRUE(useCudaPeerMemoryModule(no_dmabuf, modules, "1"));
     }
     for (const auto* name :
-         {"nvidia_peermem", "nv_peer_mem", "alixpu_peermem"}) {
+         {"nvidia_peermem", "nv_peer_mem", "alixpu_peermem", "hycu"}) {
         SCOPED_TRACE(name);
         EXPECT_TRUE(std::filesystem::create_directory(modules / name));
-        // Only the NVIDIA providers take precedence over DMA-BUF.
+        // NVIDIA peer-memory modules and Hygon's hycu take precedence over
+        // DMA-BUF; alixpu_peermem is a fallback when DMA-BUF is unavailable.
+        const bool is_fallback_only = std::string(name) == "alixpu_peermem";
         EXPECT_EQ(useCudaPeerMemoryModule(false, modules, nullptr),
-                  std::string(name) != "alixpu_peermem");
+                  !is_fallback_only);
         EXPECT_TRUE(useCudaPeerMemoryModule(true, modules, nullptr));
         EXPECT_FALSE(useCudaPeerMemoryModule(true, modules, "0"));
         EXPECT_TRUE(std::filesystem::remove(modules / name));
@@ -90,6 +93,8 @@ TEST(CudaPeerMemoryTest, DetectsPeerMemoryProvidersAndHonorsOverride) {
 extern "C" {
 CUresult __wrap_cuInit(unsigned int) {
     if (std::getenv("TENT_TEST_CUDA_NO_DEVICE")) return CUDA_ERROR_NO_DEVICE;
+    if (std::getenv("TENT_TEST_CUDA_INIT_INVALID_DEVICE"))
+        return CUDA_ERROR_INVALID_DEVICE;
     return std::getenv("TENT_TEST_CUDA_INIT_ERROR") ? CUDA_ERROR_UNKNOWN
                                                     : CUDA_SUCCESS;
 }
@@ -202,9 +207,18 @@ void* __real_dlopen(const char* filename, int flags);
 void* __real_dlsym(void* handle, const char* name);
 
 void* __wrap_dlopen(const char* filename, int flags) {
-    if (filename && std::strcmp(filename, "libcuda.so.1") == 0) {
-        if (std::getenv("TENT_TEST_CUDA_NO_DRIVER")) return nullptr;
-        return &cuda_driver_handle;
+    if (filename) {
+        const std::string_view path(filename);
+        constexpr std::string_view kSoname = "libcuda.so.1";
+        const bool is_cuda_driver =
+            path == kSoname ||
+            (path.size() > kSoname.size() &&
+             path[path.size() - kSoname.size() - 1] == '/' &&
+             path.substr(path.size() - kSoname.size()) == kSoname);
+        if (is_cuda_driver) {
+            if (std::getenv("TENT_TEST_CUDA_NO_DRIVER")) return nullptr;
+            return &cuda_driver_handle;
+        }
     }
     return __real_dlopen(filename, flags);
 }
@@ -649,7 +663,11 @@ TEST(CudaPointerInitTest, FailureIsNotHostMemory) {
 
 TEST(CudaPointerInitTest, NoVisibleDevicePreservesHostOnlyOperation) {
     if (!std::getenv("TENT_TEST_CUDA_NO_DEVICE") &&
-        !std::getenv("TENT_TEST_CUDA_NO_DRIVER"))
+        !std::getenv("TENT_TEST_CUDA_NO_DRIVER")
+#ifdef USE_HYGON
+        && !std::getenv("TENT_TEST_CUDA_INIT_INVALID_DEVICE")
+#endif
+    )
         GTEST_SKIP();
     EXPECT_EQ(CUDA_ERROR_NO_DEVICE, cudaDriverInitResult());
     CudaPlatform platform(nullptr);

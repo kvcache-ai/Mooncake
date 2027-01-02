@@ -34,8 +34,20 @@ inline CUresult cudaDriverInitResult() {
     std::call_once(flag, []() {
         // A missing driver permits the same host fallback as no visible
         // devices. Preserve all errors from a loaded driver's cuInit.
-        result = isCudaDriverAvailable() ? MOONCAKE_CUDA_SYMBOL(cuInit)(0)
-                                         : CUDA_ERROR_NO_DEVICE;
+        if (!isCudaDriverAvailable()) {
+            result = CUDA_ERROR_NO_DEVICE;
+            return;
+        }
+        result = MOONCAKE_CUDA_SYMBOL(cuInit)(0);
+#ifdef USE_HYGON
+        // Hygon DTK ships libcuda.so.1 inside the container toolkit image, and
+        // its cuInit(0) returns CUDA_ERROR_INVALID_DEVICE (101) instead of
+        // CUDA_ERROR_NO_DEVICE (100) when no DCU / host hyhal driver is
+        // exposed to the container or visible via *_VISIBLE_DEVICES.
+        if (result == CUDA_ERROR_INVALID_DEVICE) {
+            result = CUDA_ERROR_NO_DEVICE;
+        }
+#endif
     });
     return result;
 }
@@ -44,15 +56,20 @@ inline bool ensureCudaDriverInit() {
     return cudaDriverInitResult() == CUDA_SUCCESS;
 }
 
-// ibv_reg_mr() on CUDA device memory requires a loaded peer-memory module
-// unless WITH_NVIDIA_PEERMEM explicitly overrides the selection.
-// alixpu_peermem is an additional provider, not a reason to skip DMA-BUF.
+// ibv_reg_mr() on CUDA-compatible device memory requires a loaded peer-memory
+// module unless WITH_NVIDIA_PEERMEM explicitly overrides the selection.
+// Hygon's hycu kernel module provides built-in peer-memory support (and on
+// DTK/mlx5 hosts, ibv_reg_dmabuf_mr returns EINVAL while an open DMA-BUF export
+// also blocks ibv_reg_mr), so treat hycu like nvidia_peermem/nv_peer_mem.
+// alixpu_peermem is an additional fallback used only when DMA-BUF is
+// unavailable.
 inline bool useCudaPeerMemoryModule(
     bool dmabuf_unavailable = false,
     const std::filesystem::path& modules = "/sys/module",
     const char* override_value = std::getenv("WITH_NVIDIA_PEERMEM")) {
     const bool loaded = std::filesystem::exists(modules / "nvidia_peermem") ||
                         std::filesystem::exists(modules / "nv_peer_mem") ||
+                        std::filesystem::exists(modules / "hycu") ||
                         (dmabuf_unavailable &&
                          std::filesystem::exists(modules / "alixpu_peermem"));
     return override_value ? ConfigHelper::parseBool(override_value, loaded)

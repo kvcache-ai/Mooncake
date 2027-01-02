@@ -15,7 +15,7 @@
 #include "tent/transport/rdma/buffers.h"
 #include "tent/transport/rdma/context.h"
 
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
 #include "tent/platform/cuda_utils.h"
 #endif
 
@@ -118,7 +118,7 @@ Status LocalBufferManager::addBufferInternal(BufferDesc& desc,
     // When CUDA peer-memory is active, try ibv_reg_mr first and only export a
     // shared dma-buf if peer-memory rejects the buffer (e.g., CUDA VMM).
     bool defer_cuda_dmabuf = false;
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
     if (useCudaPeerMemoryModule() &&
         Platform::getLoader().getMemoryType((void*)desc.addr) == MTYPE_CUDA) {
         defer_cuda_dmabuf = true;

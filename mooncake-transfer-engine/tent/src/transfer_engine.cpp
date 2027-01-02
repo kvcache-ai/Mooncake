@@ -17,7 +17,7 @@
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/topology.h"
 #include "batch_submit.h"
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
 #include <cuda_runtime_api.h>
 #endif
 #include <glog/logging.h>
@@ -170,7 +170,7 @@ Status TransferEngine::runParentBatch(
     if (!count) return Status::OK();
     const size_t ranges =
         executor ? std::min(count, executor->config().threads) : 1;
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
     int device = -1;
     if (executor && cudaGetDevice(&device) != cudaSuccess) {
         device = -1;
@@ -180,7 +180,7 @@ Status TransferEngine::runParentBatch(
     // Keep request storage alive until every accepted range has returned.
     std::vector<std::vector<Request>> storage(ranges);
     auto work = [&](Executor::Range range, Executor::ParentBatch& parent) {
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
         if (device >= 0 && cudaSetDevice(device) != cudaSuccess)
             throw std::runtime_error("Could not bind batch CUDA device");
 #endif

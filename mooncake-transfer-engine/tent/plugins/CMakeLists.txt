@@ -9,7 +9,7 @@ target_include_directories(
     $<INSTALL_INTERFACE:include>)
 target_compile_features(tent_plugin INTERFACE cxx_std_20)
 
-if(USE_CUDA)
+if(USE_CUDA OR USE_HYGON)
   add_subdirectory(cuda)
 endif()
 

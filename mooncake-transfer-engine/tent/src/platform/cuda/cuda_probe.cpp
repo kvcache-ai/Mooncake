@@ -243,6 +243,13 @@ bool cudaAbiMatches() {
     static const bool matches = [] {
         int runtime_version = 0;
         if (cudaRuntimeGetVersion(&runtime_version) == cudaSuccess &&
+#ifdef USE_HYGON
+            // Hygon DTK's libcudart forwards cudaRuntimeGetVersion() to
+            // hipRuntimeGetVersion(), which uses ROCm's 8-digit encoding
+            // (major*10000000 + minor*100000 + patch, e.g. 60326255) rather
+            // than CUDA's 5-digit CUDART_VERSION (e.g. 12060).
+            runtime_version < 100000 &&
+#endif
             runtime_version / 1000 != CUDART_VERSION / 1000) {
             LOG(ERROR) << "CUDA ABI mismatch: built against CUDART "
                        << CUDART_VERSION << ", loaded libcudart is "
