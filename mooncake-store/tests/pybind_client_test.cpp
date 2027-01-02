@@ -6560,6 +6560,45 @@ TEST_F(RealClientTest, ExternalPoolCapabilityRejectsNof) {
     EXPECT_EQ(py_client_->unregister_buffer(backing.data()), 0);
 }
 
+TEST_F(RealClientTest,
+       BatchGetIntoMultiBuffersRejectsPerKeySizeMismatchAndOverflow) {
+    StartMasterAndSetupClient();
+    ASSERT_FALSE(HasFatalFailure());
+
+    constexpr size_t kSize = 64;
+    const std::string payload(kSize, 'v');
+    const std::string key_oob = "multi_buf_oob";
+    const std::string key_short = "multi_buf_short";
+    const std::string key_overflow = "multi_buf_overflow";
+    const std::string key_ok = "multi_buf_ok";
+
+    for (const auto& k : {key_oob, key_short, key_overflow, key_ok}) {
+        std::vector<char> src(payload.begin(), payload.end());
+        ASSERT_EQ(py_client_->put_from(k, src.data(), src.size()), 0);
+    }
+
+    std::vector<char> dst(4 * kSize, '\0');
+    ASSERT_EQ(py_client_->register_buffer(dst.data(), dst.size()), 0);
+
+    const int invalid = static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
+    const auto results = py_client_->batch_get_into_multi_buffers(
+        {key_oob, key_short, key_overflow, key_ok},
+        {{dst.data(), dst.data() + kSize},
+         {dst.data() + kSize},
+         {dst.data() + 2 * kSize, dst.data() + 3 * kSize},
+         {dst.data() + 3 * kSize}},
+        {{kSize},
+         {kSize / 2, kSize / 2},
+         {std::numeric_limits<size_t>::max() - 10, kSize + 11},
+         {kSize}},
+        false);
+
+    EXPECT_EQ(py_client_->unregister_buffer(dst.data()), 0);
+    EXPECT_EQ(results, (std::vector<int>{invalid, invalid, invalid,
+                                         static_cast<int>(kSize)}));
+    EXPECT_EQ(std::string(dst.data() + 3 * kSize, kSize), payload);
+}
+
 }  // namespace testing
 
 }  // namespace mooncake
