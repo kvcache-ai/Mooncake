@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 
-from ...transfer_engine import TransferBatch, TransferBatchRange
+from ...transfer_engine import TransferBatchRange
+from ...transfer_engine.contracts import TransferRangeBatch
 from ..planner import BoundWeightFragment, LiveTransferOperation, TransferRegion
 
 
@@ -14,7 +15,7 @@ def iter_transfer_batches(
     *,
     max_batch_operations: int,
     max_region_segments: int,
-) -> Iterator[TransferBatch]:
+) -> Iterator[TransferRangeBatch]:
     """Preserve allocation boundaries while bounding physical operations."""
 
     ranges: list[TransferBatchRange] = []
@@ -86,9 +87,7 @@ def iter_transfer_batches(
                         )
                         source_offsets = []
                         target_offsets = []
-                        yield TransferBatch.from_ranges(
-                            endpoint=endpoint, ranges=tuple(ranges)
-                        )
+                        yield TransferRangeBatch(endpoint, tuple(ranges))
                         ranges = []
                         batch_operation_count = 0
                 # Carry the prefix without materializing any dimension's pool.
@@ -140,10 +139,7 @@ def iter_transfer_batches(
                         sizes,
                     )
                 )
-                yield TransferBatch.from_ranges(
-                    endpoint=endpoint,
-                    ranges=tuple(ranges),
-                )
+                yield TransferRangeBatch(endpoint, tuple(ranges))
                 ranges = []
                 batch_operation_count = 0
                 source_offsets = []
@@ -162,10 +158,7 @@ def iter_transfer_batches(
             )
 
     if ranges:
-        yield TransferBatch.from_ranges(
-            endpoint=endpoint,
-            ranges=tuple(ranges),
-        )
+        yield TransferRangeBatch(endpoint, tuple(ranges))
 
 
 def _range_from_fragments(
@@ -175,18 +168,16 @@ def _range_from_fragments(
     target_offsets: list[int],
     sizes: list[int],
 ) -> TransferBatchRange:
-    return TransferBatchRange(
-        source_base_address=source.storage_address,
-        source_capacity=source.storage_nbytes,
-        target_base_address=target.storage_address,
-        target_capacity=target.storage_nbytes,
-        source_offsets=tuple(
-            source.storage_offset_bytes + offset for offset in source_offsets
-        ),
-        target_offsets=tuple(
-            target.storage_offset_bytes + offset for offset in target_offsets
-        ),
-        sizes=tuple(sizes),
+    return TransferBatchRange.bind(
+        source.storage_address,
+        source.storage_nbytes,
+        target.storage_address,
+        target.storage_nbytes,
+        source_offsets,
+        target_offsets,
+        sizes,
+        source_origin=source.storage_offset_bytes,
+        target_origin=target.storage_offset_bytes,
     )
 
 
@@ -197,13 +188,12 @@ def _range_from_storage_offsets(
     target_offsets: Iterable[int],
     inner_bytes: int,
 ) -> TransferBatchRange:
-    source_offsets = tuple(source_offsets)
-    return TransferBatchRange(
-        source_base_address=source.storage_address,
-        source_capacity=source.storage_nbytes,
-        target_base_address=target.storage_address,
-        target_capacity=target.storage_nbytes,
-        source_offsets=source_offsets,
-        target_offsets=tuple(target_offsets),
-        sizes=(inner_bytes,) * len(source_offsets),
+    return TransferBatchRange.bind(
+        source.storage_address,
+        source.storage_nbytes,
+        target.storage_address,
+        target.storage_nbytes,
+        source_offsets,
+        target_offsets,
+        inner_bytes,
     )

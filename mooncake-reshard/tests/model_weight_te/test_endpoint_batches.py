@@ -32,6 +32,40 @@ from .helpers import (
 
 
 @pytest.mark.parametrize("direction", ["read", "write"])
+def test_scatter_binds_ranges_without_flattening(monkeypatch, direction):
+    from mooncake.reshard.transfer_engine import TransferBatch
+    from .helpers import FakeScatterTransferEngine
+
+    def reject_flatten(**kwargs):
+        pytest.fail("scatter must consume physical ranges directly")
+
+    sources = manifests(tp=1, prefix="source", address_base=0x10000)
+    targets = manifests(tp=1, prefix="target", address_base=0x30000)
+    engine = FakeScatterTransferEngine()
+    plan = plan_transfer(sources, targets)
+    monkeypatch.setattr(TransferBatch, "from_ranges", reject_flatten)
+    if direction == "read":
+        receipts = execute_reader(
+            MooncakeTransferEngineReader(engine),
+            plan,
+            sources,
+            targets,
+            source_registrations=registration_leases(sources),
+        )
+    else:
+        receipts = execute_sink(
+            MooncakeTransferEngineSink(engine),
+            plan,
+            sources,
+            targets,
+            target_registrations=registration_leases(targets),
+        )
+    assert [(r.operation_count, r.nbytes) for r in receipts] == [(1, 8)]
+    assert len(engine.scatter_calls) == 1
+    assert engine.scatter_calls[0][0] == direction
+
+
+@pytest.mark.parametrize("direction", ["read", "write"])
 def test_endpoint_receipts_count_physical_segments(direction: str) -> None:
     sources = multi_dim_te_manifests("source", 0x10000, source=True)
     targets = multi_dim_te_manifests("target", 0x40000, source=False)

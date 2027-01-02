@@ -383,6 +383,44 @@ Live TE adapters accept runtime-bound source fragments. Store-backed restore
 continues through `WeightStore.load()`, which uses the same target placement and
 binding contracts with `get_into_ranges`.
 
+### Physical range binding
+
+Live weight reads and writes and the optional byte-range API share
+`TransferBatchRange.bind`. The weight planner still binds logical fragments
+and validates their layout, generation and lease. At submission, the Reader
+or Sink verifies the pinned allocation and registration before lowering
+the selected segments. Fragment offsets include the current storage origin.
+Packed buffers and precomputed strided runs already use storage offsets.
+
+Scatter consumes these validated columns directly. Legacy batch engines
+receive absolute addresses. The weight path preserves operation order, segment
+budgets and receipt counts, even for adjacent segments.
+
+### Optional reads from registered byte ranges
+
+Adapters that already know the byte windows can submit them directly. The
+ordinary weight planner, binding and Reader APIs remain unchanged.
+
+```python
+from mooncake.reshard.transfer_engine import (
+    MooncakeTransferEngineExecutor, bind_read_ranges, execute_read_ranges,
+)
+
+executor = MooncakeTransferEngineExecutor(engine)
+# Each item is (member, source offset, length, target offset), in bytes.
+items = [("values", 0, 128, 0), ("values", 128, 64, 128)]
+bound = bind_read_ranges({"values": (remote_ptr, remote_size)}, local_ptr, local_size, items)
+receipts = execute_read_ranges(executor, [(endpoint, bound)])
+```
+
+Rebind each round using current registered addresses and capacities. The
+caller supplies non-overlapping destinations and retains both allocations
+and registrations through terminal completion, including pending drains.
+The range API checks offsets and bounds. It does not validate model layouts,
+generations or leases. Consecutive reads coalesce only when both offsets
+advance together within one member. The executor limits each batch to 1024
+operations by default and flattens addresses only for legacy engines.
+
 ## Store Snapshots
 
 `StoredResourceManifest` is the persistent resource base. The concrete
