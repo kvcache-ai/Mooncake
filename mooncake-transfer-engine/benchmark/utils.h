@@ -37,7 +37,7 @@
 
 #if defined(USE_CUDA)
 #include <cuda_runtime.h>
-#elif defined(USE_SUNRISE)
+#elif defined(USE_SUNRISE) || defined(USE_HYGON)
 #include "cuda_alike.h"
 #endif
 
@@ -304,7 +304,7 @@ static inline bool rangeContains(uint64_t offset, uint64_t bytes,
     return offset <= limit && bytes <= limit - offset;
 }
 
-#if defined(USE_CUDA) || defined(USE_SUNRISE)
+#if defined(USE_CUDA) || defined(USE_SUNRISE) || defined(USE_HYGON)
 static inline bool isCudaMemory(void* ptr) {
     cudaPointerAttributes attr;
     auto ret = cudaPointerGetAttributes(&attr, ptr);
@@ -385,7 +385,7 @@ static inline void fillData(void* addr, size_t length, uint8_t seed) {
         return;
     }
 #endif
-#if defined(USE_CUDA)
+#if defined(USE_CUDA) || defined(USE_HYGON)
     if (isCudaMemory(addr)) {
         useCudaDeviceOf(addr);
         auto err = cudaMemset(addr, seed, length);
@@ -452,7 +452,7 @@ static inline void verifyData(void* addr, size_t length, uint8_t seed) {
         return;
     }
 #endif
-#if defined(USE_CUDA)
+#if defined(USE_CUDA) || defined(USE_HYGON)
     if (isCudaMemory(addr)) {
         useCudaDeviceOf(addr);
         std::vector<uint8_t> act_data(length);

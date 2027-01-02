@@ -283,6 +283,11 @@ Status CudaPlatform::exportDmabuf(void* addr, size_t length,
     }
     CUdevice cu_dev = 0;
     CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&cu_dev, info.device));
+#ifndef USE_HYGON
+    // Hygon DTK's CUdevice_attributeTohipDeviceAttribute aborts the process
+    // on CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED (124) instead of returning an
+    // error code. Probe DMA-BUF export directly via
+    // cuMemGetHandleForAddressRange below.
     int dma_buf_supported = 0;
     if (MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
             &dma_buf_supported, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED,
@@ -291,6 +296,7 @@ Status CudaPlatform::exportDmabuf(void* addr, size_t length,
         return Status::NotImplemented(
             "CUDA device does not support DMA-BUF export" LOC_MARK);
     }
+#endif
     CUcontext primary_ctx = nullptr;
     CHECK_CU(
         MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRetain)(&primary_ctx, cu_dev));
@@ -362,9 +368,14 @@ Status CudaPlatform::exportDmabuf(void* addr, size_t length,
         }
         const char* err_str = nullptr;
         MOONCAKE_CUDA_SYMBOL(cuGetErrorString)(rc, &err_str);
-        return Status::InternalError(
+        const std::string msg =
             std::string("cuMemGetHandleForAddressRange failed: ") +
-            (err_str ? err_str : "unknown") + LOC_MARK);
+            (err_str ? err_str : "unknown") + LOC_MARK;
+        if (rc == CUDA_ERROR_NOT_SUPPORTED ||
+            rc == CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND) {
+            return Status::NotImplemented(msg);
+        }
+        return Status::InternalError(msg);
     }
     if (restore_rc != CUDA_SUCCESS) {
         if (fd >= 0) {

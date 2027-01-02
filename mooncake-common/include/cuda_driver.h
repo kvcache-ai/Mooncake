@@ -19,6 +19,8 @@
 #include <dlfcn.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 
 namespace mooncake {
 namespace cuda_driver_detail {
@@ -34,6 +36,27 @@ inline const DriverLibrary& driverLibrary() noexcept {
     static const DriverLibrary library = []() noexcept {
         DriverLibrary driver{};
         driver.handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+#ifdef USE_HYGON
+        // Standard /opt/dtk/env.sh exports /opt/dtk/lib and /opt/hyhal/lib,
+        // leaving the CUDA-compatible driver library under
+        // <DTK_ROOT>/cuda/cuda/lib64 outside LD_LIBRARY_PATH unless
+        // /opt/dtk/cuda/env.sh was also sourced.
+        auto try_open = [&](const std::string& path) {
+            if (!driver.handle && !path.empty()) {
+                driver.handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+            }
+        };
+#ifdef MOONCAKE_DTK_LIB_DIR
+        try_open(std::string(MOONCAKE_DTK_LIB_DIR) + "/libcuda.so.1");
+#endif
+        if (!driver.handle) {
+            const char* dtk_root = std::getenv("DTK_HOME");
+            if (!dtk_root || !*dtk_root) dtk_root = std::getenv("DTKROOT");
+            if (!dtk_root || !*dtk_root) dtk_root = "/opt/dtk";
+            try_open(std::string(dtk_root) + "/cuda/cuda/lib64/libcuda.so.1");
+            try_open(std::string(dtk_root) + "/cuda/cuda/lib/libcuda.so.1");
+        }
+#endif
         if (!driver.handle) {
             const char* error = dlerror();
             std::snprintf(driver.error, sizeof(driver.error), "%s",

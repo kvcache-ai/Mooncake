@@ -246,6 +246,7 @@ endif()
 # dedicated CPU-only process so its first call always exercises the null-config
 # initialization path without probing accelerator hardware.
 if(NOT USE_CUDA
+   AND NOT USE_HYGON
    AND NOT USE_HIP
    AND NOT USE_SUNRISE
    AND NOT USE_ASCEND

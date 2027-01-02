@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <cstring>
+#include <string_view>
 #include <thread>
 
 extern "C" int tent_register_device_plugin(device_plugin_t* out);
@@ -126,8 +127,15 @@ cudaError_t __wrap_cudaMemcpy(void* dst, const void* src, size_t size,
 // context tests independent of an installed NVIDIA driver, including when the
 // CUDA plugin is loaded as a separate shared library by MemoryProber.
 void* __wrap_dlopen(const char* filename, int flags) {
-    if (filename && std::strcmp(filename, "libcuda.so.1") == 0)
-        return &cuda_driver_handle;
+    if (filename) {
+        const std::string_view path(filename);
+        constexpr std::string_view kSoname = "libcuda.so.1";
+        if (path == kSoname ||
+            (path.size() > kSoname.size() &&
+             path[path.size() - kSoname.size() - 1] == '/' &&
+             path.substr(path.size() - kSoname.size()) == kSoname))
+            return &cuda_driver_handle;
+    }
     return __real_dlopen(filename, flags);
 }
 

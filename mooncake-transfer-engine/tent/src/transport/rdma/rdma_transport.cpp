@@ -43,7 +43,7 @@
 #include "tent/transport/rdma/workers.h"
 #include "tent/common/utils/string_builder.h"
 #include "tent/runtime/platform.h"
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
 #include "tent/platform/cuda_utils.h"
 #endif
 #include "tent/runtime/topology.h"
@@ -377,9 +377,9 @@ static bool isGpuDirectRdmaSupported(std::shared_ptr<Config> conf) {
             return true;
         }
     }
-#ifdef USE_CUDA
-    // Without DMA-BUF verbs, CUDA device memory needs the same peer-memory
-    // path that RdmaContext::registerMemReg uses for this buffer.
+#if defined(USE_CUDA) || defined(USE_HYGON)
+    // Without DMA-BUF verbs, CUDA-compatible device memory needs the same
+    // peer-memory path that RdmaContext::registerMemReg uses for this buffer.
     if (platform_type == "cuda")
         return useCudaPeerMemoryModule(/*dmabuf_unavailable=*/true);
 #endif

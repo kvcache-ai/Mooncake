@@ -32,6 +32,7 @@ struct cuda_plugin_ctx_t {
     // reserved
 };
 
+#undef CHECK_CUDA
 #define CHECK_CUDA(call)                                                       \
     do {                                                                       \
         auto err = call;                                                       \

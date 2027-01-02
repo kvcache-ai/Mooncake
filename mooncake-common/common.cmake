@@ -618,12 +618,46 @@ if(USE_HYGON)
     endif()
   endif()
 
+  # DTK ships a CUDA-compatible runtime under cuda/cuda-<version> (for example,
+  # cuda-11 on DTK 24 and cuda-12 with an unversioned cuda/cuda symlink on
+  # DTK 25/26). Prefer the unversioned symlink, then the newest installed
+  # version, and fall back to cuda-11 when probing an unpopulated root.
+  if(NOT DEFINED DTK_CUDA_ROOT OR DTK_CUDA_ROOT STREQUAL "")
+    if(EXISTS "${DTK_ROOT}/cuda/cuda")
+      set(DTK_CUDA_ROOT "${DTK_ROOT}/cuda/cuda")
+    else()
+      file(GLOB _dtk_cuda_roots LIST_DIRECTORIES TRUE
+           "${DTK_ROOT}/cuda/cuda-*")
+      if(_dtk_cuda_roots)
+        list(SORT _dtk_cuda_roots COMPARE NATURAL ORDER DESCENDING)
+        list(GET _dtk_cuda_roots 0 DTK_CUDA_ROOT)
+      else()
+        set(DTK_CUDA_ROOT "${DTK_ROOT}/cuda/cuda-11")
+      endif()
+    endif()
+  endif()
+
   if(NOT DEFINED DTK_INCLUDE_DIR OR DTK_INCLUDE_DIR STREQUAL "")
-    set(DTK_INCLUDE_DIR "${DTK_ROOT}/cuda/cuda-11/include")
+    set(DTK_INCLUDE_DIR "${DTK_CUDA_ROOT}/include")
   endif()
 
   if(NOT DEFINED DTK_LIB_DIR OR DTK_LIB_DIR STREQUAL "")
-    set(DTK_LIB_DIR "${DTK_ROOT}/cuda/cuda-11/lib64")
+    if(EXISTS "${DTK_CUDA_ROOT}/lib64")
+      set(DTK_LIB_DIR "${DTK_CUDA_ROOT}/lib64")
+    elseif(EXISTS "${DTK_CUDA_ROOT}/lib")
+      set(DTK_LIB_DIR "${DTK_CUDA_ROOT}/lib")
+    else()
+      set(DTK_LIB_DIR "${DTK_CUDA_ROOT}/lib64")
+    endif()
+  endif()
+
+  find_library(
+    DTK_CUDART_LIBRARY
+    NAMES cudart
+    PATHS "${DTK_LIB_DIR}"
+    NO_DEFAULT_PATH)
+  if(NOT DTK_CUDART_LIBRARY)
+    set(DTK_CUDART_LIBRARY cudart)
   endif()
 
   add_compile_definitions(USE_HYGON)

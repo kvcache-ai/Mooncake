@@ -1,6 +1,12 @@
 # The fault-injection tests use linker wrapping.
-if(NOT USE_CUDA OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if((NOT USE_CUDA AND NOT USE_HYGON) OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
   return()
+endif()
+
+if(USE_CUDA)
+  set(_tent_cuda_pointer_rt CUDA::cudart)
+else()
+  set(_tent_cuda_pointer_rt ${DTK_CUDART_LIBRARY})
 endif()
 
 # Substitute a platform that resolves unknown host pointers by location.
@@ -48,8 +54,9 @@ endforeach()
 
 add_library(cuda_pointer_test_plugin SHARED
             ${CMAKE_CURRENT_LIST_DIR}/../plugins/cuda/cuda_plugin.cpp)
-target_link_libraries(cuda_pointer_test_plugin PRIVATE tent_common CUDA::cudart
-                                                       ${CMAKE_DL_LIBS})
+target_link_libraries(
+  cuda_pointer_test_plugin PRIVATE tent_common ${_tent_cuda_pointer_rt}
+                                   ${CMAKE_DL_LIBS})
 target_link_options(cuda_pointer_test_plugin PRIVATE
                     ${cuda_pointer_wrap_options})
 set_target_properties(
@@ -104,6 +111,15 @@ add_test(
     $<TARGET_FILE:tent_cuda_pointer_test>
     --gtest_filter=CudaPointerInitTest.NoVisibleDevicePreservesHostOnlyOperation
 )
+if(USE_HYGON)
+  add_test(
+    NAME tent_cuda_pointer_hygon_no_device_test
+    COMMAND
+      ${CMAKE_COMMAND} -E env TENT_TEST_CUDA_INIT_INVALID_DEVICE=1
+      $<TARGET_FILE:tent_cuda_pointer_test>
+      --gtest_filter=CudaPointerInitTest.NoVisibleDevicePreservesHostOnlyOperation
+  )
+endif()
 
 add_executable(
   tent_cuda_pointer_gpu_test

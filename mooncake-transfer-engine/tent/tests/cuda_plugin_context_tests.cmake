@@ -1,5 +1,11 @@
-if(NOT USE_CUDA OR NOT UNIX)
+if((NOT USE_CUDA AND NOT USE_HYGON) OR NOT UNIX)
   return()
+endif()
+
+if(USE_CUDA)
+  set(_tent_cuda_plugin_ctx_rt CUDA::cudart)
+else()
+  set(_tent_cuda_plugin_ctx_rt ${DTK_CUDART_LIBRARY})
 endif()
 
 set(cuda_plugin_context_source
@@ -10,7 +16,8 @@ foreach(symbol dlopen dlsym cudaGetDevice cudaSetDevice cudaMemcpy)
 endforeach()
 
 add_library(cuda_plugin_context_mock SHARED ${cuda_plugin_context_source})
-target_link_libraries(cuda_plugin_context_mock PRIVATE tent_common CUDA::cudart)
+target_link_libraries(cuda_plugin_context_mock
+                      PRIVATE tent_common ${_tent_cuda_plugin_ctx_rt})
 target_link_options(cuda_plugin_context_mock PRIVATE
                     ${cuda_plugin_context_wrap_options})
 set_target_properties(
@@ -24,8 +31,9 @@ add_executable(
   ${cuda_plugin_context_source}
   ${CMAKE_CURRENT_LIST_DIR}/../src/runtime/memory_prober.cpp)
 target_link_libraries(
-  tent_cuda_plugin_context_test PRIVATE tent_common gtest gtest_main
-                                        CUDA::cudart numa ${CMAKE_DL_LIBS})
+  tent_cuda_plugin_context_test
+  PRIVATE tent_common gtest gtest_main ${_tent_cuda_plugin_ctx_rt} numa
+          ${CMAKE_DL_LIBS})
 target_link_options(tent_cuda_plugin_context_test PRIVATE
                     ${cuda_plugin_context_wrap_options})
 target_compile_definitions(
@@ -43,7 +51,8 @@ add_executable(
   tent_cuda_plugin_context_gpu_test
   ${CMAKE_CURRENT_LIST_DIR}/cuda_plugin_context_test.cpp
   ${cuda_plugin_context_source})
-target_link_libraries(tent_cuda_plugin_context_gpu_test
-                      PRIVATE tent_common gtest gtest_main CUDA::cudart)
+target_link_libraries(
+  tent_cuda_plugin_context_gpu_test
+  PRIVATE tent_common gtest gtest_main ${_tent_cuda_plugin_ctx_rt})
 add_test(NAME tent_cuda_plugin_context_gpu_test
          COMMAND tent_cuda_plugin_context_gpu_test)

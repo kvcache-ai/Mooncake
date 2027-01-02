@@ -21,7 +21,7 @@
 #include <vector>
 #include <unistd.h>
 
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
 #include "tent/platform/cuda.h"
 #elif defined(USE_HIP)
 #include "tent/platform/rocm.h"
@@ -81,7 +81,7 @@ Platform& Platform::getLoader(std::shared_ptr<Config> conf) {
     static std::once_flag flag;
     std::call_once(flag, [conf = std::move(conf)]() {
         const auto init_conf = conf ? conf : std::make_shared<Config>();
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
         g_instance = std::make_shared<CudaPlatform>(init_conf);
 #elif defined(USE_HIP)
         g_instance = std::make_shared<RocmPlatform>(init_conf);

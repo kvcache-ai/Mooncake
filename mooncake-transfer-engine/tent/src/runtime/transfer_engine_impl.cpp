@@ -52,7 +52,7 @@
 #include "tent/transport/mlu/mlu_transport.h"
 #endif
 
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
 #include "tent/platform/cuda.h"
 #include "tent/platform/cuda_utils.h"
 #endif
@@ -1478,7 +1478,7 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
         desc.length = size_list[i];
 
         auto& platform = Platform::getLoader();
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
         // Warm-up can register memory temporarily, so validate it first.
         auto* cuda = dynamic_cast<CudaPlatform*>(&platform);
         CudaPointerInfo pointer_info;
@@ -1500,7 +1500,7 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
 
         // NUMA probe: skip prefault if warm-up already pinned pages
         std::vector<RangeLocation> entries;
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_HYGON)
         if (cuda) {
             entries = cuda->getLocation(addr_list[i], size_list[i],
                                         pages_pinned, pointer_info);

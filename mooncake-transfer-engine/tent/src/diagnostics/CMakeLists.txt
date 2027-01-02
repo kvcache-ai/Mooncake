@@ -17,6 +17,7 @@ foreach(
   feature
   CUDA
   HIP
+  HYGON
   ASCEND
   ASCEND_DIRECT
   RDMA
