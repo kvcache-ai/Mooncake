@@ -3,6 +3,7 @@ mod route_store;
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -55,16 +56,227 @@ impl EtcdMetadataConfig {
 }
 
 // Keep lease updates successful when another runtime owns the stable index.
-fn delete_stable_runtime_if_owned(stable_key: String, runtime_key: String) -> TxnOp {
-    TxnOp::txn(
-        Txn::new()
-            .when([Compare::value(
-                stable_key.clone(),
-                CompareOp::Equal,
-                runtime_key,
-            )])
-            .and_then([TxnOp::delete(stable_key, None)]),
-    )
+fn delete_stable_runtime_if_owned(stable_key: String, runtime_key: String) -> EtcdTxnOp {
+    EtcdTxnOp::Txn {
+        when: vec![EtcdCompare::ValueEqual(
+            stable_key.clone(),
+            runtime_key.into_bytes(),
+        )],
+        and_then: vec![EtcdTxnOp::Delete(stable_key)],
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StableRuntimeAction {
+    Put,
+    DeleteIfOwned,
+    Preserve,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StableEpochs {
+    present_max: u64,
+    live_max: u64,
+}
+
+fn is_live_lease(lease: &ClientLease, now: u64) -> bool {
+    lease.expires_at_ms >= now
+}
+
+fn is_readable_lease(lease: &ClientLease, now: u64) -> bool {
+    lease.state.serves_reads() && is_live_lease(lease, now)
+}
+
+/// Decide how a lease write or state transition should update `stable_key`.
+///
+/// Non-`Active` leases only delete `stable_key` if they currently own it.
+/// `Active` leases retain ownership if already indexed, or claim `stable_key`
+/// only when neither the current owner nor any other live epoch for the same
+/// `stable_id` has a strictly higher epoch.
+fn decide_stable_runtime_action(
+    candidate: &ClientRuntimeId,
+    candidate_state: ClientLifecycleState,
+    current_owner: Option<&ClientRuntimeId>,
+    current_owner_live: bool,
+    live_max_epoch: u64,
+) -> StableRuntimeAction {
+    if candidate_state != ClientLifecycleState::Active {
+        return if current_owner == Some(candidate) {
+            StableRuntimeAction::DeleteIfOwned
+        } else {
+            StableRuntimeAction::Preserve
+        };
+    }
+
+    if current_owner == Some(candidate) {
+        return StableRuntimeAction::Put;
+    }
+
+    if current_owner.is_some_and(|owner| {
+        owner.stable_id == candidate.stable_id
+            && owner.epoch > candidate.epoch
+            && current_owner_live
+    }) {
+        return StableRuntimeAction::Preserve;
+    }
+
+    if live_max_epoch > candidate.epoch.0 {
+        return StableRuntimeAction::Preserve;
+    }
+
+    StableRuntimeAction::Put
+}
+
+fn push_stable_runtime_action(
+    ops: &mut Vec<EtcdTxnOp>,
+    action: StableRuntimeAction,
+    stable_key: &str,
+    runtime_key: &str,
+) {
+    match action {
+        StableRuntimeAction::Put => {
+            ops.push(EtcdTxnOp::Put(
+                stable_key.to_string(),
+                runtime_key.as_bytes().to_vec(),
+            ));
+        }
+        StableRuntimeAction::DeleteIfOwned => {
+            ops.push(delete_stable_runtime_if_owned(
+                stable_key.to_string(),
+                runtime_key.to_string(),
+            ));
+        }
+        StableRuntimeAction::Preserve => {}
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EtcdKvEntry {
+    key: String,
+    value: Vec<u8>,
+    mod_revision: i64,
+}
+
+#[derive(Clone, Debug)]
+struct EtcdGetResponse {
+    kvs: Vec<EtcdKvEntry>,
+}
+
+impl EtcdGetResponse {
+    fn kvs(&self) -> &[EtcdKvEntry] {
+        &self.kvs
+    }
+}
+
+#[derive(Clone, Debug)]
+enum EtcdCompare {
+    ModRevisionEqual(String, i64),
+    ValueEqual(String, Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
+enum EtcdTxnOp {
+    Put(String, Vec<u8>),
+    Delete(String),
+    Txn {
+        when: Vec<EtcdCompare>,
+        and_then: Vec<EtcdTxnOp>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct EtcdTxn {
+    when: Vec<EtcdCompare>,
+    and_then: Vec<EtcdTxnOp>,
+}
+
+impl EtcdTxn {
+    fn new() -> Self {
+        Self {
+            when: Vec::new(),
+            and_then: Vec::new(),
+        }
+    }
+
+    fn when(mut self, compares: impl IntoIterator<Item = EtcdCompare>) -> Self {
+        self.when.extend(compares);
+        self
+    }
+
+    fn and_then(mut self, ops: impl IntoIterator<Item = EtcdTxnOp>) -> Self {
+        self.and_then.extend(ops);
+        self
+    }
+
+    fn into_etcd_txn(self) -> Txn {
+        let when: Vec<Compare> = self.when.into_iter().map(into_etcd_compare).collect();
+        let and_then: Vec<TxnOp> = self.and_then.into_iter().map(into_etcd_txn_op).collect();
+        Txn::new().when(when).and_then(and_then)
+    }
+}
+
+fn into_etcd_compare(compare: EtcdCompare) -> Compare {
+    match compare {
+        EtcdCompare::ModRevisionEqual(key, revision) => {
+            Compare::mod_revision(key, CompareOp::Equal, revision)
+        }
+        EtcdCompare::ValueEqual(key, value) => Compare::value(key, CompareOp::Equal, value),
+    }
+}
+
+fn into_etcd_txn_op(op: EtcdTxnOp) -> TxnOp {
+    match op {
+        EtcdTxnOp::Put(key, value) => TxnOp::put(key, value, None),
+        EtcdTxnOp::Delete(key) => TxnOp::delete(key, None),
+        EtcdTxnOp::Txn { when, and_then } => {
+            TxnOp::txn(EtcdTxn::new().when(when).and_then(and_then).into_etcd_txn())
+        }
+    }
+}
+
+trait EtcdKv: Send {
+    fn get(
+        &mut self,
+        key: String,
+        with_prefix: bool,
+    ) -> impl Future<Output = Result<EtcdGetResponse>> + Send;
+
+    fn delete(&mut self, key: String) -> impl Future<Output = Result<()>> + Send;
+
+    fn txn(&mut self, txn: EtcdTxn) -> impl Future<Output = Result<bool>> + Send;
+}
+
+impl EtcdKv for Client {
+    async fn get(&mut self, key: String, with_prefix: bool) -> Result<EtcdGetResponse> {
+        let options = with_prefix.then(|| GetOptions::new().with_prefix());
+        let response = Client::get(self, key, options)
+            .await
+            .map_err(etcd_error("etcd get"))?;
+        let kvs = response
+            .kvs()
+            .iter()
+            .map(|kv| EtcdKvEntry {
+                key: kv.key_str().unwrap_or_default().to_string(),
+                value: kv.value().to_vec(),
+                mod_revision: kv.mod_revision(),
+            })
+            .collect();
+        Ok(EtcdGetResponse { kvs })
+    }
+
+    async fn delete(&mut self, key: String) -> Result<()> {
+        Client::delete(self, key, None)
+            .await
+            .map_err(etcd_error("etcd delete"))?;
+        Ok(())
+    }
+
+    async fn txn(&mut self, txn: EtcdTxn) -> Result<bool> {
+        let response = Client::txn(self, txn.into_etcd_txn())
+            .await
+            .map_err(etcd_error("etcd txn"))?;
+        Ok(response.succeeded())
+    }
 }
 
 const EVICTION_FRONTIER_LIMIT: usize = 16;
@@ -165,70 +377,438 @@ impl EtcdMetadataBackend {
             .map_err(etcd_error("etcd connect"))
     }
 
-    async fn collect_live_epochs(
+    async fn collect_stable_epochs(
         &self,
-        client: &mut Client,
+        client: &mut impl EtcdKv,
         stable_id: &ClientStableId,
-    ) -> Result<Vec<u64>> {
+    ) -> Result<StableEpochs> {
         let marker_prefix = self
             .config
             .keyspace
             .client_by_stable_marker_prefix(stable_id);
         let lease_prefix = self.config.keyspace.client_prefix_for_stable(stable_id);
-        let response = client
-            .get(marker_prefix, Some(GetOptions::new().with_prefix()))
-            .await
-            .map_err(etcd_error("etcd scan client by-stable markers"))?;
-        let mut live_epochs = Vec::with_capacity(response.kvs().len());
+        let response = client.get(marker_prefix, true).await?;
+        let now = now_ms();
+        let mut present_max = 0u64;
+        let mut live_max = 0u64;
         for kv in response.kvs() {
-            let Some(epoch) = std::str::from_utf8(kv.key())
-                .ok()
-                .and_then(|key| key.rsplit('/').next())
+            let Some(epoch) = kv
+                .key
+                .rsplit('/')
+                .next()
                 .and_then(|value| value.parse::<u64>().ok())
             else {
                 continue;
             };
             let lease_key = format!("{lease_prefix}{epoch}");
-            let existing = client
-                .get(lease_key.clone(), None)
-                .await
-                .map_err(etcd_error("etcd get client lease while scanning markers"))?;
-            if existing.kvs().is_empty() {
-                client
-                    .delete(kv.key(), None)
-                    .await
-                    .map_err(etcd_error("etcd delete stale by-stable marker"))?;
+            let existing = client.get(lease_key, false).await?;
+            let Some(lease_kv) = existing.kvs().first() else {
+                client.delete(kv.key.clone()).await?;
                 continue;
+            };
+            present_max = present_max.max(epoch);
+            if let Ok(lease) = serde_json::from_slice::<ClientLease>(&lease_kv.value) {
+                if is_live_lease(&lease, now) {
+                    live_max = live_max.max(epoch);
+                }
             }
-            live_epochs.push(epoch);
         }
-        Ok(live_epochs)
+        Ok(StableEpochs {
+            present_max,
+            live_max,
+        })
+    }
+
+    async fn read_stable_runtime_owner(
+        &self,
+        client: &mut impl EtcdKv,
+        stable_id: &ClientStableId,
+    ) -> Result<(Option<ClientRuntimeId>, i64)> {
+        let stable_key = self.config.keyspace.stable_runtime(stable_id);
+        let response = client.get(stable_key, false).await?;
+        let Some(kv) = response.kvs().first() else {
+            return Ok((None, 0));
+        };
+        let runtime_key = std::str::from_utf8(&kv.value).map_err(|error| {
+            StoreError::Metadata(format!("invalid stable runtime index: {error}"))
+        })?;
+        let runtime = ClientRuntimeId::from_storage_key(runtime_key).ok_or_else(|| {
+            StoreError::Metadata(format!(
+                "invalid runtime storage key in stable runtime index: {runtime_key}"
+            ))
+        })?;
+        Ok((Some(runtime), kv.mod_revision))
+    }
+
+    async fn plan_stable_runtime_action(
+        &self,
+        client: &mut impl EtcdKv,
+        runtime: &ClientRuntimeId,
+        state: ClientLifecycleState,
+        known_live_max: Option<u64>,
+    ) -> Result<(StableRuntimeAction, i64)> {
+        let (current_owner, stable_mod_rev) = self
+            .read_stable_runtime_owner(client, &runtime.stable_id)
+            .await?;
+        if state != ClientLifecycleState::Active {
+            let action =
+                decide_stable_runtime_action(runtime, state, current_owner.as_ref(), false, 0);
+            return Ok((action, stable_mod_rev));
+        }
+        if current_owner.as_ref() == Some(runtime) {
+            return Ok((StableRuntimeAction::Put, stable_mod_rev));
+        }
+
+        let now = now_ms();
+        let current_owner_live = if let Some(owner) = current_owner.as_ref() {
+            if owner.stable_id == runtime.stable_id && owner.epoch > runtime.epoch {
+                let owner_lease_key = self.config.keyspace.client(owner);
+                let owner_response = client.get(owner_lease_key, false).await?;
+                owner_response
+                    .kvs()
+                    .first()
+                    .and_then(|kv| serde_json::from_slice::<ClientLease>(&kv.value).ok())
+                    .is_some_and(|lease| is_live_lease(&lease, now))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let live_max_epoch = match known_live_max {
+            Some(value) => value,
+            None => {
+                self.collect_stable_epochs(client, &runtime.stable_id)
+                    .await?
+                    .live_max
+            }
+        };
+        let action = decide_stable_runtime_action(
+            runtime,
+            state,
+            current_owner.as_ref(),
+            current_owner_live,
+            live_max_epoch,
+        );
+        Ok((action, stable_mod_rev))
     }
 
     async fn current_expiry_entry_key(
         &self,
-        client: &mut Client,
+        client: &mut impl EtcdKv,
         runtime: &ClientRuntimeId,
     ) -> Result<(Option<String>, i64)> {
         let state_key = self.config.keyspace.client_lease_expiry_runtime(runtime);
-        let response = client
-            .get(state_key, None)
-            .await
-            .map_err(etcd_error("etcd get client lease expiry runtime state"))?;
+        let response = client.get(state_key, false).await?;
         let current = response
             .kvs()
             .first()
-            .map(|kv| std::str::from_utf8(kv.value()).map(|value| value.to_string()))
-            .transpose()
-            .map_err(etcd_utf8_error(
-                "etcd decode client lease expiry runtime state",
-            ))?;
+            .map(|kv| {
+                std::str::from_utf8(&kv.value)
+                    .map(|value| value.to_string())
+                    .map_err(etcd_utf8_error(
+                        "etcd decode client lease expiry runtime state",
+                    ))
+            })
+            .transpose()?;
         let mod_revision = response
             .kvs()
             .first()
-            .map(|kv| kv.mod_revision())
+            .map(|kv| kv.mod_revision)
             .unwrap_or(0);
         Ok((current, mod_revision))
+    }
+
+    async fn upsert_client_lease_with_kv(
+        &self,
+        client: &mut impl EtcdKv,
+        lease: &ClientLease,
+    ) -> Result<()> {
+        let stable_id = lease.runtime.stable_id.clone();
+        let new_epoch = lease.runtime.epoch.0;
+        let lease_key = self.config.keyspace.client(&lease.runtime);
+        let marker_key = self
+            .config
+            .keyspace
+            .client_by_stable_marker(&stable_id, new_epoch);
+        let hwm_key = self.config.keyspace.client_epoch_hwm(&stable_id);
+        let stable_key = self.config.keyspace.stable_runtime(&stable_id);
+        let expiry_state_key = self
+            .config
+            .keyspace
+            .client_lease_expiry_runtime(&lease.runtime);
+        let expiry_entry_key = self
+            .config
+            .keyspace
+            .client_lease_expiry_time(lease.expires_at_ms, &lease.runtime);
+        let payload = serde_json::to_string(lease).map_err(json_error)?;
+        let runtime_key = lease.runtime.storage_key();
+        loop {
+            let now = now_ms();
+            let existing = client.get(lease_key.clone(), false).await?;
+            let existing_kv = existing.kvs().first();
+            let is_live_refresh = existing_kv.is_some_and(|kv| {
+                serde_json::from_slice::<ClientLease>(&kv.value)
+                    .is_ok_and(|existing_lease| is_live_lease(&existing_lease, now))
+            });
+            if is_live_refresh {
+                let lease_mod_rev = existing_kv.map(|kv| kv.mod_revision).unwrap_or(0);
+                let (stable_action, stable_mod_rev) = self
+                    .plan_stable_runtime_action(client, &lease.runtime, lease.state, None)
+                    .await?;
+                let (current_expiry_entry, expiry_mod_rev) = self
+                    .current_expiry_entry_key(client, &lease.runtime)
+                    .await?;
+                let mut ops = vec![
+                    EtcdTxnOp::Put(lease_key.clone(), payload.as_bytes().to_vec()),
+                    EtcdTxnOp::Put(
+                        expiry_state_key.clone(),
+                        expiry_entry_key.as_bytes().to_vec(),
+                    ),
+                    EtcdTxnOp::Put(expiry_entry_key.clone(), lease_key.as_bytes().to_vec()),
+                ];
+                push_stable_runtime_action(&mut ops, stable_action, &stable_key, &runtime_key);
+                if let Some(current_expiry_entry) =
+                    current_expiry_entry.filter(|value| value != &expiry_entry_key)
+                {
+                    ops.push(EtcdTxnOp::Delete(current_expiry_entry));
+                }
+                let txn = EtcdTxn::new()
+                    .when(vec![
+                        EtcdCompare::ModRevisionEqual(lease_key.clone(), lease_mod_rev),
+                        EtcdCompare::ModRevisionEqual(expiry_state_key.clone(), expiry_mod_rev),
+                        EtcdCompare::ModRevisionEqual(stable_key.clone(), stable_mod_rev),
+                    ])
+                    .and_then(ops);
+                if client.txn(txn).await? {
+                    return Ok(());
+                }
+                continue;
+            }
+
+            let epochs = self.collect_stable_epochs(client, &stable_id).await?;
+            let hwm_response = client.get(hwm_key.clone(), false).await?;
+            let (hwm_value, hwm_mod_rev) = hwm_response
+                .kvs()
+                .first()
+                .and_then(|kv| {
+                    let value = std::str::from_utf8(&kv.value).ok()?;
+                    let parsed = value.parse::<u64>().ok()?;
+                    Some((parsed, kv.mod_revision))
+                })
+                .unwrap_or((0, 0));
+            let (current_expiry_entry, expiry_mod_rev) = self
+                .current_expiry_entry_key(client, &lease.runtime)
+                .await?;
+
+            let floor = epochs.present_max.max(hwm_value);
+            let allow_same_epoch_reclaim = new_epoch == hwm_value && new_epoch > epochs.present_max;
+            if new_epoch <= floor && !allow_same_epoch_reclaim {
+                return Err(StoreError::StaleEpoch(format!(
+                    "lease rejected: proposed epoch {new_epoch} <= floor {floor} for stable_id {}",
+                    stable_id.0
+                )));
+            }
+
+            let (stable_action, stable_mod_rev) = self
+                .plan_stable_runtime_action(
+                    client,
+                    &lease.runtime,
+                    lease.state,
+                    Some(epochs.live_max),
+                )
+                .await?;
+            let expected_lease_mod_rev = existing_kv.map(|kv| kv.mod_revision).unwrap_or(0);
+
+            let txn = EtcdTxn::new()
+                .when(vec![
+                    EtcdCompare::ModRevisionEqual(lease_key.clone(), expected_lease_mod_rev),
+                    EtcdCompare::ModRevisionEqual(marker_key.clone(), 0),
+                    EtcdCompare::ModRevisionEqual(hwm_key.clone(), hwm_mod_rev),
+                    EtcdCompare::ModRevisionEqual(expiry_state_key.clone(), expiry_mod_rev),
+                    EtcdCompare::ModRevisionEqual(stable_key.clone(), stable_mod_rev),
+                ])
+                .and_then({
+                    let mut ops = vec![
+                        EtcdTxnOp::Put(lease_key.clone(), payload.as_bytes().to_vec()),
+                        EtcdTxnOp::Put(marker_key.clone(), Vec::new()),
+                        EtcdTxnOp::Put(
+                            hwm_key.clone(),
+                            hwm_value.max(new_epoch).to_string().into_bytes(),
+                        ),
+                        EtcdTxnOp::Put(
+                            expiry_state_key.clone(),
+                            expiry_entry_key.as_bytes().to_vec(),
+                        ),
+                        EtcdTxnOp::Put(expiry_entry_key.clone(), lease_key.as_bytes().to_vec()),
+                    ];
+                    push_stable_runtime_action(&mut ops, stable_action, &stable_key, &runtime_key);
+                    if let Some(current_expiry_entry) =
+                        current_expiry_entry.filter(|value| value != &expiry_entry_key)
+                    {
+                        ops.push(EtcdTxnOp::Delete(current_expiry_entry));
+                    }
+                    ops
+                });
+            if client.txn(txn).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn allocate_client_lease_with_kv(
+        &self,
+        client: &mut impl EtcdKv,
+        template: &ClientLease,
+    ) -> Result<ClientRuntimeId> {
+        let stable_id = template.runtime.stable_id.clone();
+        let hwm_key = self.config.keyspace.client_epoch_hwm(&stable_id);
+        let lease_key_prefix = self.config.keyspace.client_prefix_for_stable(&stable_id);
+        let stable_key = self.config.keyspace.stable_runtime(&stable_id);
+        loop {
+            let epochs = self.collect_stable_epochs(client, &stable_id).await?;
+
+            let hwm_response = client.get(hwm_key.clone(), false).await?;
+            let (hwm_value, hwm_mod_rev) = hwm_response
+                .kvs()
+                .first()
+                .and_then(|kv| {
+                    let value = std::str::from_utf8(&kv.value).ok()?;
+                    let parsed = value.parse::<u64>().ok()?;
+                    Some((parsed, kv.mod_revision))
+                })
+                .unwrap_or((0, 0));
+
+            let floor = epochs.present_max.max(hwm_value);
+            let new_epoch = floor.checked_add(1).ok_or_else(|| {
+                StoreError::InvalidState(format!(
+                    "client epoch overflow for stable_id {}",
+                    stable_id.0
+                ))
+            })?;
+            let lease_key = format!("{lease_key_prefix}{new_epoch}");
+            let marker_key = self
+                .config
+                .keyspace
+                .client_by_stable_marker(&stable_id, new_epoch);
+            let runtime = ClientRuntimeId {
+                stable_id: stable_id.clone(),
+                epoch: ClientEpoch(new_epoch),
+            };
+            let expiry_state_key = self.config.keyspace.client_lease_expiry_runtime(&runtime);
+            let expiry_entry_key = self
+                .config
+                .keyspace
+                .client_lease_expiry_time(template.expires_at_ms, &runtime);
+
+            let mut lease = template.clone();
+            lease.runtime = runtime.clone();
+            let payload = serde_json::to_string(&lease).map_err(json_error)?;
+            let (current_expiry_entry, expiry_mod_rev) =
+                self.current_expiry_entry_key(client, &runtime).await?;
+            let (stable_action, stable_mod_rev) = self
+                .plan_stable_runtime_action(
+                    client,
+                    &lease.runtime,
+                    lease.state,
+                    Some(epochs.live_max),
+                )
+                .await?;
+
+            let txn = EtcdTxn::new()
+                .when(vec![
+                    EtcdCompare::ModRevisionEqual(lease_key.clone(), 0),
+                    EtcdCompare::ModRevisionEqual(marker_key.clone(), 0),
+                    EtcdCompare::ModRevisionEqual(hwm_key.clone(), hwm_mod_rev),
+                    EtcdCompare::ModRevisionEqual(expiry_state_key.clone(), expiry_mod_rev),
+                    EtcdCompare::ModRevisionEqual(stable_key.clone(), stable_mod_rev),
+                ])
+                .and_then({
+                    let mut ops = vec![
+                        EtcdTxnOp::Put(lease_key.clone(), payload.into_bytes()),
+                        EtcdTxnOp::Put(marker_key, Vec::new()),
+                        EtcdTxnOp::Put(hwm_key.clone(), new_epoch.to_string().into_bytes()),
+                        EtcdTxnOp::Put(
+                            expiry_state_key.clone(),
+                            expiry_entry_key.as_bytes().to_vec(),
+                        ),
+                        EtcdTxnOp::Put(expiry_entry_key.clone(), lease_key.as_bytes().to_vec()),
+                    ];
+                    push_stable_runtime_action(
+                        &mut ops,
+                        stable_action,
+                        &stable_key,
+                        &lease.runtime.storage_key(),
+                    );
+                    if let Some(current_expiry_entry) =
+                        current_expiry_entry.filter(|value| value != &expiry_entry_key)
+                    {
+                        ops.push(EtcdTxnOp::Delete(current_expiry_entry));
+                    }
+                    ops
+                });
+            if client.txn(txn).await? {
+                return Ok(runtime);
+            }
+        }
+    }
+
+    async fn update_client_state_with_kv(
+        &self,
+        client: &mut impl EtcdKv,
+        runtime: &ClientRuntimeId,
+        next: ClientLifecycleState,
+    ) -> Result<()> {
+        let key = self.config.keyspace.client(runtime);
+        let stable_key = self.config.keyspace.stable_runtime(&runtime.stable_id);
+        loop {
+            let response = client.get(key.clone(), false).await?;
+            let kv = response
+                .kvs()
+                .first()
+                .ok_or_else(|| StoreError::NotFound(key.clone()))?;
+            let mut lease: ClientLease = serde_json::from_slice(&kv.value).map_err(json_error)?;
+            lease.state = next;
+            let payload = serde_json::to_string(&lease).map_err(json_error)?;
+            let (stable_action, stable_mod_rev) = self
+                .plan_stable_runtime_action(client, runtime, next, None)
+                .await?;
+            let mut ops = vec![EtcdTxnOp::Put(key.clone(), payload.into_bytes())];
+            push_stable_runtime_action(
+                &mut ops,
+                stable_action,
+                &stable_key,
+                &runtime.storage_key(),
+            );
+            let txn = EtcdTxn::new()
+                .when([
+                    EtcdCompare::ModRevisionEqual(key.clone(), kv.mod_revision),
+                    EtcdCompare::ModRevisionEqual(stable_key.clone(), stable_mod_rev),
+                ])
+                .and_then(ops);
+            if client.txn(txn).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn get_live_runtime_by_stable_id_with_kv(
+        &self,
+        client: &mut impl EtcdKv,
+        stable_id: &ClientStableId,
+    ) -> Result<Option<ClientLease>> {
+        let (Some(runtime), _) = self.read_stable_runtime_owner(client, stable_id).await? else {
+            return Ok(None);
+        };
+        let lease_key = self.config.keyspace.client(&runtime);
+        let response = client.get(lease_key, false).await?;
+        let lease = response
+            .kvs()
+            .first()
+            .map(|kv| serde_json::from_slice::<ClientLease>(&kv.value).map_err(json_error))
+            .transpose()?;
+        Ok(lease.filter(|lease| is_readable_lease(lease, now_ms())))
     }
 
     async fn delete_current_expiry_entry(
@@ -568,261 +1148,17 @@ impl MetadataBackend for EtcdMetadataBackend {
     }
 
     fn upsert_client_lease(&self, lease: &ClientLease) -> Result<()> {
-        let stable_id = lease.runtime.stable_id.clone();
-        let new_epoch = lease.runtime.epoch.0;
-        let lease_key = self.config.keyspace.client(&lease.runtime);
-        let marker_key = self
-            .config
-            .keyspace
-            .client_by_stable_marker(&stable_id, new_epoch);
-        let hwm_key = self.config.keyspace.client_epoch_hwm(&stable_id);
-        let stable_key = self.config.keyspace.stable_runtime(&stable_id);
-        let expiry_state_key = self
-            .config
-            .keyspace
-            .client_lease_expiry_runtime(&lease.runtime);
-        let expiry_entry_key = self
-            .config
-            .keyspace
-            .client_lease_expiry_time(lease.expires_at_ms, &lease.runtime);
-        let payload = serde_json::to_string(lease).map_err(json_error)?;
-        let runtime_key = lease.runtime.storage_key();
         self.block_on(async {
             let mut client = self.client().await?;
-            loop {
-                let existing = client
-                    .get(lease_key.clone(), None)
-                    .await
-                    .map_err(etcd_error("etcd get client lease"))?;
-                if !existing.kvs().is_empty() {
-                    let lease_mod_rev = existing
-                        .kvs()
-                        .first()
-                        .map(|kv| kv.mod_revision())
-                        .unwrap_or(0);
-                    let (current_expiry_entry, expiry_mod_rev) =
-                        self.current_expiry_entry_key(&mut client, &lease.runtime).await?;
-                    let mut ops = vec![
-                        TxnOp::put(lease_key.clone(), payload.clone(), None),
-                        TxnOp::put(expiry_state_key.clone(), expiry_entry_key.clone(), None),
-                        TxnOp::put(expiry_entry_key.clone(), lease_key.clone(), None),
-                    ];
-                    if lease.state == ClientLifecycleState::Active {
-                        ops.push(TxnOp::put(stable_key.clone(), runtime_key.clone(), None));
-                    } else {
-                        ops.push(delete_stable_runtime_if_owned(
-                            stable_key.clone(),
-                            runtime_key.clone(),
-                        ));
-                    }
-                    if let Some(current_expiry_entry) =
-                        current_expiry_entry.filter(|value| value != &expiry_entry_key)
-                    {
-                        ops.push(TxnOp::delete(current_expiry_entry, None));
-                    }
-                    let txn = Txn::new()
-                        .when(vec![
-                            Compare::mod_revision(
-                                lease_key.clone(),
-                                CompareOp::Equal,
-                                lease_mod_rev,
-                            ),
-                            Compare::mod_revision(
-                                expiry_state_key.clone(),
-                                CompareOp::Equal,
-                                expiry_mod_rev,
-                            ),
-                        ])
-                        .and_then(ops);
-                    let txn_response = client
-                        .txn(txn)
-                        .await
-                        .map_err(etcd_error("etcd refresh client lease"))?;
-                    if txn_response.succeeded() {
-                        return Ok(());
-                    }
-                    continue;
-                }
-
-                let active_max = self
-                    .collect_live_epochs(&mut client, &stable_id)
-                    .await?
-                    .into_iter()
-                    .max()
-                    .unwrap_or(0);
-
-                let hwm_response = client
-                    .get(hwm_key.clone(), None)
-                    .await
-                    .map_err(etcd_error("etcd get client epoch hwm"))?;
-                let (hwm_value, hwm_mod_rev) = hwm_response
-                    .kvs()
-                    .first()
-                    .and_then(|kv| {
-                        let value = std::str::from_utf8(kv.value()).ok()?;
-                        let parsed = value.parse::<u64>().ok()?;
-                        Some((parsed, kv.mod_revision()))
-                    })
-                    .unwrap_or((0, 0));
-                let (current_expiry_entry, expiry_mod_rev) =
-                    self.current_expiry_entry_key(&mut client, &lease.runtime).await?;
-
-                let floor = active_max.max(hwm_value);
-                let allow_same_epoch_reclaim = new_epoch == hwm_value && new_epoch > active_max;
-                if new_epoch <= floor && !allow_same_epoch_reclaim {
-                    return Err(StoreError::StaleEpoch(format!(
-                        "lease rejected: proposed epoch {new_epoch} <= floor {floor} for stable_id {}",
-                        stable_id.0
-                    )));
-                }
-
-                let txn = Txn::new()
-                    .when(vec![
-                        Compare::mod_revision(lease_key.clone(), CompareOp::Equal, 0),
-                        Compare::mod_revision(marker_key.clone(), CompareOp::Equal, 0),
-                        Compare::mod_revision(hwm_key.clone(), CompareOp::Equal, hwm_mod_rev),
-                        Compare::mod_revision(
-                            expiry_state_key.clone(),
-                            CompareOp::Equal,
-                            expiry_mod_rev,
-                        ),
-                    ])
-                    .and_then({
-                        let mut ops = vec![
-                            TxnOp::put(lease_key.clone(), payload.clone(), None),
-                            TxnOp::put(marker_key.clone(), Vec::<u8>::new(), None),
-                            TxnOp::put(
-                                hwm_key.clone(),
-                                hwm_value.max(new_epoch).to_string(),
-                                None,
-                            ),
-                            TxnOp::put(expiry_state_key.clone(), expiry_entry_key.clone(), None),
-                            TxnOp::put(expiry_entry_key.clone(), lease_key.clone(), None),
-                        ];
-                        if lease.state == ClientLifecycleState::Active {
-                            ops.push(TxnOp::put(stable_key.clone(), runtime_key.clone(), None));
-                        } else {
-                            ops.push(delete_stable_runtime_if_owned(
-                                stable_key.clone(),
-                                runtime_key.clone(),
-                            ));
-                        }
-                        if let Some(current_expiry_entry) =
-                            current_expiry_entry.filter(|value| value != &expiry_entry_key)
-                        {
-                            ops.push(TxnOp::delete(current_expiry_entry, None));
-                        }
-                        ops
-                    });
-                let txn_response = client
-                    .txn(txn)
-                    .await
-                    .map_err(etcd_error("etcd upsert client lease"))?;
-                if txn_response.succeeded() {
-                    return Ok(());
-                }
-            }
+            self.upsert_client_lease_with_kv(&mut client, lease).await
         })
     }
 
     fn allocate_client_lease(&self, template: &ClientLease) -> Result<ClientRuntimeId> {
-        let stable_id = template.runtime.stable_id.clone();
-        let hwm_key = self.config.keyspace.client_epoch_hwm(&stable_id);
-        let lease_key_prefix = self.config.keyspace.client_prefix_for_stable(&stable_id);
-        let stable_key = self.config.keyspace.stable_runtime(&stable_id);
         self.block_on(async {
             let mut client = self.client().await?;
-            loop {
-                let active_max = self
-                    .collect_live_epochs(&mut client, &stable_id)
-                    .await?
-                    .into_iter()
-                    .max()
-                    .unwrap_or(0);
-
-                let hwm_response = client
-                    .get(hwm_key.clone(), None)
-                    .await
-                    .map_err(etcd_error("etcd get client epoch hwm"))?;
-                let (hwm_value, hwm_mod_rev) = hwm_response
-                    .kvs()
-                    .first()
-                    .and_then(|kv| {
-                        let value = std::str::from_utf8(kv.value()).ok()?;
-                        let parsed = value.parse::<u64>().ok()?;
-                        Some((parsed, kv.mod_revision()))
-                    })
-                    .unwrap_or((0, 0));
-
-                let floor = active_max.max(hwm_value);
-                let new_epoch = floor.saturating_add(1);
-                let lease_key = format!("{lease_key_prefix}{new_epoch}");
-                let marker_key = self
-                    .config
-                    .keyspace
-                    .client_by_stable_marker(&stable_id, new_epoch);
-                let runtime = ClientRuntimeId {
-                    stable_id: stable_id.clone(),
-                    epoch: ClientEpoch(new_epoch),
-                };
-                let expiry_state_key = self.config.keyspace.client_lease_expiry_runtime(&runtime);
-                let expiry_entry_key = self
-                    .config
-                    .keyspace
-                    .client_lease_expiry_time(template.expires_at_ms, &runtime);
-
-                let mut lease = template.clone();
-                lease.runtime = runtime.clone();
-                let payload = serde_json::to_string(&lease).map_err(json_error)?;
-                let (current_expiry_entry, expiry_mod_rev) =
-                    self.current_expiry_entry_key(&mut client, &runtime).await?;
-
-                let txn = Txn::new()
-                    .when(vec![
-                        Compare::mod_revision(lease_key.clone(), CompareOp::Equal, 0),
-                        Compare::mod_revision(marker_key.clone(), CompareOp::Equal, 0),
-                        Compare::mod_revision(hwm_key.clone(), CompareOp::Equal, hwm_mod_rev),
-                        Compare::mod_revision(
-                            expiry_state_key.clone(),
-                            CompareOp::Equal,
-                            expiry_mod_rev,
-                        ),
-                    ])
-                    .and_then({
-                        let mut ops = vec![
-                            TxnOp::put(lease_key.clone(), payload, None),
-                            TxnOp::put(marker_key, Vec::<u8>::new(), None),
-                            TxnOp::put(hwm_key.clone(), new_epoch.to_string(), None),
-                            TxnOp::put(expiry_state_key.clone(), expiry_entry_key.clone(), None),
-                            TxnOp::put(expiry_entry_key.clone(), lease_key.clone(), None),
-                        ];
-                        if lease.state == ClientLifecycleState::Active {
-                            ops.push(TxnOp::put(
-                                stable_key.clone(),
-                                lease.runtime.storage_key(),
-                                None,
-                            ));
-                        } else {
-                            ops.push(delete_stable_runtime_if_owned(
-                                stable_key.clone(),
-                                lease.runtime.storage_key(),
-                            ));
-                        }
-                        if let Some(current_expiry_entry) =
-                            current_expiry_entry.filter(|value| value != &expiry_entry_key)
-                        {
-                            ops.push(TxnOp::delete(current_expiry_entry, None));
-                        }
-                        ops
-                    });
-                let txn_response = client
-                    .txn(txn)
-                    .await
-                    .map_err(etcd_error("etcd allocate client lease"))?;
-                if txn_response.succeeded() {
-                    return Ok(runtime);
-                }
-            }
+            self.allocate_client_lease_with_kv(&mut client, template)
+                .await
         })
     }
 
@@ -831,47 +1167,10 @@ impl MetadataBackend for EtcdMetadataBackend {
         runtime: &ClientRuntimeId,
         next: ClientLifecycleState,
     ) -> Result<()> {
-        let key = self.config.keyspace.client(runtime);
-        let stable_key = self.config.keyspace.stable_runtime(&runtime.stable_id);
         self.block_on(async {
             let mut client = self.client().await?;
-            loop {
-                let response = client
-                    .get(key.clone(), None)
-                    .await
-                    .map_err(etcd_error("etcd get client lease"))?;
-                let kv = response
-                    .kvs()
-                    .first()
-                    .ok_or_else(|| StoreError::NotFound(key.clone()))?;
-                let mut lease: ClientLease =
-                    serde_json::from_slice(kv.value()).map_err(json_error)?;
-                lease.state = next;
-                let payload = serde_json::to_string(&lease).map_err(json_error)?;
-                let mut ops = vec![TxnOp::put(key.clone(), payload, None)];
-                if next == ClientLifecycleState::Active {
-                    ops.push(TxnOp::put(stable_key.clone(), runtime.storage_key(), None));
-                } else {
-                    ops.push(delete_stable_runtime_if_owned(
-                        stable_key.clone(),
-                        runtime.storage_key(),
-                    ));
-                }
-                let txn = Txn::new()
-                    .when([Compare::mod_revision(
-                        key.clone(),
-                        CompareOp::Equal,
-                        kv.mod_revision(),
-                    )])
-                    .and_then(ops);
-                let response = client
-                    .txn(txn)
-                    .await
-                    .map_err(etcd_error("etcd update client lease"))?;
-                if response.succeeded() {
-                    return Ok(());
-                }
-            }
+            self.update_client_state_with_kv(&mut client, runtime, next)
+                .await
         })
     }
 
@@ -896,35 +1195,10 @@ impl MetadataBackend for EtcdMetadataBackend {
         &self,
         stable_id: &ClientStableId,
     ) -> Result<Option<ClientLease>> {
-        let stable_key = self.config.keyspace.stable_runtime(stable_id);
         self.block_on(async {
             let mut client = self.client().await?;
-            let response = client
-                .get(stable_key, None)
+            self.get_live_runtime_by_stable_id_with_kv(&mut client, stable_id)
                 .await
-                .map_err(etcd_error("etcd get stable runtime index"))?;
-            let Some(kv) = response.kvs().first() else {
-                return Ok(None);
-            };
-            let runtime_key = std::str::from_utf8(kv.value()).map_err(|error| {
-                StoreError::Metadata(format!("invalid stable runtime index: {error}"))
-            })?;
-            let Some(runtime) = ClientRuntimeId::from_storage_key(runtime_key) else {
-                return Err(StoreError::Metadata(format!(
-                    "invalid runtime storage key in stable runtime index: {runtime_key}"
-                )));
-            };
-            let lease_key = self.config.keyspace.client(&runtime);
-            let response = client
-                .get(lease_key, None)
-                .await
-                .map_err(etcd_error("etcd get client lease by stable runtime"))?;
-            let lease = response
-                .kvs()
-                .first()
-                .map(|kv| serde_json::from_slice::<ClientLease>(kv.value()).map_err(json_error))
-                .transpose()?;
-            Ok(lease.filter(|lease| lease.expires_at_ms >= now_ms()))
         })
     }
 
@@ -4051,5 +4325,561 @@ mod tests {
             .expect("negative-delta finalize should succeed");
         assert_eq!(deleted.quota.used_bytes, 0);
         assert_eq!(deleted.quota.used_objects, 0);
+    }
+
+    #[derive(Default)]
+    struct MockEtcdState {
+        revision: i64,
+        entries: std::collections::BTreeMap<String, (Vec<u8>, i64)>,
+    }
+
+    type BeforeTxnHook = Box<dyn FnMut(&mut MockEtcdState) + Send>;
+
+    struct MockEtcdKv {
+        state: std::sync::Arc<std::sync::Mutex<MockEtcdState>>,
+        before_txn_hook: Option<BeforeTxnHook>,
+    }
+
+    impl MockEtcdKv {
+        fn new() -> Self {
+            Self {
+                state: std::sync::Arc::new(std::sync::Mutex::new(MockEtcdState::default())),
+                before_txn_hook: None,
+            }
+        }
+
+        fn eval_compares(state: &MockEtcdState, compares: &[super::EtcdCompare]) -> bool {
+            compares.iter().all(|compare| match compare {
+                super::EtcdCompare::ModRevisionEqual(key, expected) => {
+                    let actual = state.entries.get(key).map(|(_, rev)| *rev).unwrap_or(0);
+                    actual == *expected
+                }
+                super::EtcdCompare::ValueEqual(key, expected) => state
+                    .entries
+                    .get(key)
+                    .is_some_and(|(value, _)| value == expected),
+            })
+        }
+
+        fn apply_ops(state: &mut MockEtcdState, ops: &[super::EtcdTxnOp]) {
+            for op in ops {
+                match op {
+                    super::EtcdTxnOp::Put(key, value) => {
+                        state.revision += 1;
+                        state
+                            .entries
+                            .insert(key.clone(), (value.clone(), state.revision));
+                    }
+                    super::EtcdTxnOp::Delete(key) => {
+                        if state.entries.remove(key).is_some() {
+                            state.revision += 1;
+                        }
+                    }
+                    super::EtcdTxnOp::Txn { when, and_then } => {
+                        if Self::eval_compares(state, when) {
+                            Self::apply_ops(state, and_then);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    impl super::EtcdKv for MockEtcdKv {
+        async fn get(
+            &mut self,
+            key: String,
+            with_prefix: bool,
+        ) -> mooncake_store_core::Result<super::EtcdGetResponse> {
+            let state = self.state.lock().expect("mock etcd lock");
+            let kvs = if with_prefix {
+                state
+                    .entries
+                    .iter()
+                    .filter(|(entry_key, _)| entry_key.starts_with(&key))
+                    .map(|(entry_key, (value, rev))| super::EtcdKvEntry {
+                        key: entry_key.clone(),
+                        value: value.clone(),
+                        mod_revision: *rev,
+                    })
+                    .collect()
+            } else {
+                state
+                    .entries
+                    .get(&key)
+                    .map(|(value, rev)| super::EtcdKvEntry {
+                        key,
+                        value: value.clone(),
+                        mod_revision: *rev,
+                    })
+                    .into_iter()
+                    .collect()
+            };
+            Ok(super::EtcdGetResponse { kvs })
+        }
+
+        async fn delete(&mut self, key: String) -> mooncake_store_core::Result<()> {
+            let mut state = self.state.lock().expect("mock etcd lock");
+            if state.entries.remove(&key).is_some() {
+                state.revision += 1;
+            }
+            Ok(())
+        }
+
+        async fn txn(&mut self, txn: super::EtcdTxn) -> mooncake_store_core::Result<bool> {
+            let mut state = self.state.lock().expect("mock etcd lock");
+            if let Some(mut hook) = self.before_txn_hook.take() {
+                hook(&mut state);
+            }
+            if !Self::eval_compares(&state, &txn.when) {
+                return Ok(false);
+            }
+            Self::apply_ops(&mut state, &txn.and_then);
+            Ok(true)
+        }
+    }
+
+    fn offline_etcd_backend(prefix: &str) -> EtcdMetadataBackend {
+        EtcdMetadataBackend::from_config(
+            EtcdMetadataConfig::localhost().keyspace(MetadataKeyspace::new(prefix)),
+        )
+        .expect("offline etcd backend should construct")
+    }
+
+    #[test]
+    fn etcd_offline_stale_active_refresh_preserves_successor_stable_runtime() {
+        let backend = offline_etcd_backend("test/etcd-offline-stale-refresh");
+        let mut kv = MockEtcdKv::new();
+        let stable_id = ClientStableId::new("writer");
+
+        let predecessor = sample_lease(ClientLifecycleState::Active);
+        let mut successor = predecessor.clone();
+        successor.runtime = ClientRuntimeId::new("writer", ClientEpoch(6));
+
+        backend
+            .block_on(async {
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &predecessor)
+                    .await?;
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &successor)
+                    .await?;
+
+                let mut refreshed_predecessor = predecessor.clone();
+                refreshed_predecessor.expires_at_ms += 30_000;
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &refreshed_predecessor)
+                    .await?;
+
+                let resolved = backend
+                    .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                    .await?;
+                assert_eq!(
+                    resolved,
+                    Some(successor),
+                    "stale active predecessor heartbeat must not clobber higher-epoch successor"
+                );
+                Ok(())
+            })
+            .expect("offline etcd stale refresh test should succeed");
+    }
+
+    #[test]
+    fn etcd_offline_stale_active_refresh_does_not_resurrect_after_higher_epoch_drains() {
+        let backend = offline_etcd_backend("test/etcd-offline-no-resurrect");
+        let mut kv = MockEtcdKv::new();
+        let stable_id = ClientStableId::new("writer");
+
+        let predecessor = sample_lease(ClientLifecycleState::Active);
+        let mut successor = predecessor.clone();
+        successor.runtime = ClientRuntimeId::new("writer", ClientEpoch(6));
+
+        backend
+            .block_on(async {
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &predecessor)
+                    .await?;
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &successor)
+                    .await?;
+                backend
+                    .update_client_state_with_kv(
+                        &mut kv,
+                        &successor.runtime,
+                        ClientLifecycleState::Draining,
+                    )
+                    .await?;
+
+                assert!(backend
+                    .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                    .await?
+                    .is_none());
+
+                let mut stale_refresh = predecessor.clone();
+                stale_refresh.expires_at_ms += 30_000;
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &stale_refresh)
+                    .await?;
+
+                assert!(
+                    backend
+                        .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                        .await?
+                        .is_none(),
+                    "stale lower epoch refresh must not reclaim stable index while higher epoch is live"
+                );
+                Ok(())
+            })
+            .expect("offline etcd no-resurrect test should succeed");
+    }
+
+    #[test]
+    fn etcd_offline_expired_predecessor_refresh_rejected_after_higher_hwm() {
+        let backend = offline_etcd_backend("test/etcd-offline-expired-stale");
+        let mut kv = MockEtcdKv::new();
+        let stable_id = ClientStableId::new("writer");
+
+        let mut predecessor = sample_lease(ClientLifecycleState::Active);
+        predecessor.expires_at_ms = super::now_ms().saturating_sub(1_000);
+        let mut successor = sample_lease(ClientLifecycleState::Active);
+        successor.runtime = ClientRuntimeId::new("writer", ClientEpoch(6));
+
+        backend
+            .block_on(async {
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &predecessor)
+                    .await?;
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &successor)
+                    .await?;
+
+                let mut zombie_refresh = predecessor.clone();
+                zombie_refresh.expires_at_ms = super::now_ms() + 60_000;
+                let err = backend
+                    .upsert_client_lease_with_kv(&mut kv, &zombie_refresh)
+                    .await
+                    .expect_err("expired lease below hwm must be rejected as StaleEpoch");
+                assert!(matches!(err, StoreError::StaleEpoch(_)));
+
+                let resolved = backend
+                    .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                    .await?;
+                assert_eq!(resolved, Some(successor));
+                Ok(())
+            })
+            .expect("offline etcd expired stale test should succeed");
+    }
+
+    #[test]
+    fn etcd_offline_stale_predecessor_activation_preserves_successor() {
+        let backend = offline_etcd_backend("test/etcd-offline-stale-activate");
+        let mut kv = MockEtcdKv::new();
+        let stable_id = ClientStableId::new("writer");
+
+        let predecessor = sample_lease(ClientLifecycleState::Active);
+        let mut successor = predecessor.clone();
+        successor.runtime = ClientRuntimeId::new("writer", ClientEpoch(6));
+
+        backend
+            .block_on(async {
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &predecessor)
+                    .await?;
+                backend
+                    .update_client_state_with_kv(
+                        &mut kv,
+                        &predecessor.runtime,
+                        ClientLifecycleState::Draining,
+                    )
+                    .await?;
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &successor)
+                    .await?;
+
+                backend
+                    .update_client_state_with_kv(
+                        &mut kv,
+                        &predecessor.runtime,
+                        ClientLifecycleState::Active,
+                    )
+                    .await?;
+
+                let resolved = backend
+                    .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                    .await?;
+                assert_eq!(
+                    resolved,
+                    Some(successor.clone()),
+                    "stale predecessor activation must not clobber active successor"
+                );
+
+                backend
+                    .update_client_state_with_kv(
+                        &mut kv,
+                        &successor.runtime,
+                        ClientLifecycleState::Draining,
+                    )
+                    .await?;
+                backend
+                    .update_client_state_with_kv(
+                        &mut kv,
+                        &predecessor.runtime,
+                        ClientLifecycleState::Active,
+                    )
+                    .await?;
+                assert!(
+                    backend
+                        .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                        .await?
+                        .is_none(),
+                    "stale predecessor activation must not resurrect while higher epoch is live"
+                );
+                Ok(())
+            })
+            .expect("offline etcd stale activation test should succeed");
+    }
+
+    #[test]
+    fn etcd_offline_concurrent_mvcc_race_retries_and_preserves_successor() {
+        let backend = offline_etcd_backend("test/etcd-offline-mvcc-race");
+        let stable_id = ClientStableId::new("writer");
+        let predecessor = sample_lease(ClientLifecycleState::Active);
+        let mut successor = predecessor.clone();
+        successor.runtime = ClientRuntimeId::new("writer", ClientEpoch(6));
+
+        let mut kv = MockEtcdKv::new();
+
+        backend
+            .block_on(async {
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &predecessor)
+                    .await?;
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &successor)
+                    .await?;
+                backend
+                    .update_client_state_with_kv(
+                        &mut kv,
+                        &successor.runtime,
+                        ClientLifecycleState::Draining,
+                    )
+                    .await?;
+                let stable_key = backend.config.keyspace.stable_runtime(&stable_id);
+                {
+                    let mut state = kv.state.lock().expect("mock etcd lock");
+                    state.revision += 1;
+                    let rev = state.revision;
+                    state
+                        .entries
+                        .insert(stable_key, (b"writer:5".to_vec(), rev));
+                }
+
+                // Inject a concurrent successor activation committing right before predecessor's
+                // refresh txn executes, forcing a real MVCC mod_revision mismatch and retry.
+                let hook_keyspace = MetadataKeyspace::new("test/etcd-offline-mvcc-race");
+                let hook_stable_id = stable_id.clone();
+                let mut hook_successor = successor.clone();
+                hook_successor.expires_at_ms += 60_000;
+                let expected_successor = hook_successor.clone();
+                let injected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let hook_injected = std::sync::Arc::clone(&injected);
+                kv.before_txn_hook = Some(Box::new(move |state| {
+                    if hook_injected.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    let stable_key = hook_keyspace.stable_runtime(&hook_stable_id);
+                    state.revision += 1;
+                    let rev = state.revision;
+                    state.entries.insert(
+                        stable_key,
+                        (hook_successor.runtime.storage_key().into_bytes(), rev),
+                    );
+                    let successor_lease_key = hook_keyspace.client(&hook_successor.runtime);
+                    state.revision += 1;
+                    let rev = state.revision;
+                    state.entries.insert(
+                        successor_lease_key,
+                        (
+                            serde_json::to_vec(&hook_successor).expect("serialize successor"),
+                            rev,
+                        ),
+                    );
+                }));
+
+                let mut refreshed_predecessor = predecessor.clone();
+                refreshed_predecessor.expires_at_ms += 30_000;
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &refreshed_predecessor)
+                    .await?;
+
+                assert!(
+                    injected.load(std::sync::atomic::Ordering::SeqCst),
+                    "concurrent MVCC race hook must have fired before txn commit"
+                );
+                let resolved = backend
+                    .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                    .await?;
+                assert_eq!(
+                    resolved,
+                    Some(expected_successor),
+                    "MVCC mod_revision guard on stable_key must prevent stale overwrite under concurrency"
+                );
+                Ok(())
+            })
+            .expect("offline etcd concurrent MVCC race test should succeed");
+    }
+
+    #[test]
+    fn etcd_offline_get_live_runtime_by_stable_id_requires_serves_reads() {
+        let backend = offline_etcd_backend("test/etcd-offline-serves-reads");
+        let mut kv = MockEtcdKv::new();
+        let stable_id = ClientStableId::new("writer");
+
+        backend
+            .block_on(async {
+                for (state, expected_readable) in [
+                    (ClientLifecycleState::Active, true),
+                    (ClientLifecycleState::Standby, true),
+                    (ClientLifecycleState::Draining, true),
+                    (ClientLifecycleState::Sealed, false),
+                    (ClientLifecycleState::Offline, false),
+                ] {
+                    let mut lease = sample_lease(state);
+                    lease.runtime = ClientRuntimeId::new("writer", ClientEpoch(10));
+                    let lease_key = backend.config.keyspace.client(&lease.runtime);
+                    let stable_key = backend.config.keyspace.stable_runtime(&stable_id);
+                    {
+                        let mut store = kv.state.lock().expect("mock etcd lock");
+                        store.revision += 1;
+                        let rev = store.revision;
+                        store.entries.insert(
+                            lease_key,
+                            (serde_json::to_vec(&lease).expect("serialize lease"), rev),
+                        );
+                        store.revision += 1;
+                        let rev = store.revision;
+                        store
+                            .entries
+                            .insert(stable_key, (lease.runtime.storage_key().into_bytes(), rev));
+                    }
+
+                    let resolved = backend
+                        .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                        .await?;
+                    if expected_readable {
+                        assert_eq!(resolved, Some(lease));
+                    } else {
+                        assert_eq!(
+                            resolved, None,
+                            "non-readable state {state:?} must not be returned by stable lookup"
+                        );
+                    }
+                }
+
+                let mut expired = sample_lease(ClientLifecycleState::Active);
+                expired.runtime = ClientRuntimeId::new("writer", ClientEpoch(11));
+                expired.expires_at_ms = super::now_ms().saturating_sub(1_000);
+                let lease_key = backend.config.keyspace.client(&expired.runtime);
+                let stable_key = backend.config.keyspace.stable_runtime(&stable_id);
+                {
+                    let mut store = kv.state.lock().expect("mock etcd lock");
+                    store.revision += 1;
+                    let rev = store.revision;
+                    store.entries.insert(
+                        lease_key,
+                        (
+                            serde_json::to_vec(&expired).expect("serialize expired"),
+                            rev,
+                        ),
+                    );
+                    store.revision += 1;
+                    let rev = store.revision;
+                    store.entries.insert(
+                        stable_key,
+                        (expired.runtime.storage_key().into_bytes(), rev),
+                    );
+                }
+                assert_eq!(
+                    backend
+                        .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                        .await?,
+                    None
+                );
+                Ok(())
+            })
+            .expect("offline etcd serves_reads test should succeed");
+    }
+
+    #[test]
+    fn etcd_offline_standby_warmup_promotion_and_expired_reclaim() {
+        let backend = offline_etcd_backend("test/etcd-offline-warmup-promote");
+        let mut kv = MockEtcdKv::new();
+        let stable_id = ClientStableId::new("tenant:node:a");
+
+        let mut active = sample_lease(ClientLifecycleState::Active);
+        active.runtime = ClientRuntimeId::new("tenant:node:a", ClientEpoch(5));
+        let mut standby_template = active.clone();
+        standby_template.state = ClientLifecycleState::Standby;
+
+        backend
+            .block_on(async {
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &active)
+                    .await?;
+                let allocated = backend
+                    .allocate_client_lease_with_kv(&mut kv, &standby_template)
+                    .await?;
+                assert_eq!(allocated.epoch, ClientEpoch(6));
+
+                let mut refreshed_active = active.clone();
+                refreshed_active.expires_at_ms += 30_000;
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &refreshed_active)
+                    .await?;
+                assert_eq!(
+                    backend
+                        .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                        .await?,
+                    Some(refreshed_active.clone()),
+                    "active owner must retain stable index while successor is in Standby"
+                );
+
+                backend
+                    .update_client_state_with_kv(&mut kv, &allocated, ClientLifecycleState::Active)
+                    .await?;
+                let mut expected_successor = active.clone();
+                expected_successor.runtime = allocated.clone();
+                assert_eq!(
+                    backend
+                        .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                        .await?,
+                    Some(expected_successor.clone())
+                );
+
+                // Once the higher epoch expires, the still-live active epoch may reclaim.
+                let successor_key = backend.config.keyspace.client(&allocated);
+                {
+                    let mut store = kv.state.lock().expect("mock etcd lock");
+                    if let Some((bytes, _)) = store.entries.get_mut(&successor_key) {
+                        let mut lease: ClientLease = serde_json::from_slice(bytes).unwrap();
+                        lease.expires_at_ms = super::now_ms().saturating_sub(1_000);
+                        *bytes = serde_json::to_vec(&lease).unwrap();
+                    }
+                }
+                let mut reclaim_refresh = refreshed_active.clone();
+                reclaim_refresh.expires_at_ms += 60_000;
+                backend
+                    .upsert_client_lease_with_kv(&mut kv, &reclaim_refresh)
+                    .await?;
+                assert_eq!(
+                    backend
+                        .get_live_runtime_by_stable_id_with_kv(&mut kv, &stable_id)
+                        .await?,
+                    Some(reclaim_refresh),
+                    "live active owner should reclaim stable index once higher epoch expires"
+                );
+                Ok(())
+            })
+            .expect("offline etcd warmup/promotion/reclaim test should succeed");
     }
 }
