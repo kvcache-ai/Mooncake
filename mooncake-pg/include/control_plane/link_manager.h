@@ -88,17 +88,21 @@ class LinkManager {
 
     struct PeerLink {
         PeerLinkState state = PeerLinkState::Idle;
+        uint64_t generation = 0;
         uint64_t target_rank_epoch = 0;
         std::string server_name;
         bool is_candidate = false;
         bool skip_warmup = false;
 
         std::optional<TransferMetadata::SegmentID> target_id;
+        std::optional<TransferMetadata::SegmentID> deferred_close_target_id;
         uint64_t warmup_recv_addr = 0;
 
         // Only meaningful while state == Connected; it does not prevent the
         // application from resolving or using the existing target_id.
         bool health_check_requested = false;
+        bool health_check_in_progress = false;
+        bool refresh_in_progress = false;
 
         std::optional<BatchID> probe_batch_id;
         std::chrono::steady_clock::time_point next_probe_time;
@@ -109,8 +113,15 @@ class LinkManager {
         std::chrono::milliseconds probe_backoff{kProbeBackoffMin};
     };
 
+    struct DetachedPeerResources {
+        std::optional<TransferMetadata::SegmentID> target_id;
+        std::optional<BatchID> probe_batch_id;
+        std::string server_name_to_remove;
+    };
+
     std::vector<PeerLink> peers_;
     mutable std::mutex peers_mutex_;
+    std::condition_variable io_idle_cv_;
 
     struct PeerReadState {
         std::atomic<uint64_t> version{0};
@@ -127,7 +138,7 @@ class LinkManager {
 
     // Warmup region
     std::unique_ptr<int32_t> warmup_send_region_;
-    std::unique_ptr<int32_t[]> warmup_recv_region_;
+    std::unique_ptr<std::atomic<int32_t>[]> warmup_recv_region_;
     bool skip_warmup_ = false;
 
     EventCallback event_callback_;
@@ -138,6 +149,7 @@ class LinkManager {
     std::atomic<bool> poller_running_{false};
     std::mutex wakeup_mutex_;
     std::condition_variable wakeup_cv_;
+    bool wakeup_pending_ = false;
 
     std::atomic<bool> initialized_{false};
     std::atomic<bool> started_{false};
@@ -146,9 +158,14 @@ class LinkManager {
     void pollerLoop();
     bool advanceConnection(GlobalRank peer);
     bool advanceHealthCheck(GlobalRank peer);
-    void tearDownPeerLink(GlobalRank peer);
+    void tearDownPeerLinkLocked(GlobalRank peer,
+                                DetachedPeerResources& detached);
+    void cleanupDetachedResources(DetachedPeerResources& resources);
     void emit(TELinkUpEvent event);
     void wakeup();
+
+    static uint64_t beginReadStateWrite(PeerReadState& rs);
+    static void endReadStateWrite(PeerReadState& rs, uint64_t odd_version);
 
     static bool supportFabricMem();
 
