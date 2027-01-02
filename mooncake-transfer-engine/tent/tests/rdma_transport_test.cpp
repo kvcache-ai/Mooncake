@@ -3819,6 +3819,24 @@ TEST(XpuDmabufBackingTest, RoundedForeignBackingIsNotProofOfNoPooling) {
     EXPECT_FALSE(xpu_detail::hasDedicatedDmabuf(0, page, true));
 }
 
+TEST(XpuDmabufBackingTest, PooledAllocationEndStaysInsideItsAllocation) {
+    constexpr uint64_t pool = 16 << 20;
+    constexpr uint64_t alloc = 256 << 10;
+    // Interior address 4 KiB into an allocation that starts 1 MiB into the
+    // pool.
+    EXPECT_EQ(
+        xpu_detail::pooledAllocationEnd((1 << 20) + 4096, pool, 4096, alloc),
+        (1 << 20) + alloc);
+    EXPECT_EQ(xpu_detail::pooledAllocationEnd(pool - alloc, pool, 0, alloc),
+              pool);
+    EXPECT_EQ(xpu_detail::pooledAllocationEnd(pool - alloc + 1, pool, 0, alloc),
+              0u);
+    EXPECT_EQ(xpu_detail::pooledAllocationEnd(0, pool, alloc, alloc), 0u);
+    EXPECT_EQ(xpu_detail::pooledAllocationEnd(pool, pool, 0, alloc), 0u);
+    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+    EXPECT_EQ(xpu_detail::pooledAllocationEnd(1, max, 0, max), 0u);
+}
+
 // Memory-registration verbs stand-ins. registerMemReg() picks between
 // ibv_reg_mr and ibv_reg_dmabuf_mr from what the platform's dma-buf exporter
 // says about the address; the fake records which one it was handed and the

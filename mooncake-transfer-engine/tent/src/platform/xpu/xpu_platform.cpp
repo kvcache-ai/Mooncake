@@ -210,12 +210,15 @@ Status XpuPlatform::exportDmabuf(void* addr, size_t length, DmabufExport& out) {
     int fd = -1;
     uint64_t offset = 0;
     uint64_t alloc_size = 0;
-    const int rc = be.exportDmabuf(addr, &fd, &offset, &alloc_size);
+    bool owns_fd = false;
+    const int rc = be.exportDmabuf(addr, &fd, &offset, &alloc_size, &owns_fd);
     if (rc == XpuSyclBackend::kExportPooled) {
         LOG(WARNING) << "XpuPlatform: " << addr << " (" << length
                      << " bytes) has dma-buf backing that cannot be proven "
                         "to cover only this allocation; "
-                        "transfers will be staged through host. Set "
+                        "transfers will be staged through host. Compute "
+                        "runtimes with zeIntelMemGetHandleForAddressRange "
+                        "register such memory directly; otherwise set "
                         "NEOReadDebugKeys=1 EnableDeviceUsmAllocationPool=0 "
                         "to disable pooling in the Intel compute runtime; "
                         "foreign allocations with backing padding still stage";
@@ -232,10 +235,16 @@ Status XpuPlatform::exportDmabuf(void* addr, size_t length, DmabufExport& out) {
     // The MR is registered as [offset, offset + length) of this dma-buf; a
     // range running past the allocation would describe memory it does not
     // cover.
-    CHECK_STATUS(xpu_detail::validateDmabufRange(offset, length, alloc_size));
     out.fd = fd;
     out.offset = offset;
-    return Status::OK();
+    out.close_fd = owns_fd;
+    const Status range =
+        xpu_detail::validateDmabufRange(offset, length, alloc_size);
+    if (!range.ok()) {
+        out.close();
+        out = DmabufExport{};
+    }
+    return range;
 }
 
 Status XpuPlatform::exportIpc(void* addr, size_t length, IpcExport& out) {
