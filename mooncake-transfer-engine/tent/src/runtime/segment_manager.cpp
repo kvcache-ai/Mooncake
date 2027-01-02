@@ -137,6 +137,7 @@ uint64_t SegmentManager::refreshThreadCache(RemoteSegmentCache &cache) {
         cache.id_to_desc_map.clear();
         cache.last_refresh = current_ts;
         cache.version = current_version;
+        ++cache.drop_count;
     }
     return current_ts;
 }
@@ -148,6 +149,7 @@ const SegmentManager::CachedRemote *SegmentManager::findThreadEntry(
     if (now > it->second.fetched_at +
                   static_cast<uint64_t>(TENT_SEGMENT_DESC_TTL_MS) * 1000000) {
         cache.id_to_desc_map.erase(it);
+        ++cache.drop_count;
         return nullptr;
     }
     return &it->second;
@@ -314,7 +316,9 @@ Status SegmentManager::getRemote(SegmentDescRef &desc,
 }
 
 void SegmentManager::dropUnlessNewer(SegmentID handle, uint64_t fetched_at) {
-    tl_remote_cache_.get().id_to_desc_map.erase(handle);
+    auto &cache = tl_remote_cache_.get();
+    cache.id_to_desc_map.erase(handle);
+    ++cache.drop_count;
     std::lock_guard<std::mutex> guard(shared_mu_);
     auto it = shared_remote_.find(handle);
     if (it != shared_remote_.end() && it->second.fetched_at <= fetched_at)
@@ -325,6 +329,7 @@ Status SegmentManager::invalidateRemote(SegmentID handle) {
     if (handle == LOCAL_SEGMENT_ID) return Status::OK();
     auto &cache = tl_remote_cache_.get();
     cache.id_to_desc_map.erase(handle);
+    ++cache.drop_count;
     std::lock_guard<std::mutex> guard(shared_mu_);
     shared_remote_.erase(handle);
     return Status::OK();
