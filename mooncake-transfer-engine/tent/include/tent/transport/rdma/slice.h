@@ -39,6 +39,7 @@ class RailMonitor;
 struct RdmaSliceList {
     RdmaSlice* first = nullptr;
     int num_slices = 0;
+    uint64_t in_queue_ts = 0;
 };
 
 // `count` slices: the first count - 1 of `block_size` bytes and the last
@@ -270,6 +271,10 @@ struct RdmaSlice {
     // A slice put back because its peer's descriptor or endpoint is still
     // being set up in the background is not retried before this time.
     uint64_t not_before_ts = 0;
+    // RdmaSliceList::in_queue_ts and queue level of the list this slice was
+    // last popped from, so that a retry resumes its wait for promotion there.
+    uint64_t in_queue_ts = 0;
+    int queue_level = PRIO_HIGH;
     // Non-owning pointer to the per-worker RailMonitor for this slice's
     // target machine, resolved once in generatePostPath. Lets asyncPollCq
     // and disableEndpoint call markRecovered / markFailed without a

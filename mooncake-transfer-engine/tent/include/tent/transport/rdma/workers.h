@@ -704,8 +704,9 @@ class Workers {
 
     // Tick-internal re-enqueue: the worker thread must never block on its own
     // queue (issue #3637), so these park into requeue_overflow on a full queue
-    // and the asyncPostSend drain consumes them first. Moves the slice's
-    // inflight count to `worker` from whichever lane still holds it.
+    // and the asyncPostSend drain consumes them first. The slice returns to
+    // the level it was popped from with the wait it had there. Moves the
+    // slice's inflight count to `worker` from whichever lane still holds it.
     void submitFromTick(WorkerContext& worker, RdmaSlice* slice);
 
     WorkerContext* worker_context_;
