@@ -238,6 +238,7 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
     const std::optional<std::string>& filter) const {
     std::map<std::string, CacheHitResult> results;
     std::shared_lock layout_lock(state.mutex);
+    if (state.retired) return results;
     const auto layout = layout_;
     // Requires the state lock. A complete required group cannot be present
     // in an empty index, so cold queries need no token hashing at all.
@@ -302,6 +303,7 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                 const auto* hash =
                     first < count ? raw_chain->At(first, &error) : nullptr;
                 std::shared_lock probe_lock(state.mutex);
+                if (state.retired) return {};
                 if (needs_extra_key_format) {
                     const auto current_format = state.extra_key_format.value_or(
                         VllmExtraKeyFormat::kUntagged);
@@ -362,6 +364,7 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
         }
 
         std::shared_lock lock(state.mutex);
+        if (state.retired) return {};
         if (needs_extra_key_format) {
             const auto current_format =
                 state.extra_key_format.value_or(VllmExtraKeyFormat::kUntagged);

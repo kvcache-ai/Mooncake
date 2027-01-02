@@ -604,6 +604,77 @@ TEST(Registration, DiscardUnusedContextRejectsDetachedStoreShared) {
     EXPECT_EQ(table.StoreShared(mutation), "ContextKey is not registered");
 }
 
+// Detached ContextState pointers held across DiscardUnusedContext must not be
+// mutated, validated as live, queried, or reported in GlobalView (#7069).
+TEST(Registration, DiscardUnusedContextGuardsDetachedOperations) {
+    PrefixCacheTable table;
+    RegisterOrFail(table, Registration("instance-a"));
+    const auto state =
+        PrefixCacheTableTestPeer::LoadContextState(table, TestContext());
+    ASSERT_TRUE(state);
+    ASSERT_EQ(table.Unregister(TestContext(), "instance-a", 0), "");
+    table.DiscardUnusedContext(TestContext());
+    ASSERT_EQ(table.GetGlobalView().context_count, 0);
+
+    EXPECT_FALSE(PrefixCacheTableTestPeer::RegisterWithState(
+                     table, state, Registration("instance-b"))
+                     .has_value());
+    EXPECT_TRUE(state->instance_ranks.empty());
+
+    EXPECT_FALSE(PrefixCacheTableTestPeer::BindLayoutWithState(
+                     table, state, TestProfile(), nullptr)
+                     .has_value());
+
+    EXPECT_EQ(PrefixCacheTableTestPeer::ValidateProfileBindingWithState(
+                  table, state, TestProfile()),
+              "ContextKey is not registered");
+    EXPECT_EQ(PrefixCacheTableTestPeer::StoreEngineWithState(
+                  table, state, Device({Prefix(7)}, DeviceOwner("instance-a"))),
+              "ContextKey is not registered");
+    EXPECT_TRUE(state->blocks.empty());
+
+    const std::vector<int32_t> tokens{1, 2, 3, 4};
+    EXPECT_TRUE(PrefixCacheTableTestPeer::QueryWithState(table, state,
+                                                         TestContext(), tokens)
+                    .empty());
+
+    const auto global_view =
+        PrefixCacheTableTestPeer::BuildGlobalView({{TestContext(), state}});
+    EXPECT_EQ(global_view.context_count, 0);
+    EXPECT_TRUE(global_view.contexts.empty());
+}
+
+TEST(Registration, ConcurrentRegisterAndDiscardNeverLosesRegistration) {
+    constexpr int kRounds = 2000;
+    for (int round = 0; round < kRounds; ++round) {
+        PrefixCacheTable table;
+        RegisterOrFail(table, Registration("instance-a"));
+        ASSERT_EQ(table.Unregister(TestContext(), "instance-a", 0), "");
+
+        std::barrier sync(2);
+        mooncake::conductor::prefixindex::RegistrationResult reg_result;
+        std::thread discarder([&] {
+            sync.arrive_and_wait();
+            table.DiscardUnusedContext(TestContext());
+        });
+        std::thread registrar([&] {
+            sync.arrive_and_wait();
+            reg_result = table.Register(Registration("instance-b"));
+        });
+        discarder.join();
+        registrar.join();
+
+        ASSERT_EQ(reg_result.error, "") << "round=" << round;
+        ASSERT_TRUE(reg_result.inserted) << "round=" << round;
+        const auto view = table.GetGlobalView();
+        ASSERT_EQ(view.context_count, 1)
+            << "lost registration at round=" << round;
+        ASSERT_EQ(view.contexts.size(), 1u);
+        ASSERT_TRUE(view.contexts[0].instance_ranks.contains("instance-b"))
+            << "round=" << round;
+    }
+}
+
 TEST(Registration, ForgedSeedRootPairIsRejectedWithoutMutation) {
     PrefixCacheTable table;
     auto forged = Registration();
