@@ -490,6 +490,30 @@ def test_complete_placement_rejects_missing_participant_and_coverage() -> None:
         )
 
 
+def test_placement_reports_first_missing_head_on_one_layer() -> None:
+    placement = _placement("s", ((2, 5),), 3, total_kv_heads=6, dp_size=2)
+    parts = [
+        replace(part, layer_ids=(2,))
+        if part.rank.dp == 1 and part.rank.tp == 1
+        else part
+        for part in placement.parts
+    ]
+    with pytest.raises(ValueError, match="misses dp=1 layer=5 head=2"):
+        assemble_kv_cache_placement(parts, dp_size=2, pp_size=1, tp_size=3)
+
+
+def test_placement_checks_replica_ordinals_for_each_layer() -> None:
+    placement = _placement("s", ((2,), (5,)), 4, total_kv_heads=2)
+    parts = [
+        replace(part, replica_ordinal=0)
+        if part.rank.pp == 1 and part.rank.tp == 3
+        else part
+        for part in placement.parts
+    ]
+    with pytest.raises(ValueError, match="exact declared replica set"):
+        assemble_kv_cache_placement(parts, dp_size=1, pp_size=2, tp_size=4)
+
+
 def test_binding_requires_exact_participant_membership_and_global_digest() -> None:
     placement = _placement("source", ((0,),), 2)
     bindings = tuple(
