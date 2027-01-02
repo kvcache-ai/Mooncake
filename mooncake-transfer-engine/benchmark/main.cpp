@@ -25,6 +25,9 @@
 #ifdef USE_TENT
 #include "tent_backend.h"
 #endif
+#ifdef ENABLE_NIXL_BENCH
+#include "nixl_backend.h"
+#endif
 
 #include <atomic>
 #include <cstdlib>
@@ -646,6 +649,14 @@ int main(int argc, char* argv[]) {
         unsetenv("MC_USE_TENT");
         unsetenv("MC_USE_TEV1");
         runner = std::make_unique<TEBenchRunner>();
+    } else if (XferBenchConfig::backend == "nixl") {
+#ifdef ENABLE_NIXL_BENCH
+        runner = makeNixlBenchRunner();
+        if (!runner) return EXIT_FAILURE;
+#else
+        LOG(ERROR) << "Backend 'nixl' requires -DENABLE_NIXL_BENCH=ON";
+        return EXIT_FAILURE;
+#endif
     } else {
 #ifdef USE_TENT
         runner = std::make_unique<TENTBenchRunner>();
