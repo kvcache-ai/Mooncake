@@ -11,11 +11,36 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from array import array
-from collections.abc import Sequence as SequenceABC
+from collections.abc import Iterator, Sequence as SequenceABC
+import struct
 from typing import Callable, Iterable, Mapping, Sequence, TypeVar, cast, overload
 
 from ..geometry import box_intersection
 from .types import PlacementFragment
+
+
+_STRUCT_Q = struct.Struct("=q")
+_UNPACK_Q: Callable[[bytes, int], tuple[int]] = cast(
+    Callable[[bytes, int], tuple[int]], _STRUCT_Q.unpack_from
+)
+_STRUCT_2Q = struct.Struct("=2q")
+_ITER_2Q: Callable[[bytes], Iterator[tuple[int, int]]] = cast(
+    Callable[[bytes], Iterator[tuple[int, int]]], _STRUCT_2Q.iter_unpack
+)
+_STRUCT_3Q = struct.Struct("=3q")
+_STRUCT_8Q = struct.Struct("=8q")
+_UNPACK_8Q: Callable[[bytes, int], tuple[int, int, int, int, int, int, int, int]] = (
+    cast(
+        Callable[[bytes, int], tuple[int, int, int, int, int, int, int, int]],
+        _STRUCT_8Q.unpack_from,
+    )
+)
+_STRUCT_BY_WIDTH: dict[int, struct.Struct] = {
+    1: _STRUCT_Q,
+    2: _STRUCT_2Q,
+    3: _STRUCT_3Q,
+    8: _STRUCT_8Q,
+}
 
 
 DEFAULT_TILE_SHAPE = (128, 64)
@@ -321,8 +346,8 @@ class TiledCOOReadPlan:
         plan. Binding still validates fresh inputs and retains no GPU addresses.
         """
         target_ids = tuple(
-            dict.fromkeys(
-                g.target_fragment_id for rows in self._dense_geometry for g in rows
+            sorted(
+                {g.target_fragment_id for rows in self._dense_geometry for g in rows}
             )
         )
         target_indices = {value: index for index, value in enumerate(target_ids)}
@@ -435,26 +460,47 @@ class TiledCOOReadPlan:
                 "tile offset value count differs from the planned compact index buffer"
             )
         normalized: list[int] = []
+        append_norm = normalized.append
+        previous = 0
+        non_monotonic = False
         for value in values:
             if type(value) is not int or value < 0:
                 raise ValueError("tile offsets must be non-negative integers")
-            normalized.append(value)
-        if any(
-            current > following
-            for current, following in zip(normalized, normalized[1:])
-        ):
+            if value < previous:
+                non_monotonic = True
+            previous = value
+            append_norm(value)
+        if non_monotonic:
             raise ValueError("tile offsets are not monotonic")
+
+        positions: tuple[tuple[int, int], ...] | _PackedRows[tuple[int, ...]] = (
+            self._offset_positions
+        )
+        if isinstance(positions, _PackedRows):
+            raw_positions = positions.values
+            if isinstance(raw_positions, bytes):
+                position_iter: Iterable[tuple[int, int]] = _ITER_2Q(raw_positions)
+            else:
+                position_iter = (
+                    (raw_positions[i], raw_positions[i + 1])
+                    for i in range(0, len(raw_positions), 2)
+                )
+        else:
+            position_iter = positions
 
         counts: list[int] = []
         compact_entries: list[int] = []
         payload_ranges: list[TiledCOOPayloadRange] = []
+        counts_append = counts.append
+        compact_append = compact_entries.append
+        payload_append = payload_ranges.append
         compact_entry = 0
         pending_source = pending_count = pending_destination = 0
-        for first_position, last_position in self._offset_positions:
+        for first_position, last_position in position_iter:
             first = normalized[first_position]
             count = normalized[last_position] - first
-            counts.append(count)
-            compact_entries.append(compact_entry if count else 0)
+            counts_append(count)
+            compact_append(compact_entry if count else 0)
             if count == 0:
                 continue
             # Compact destinations are consecutive by construction. Defer the
@@ -463,7 +509,7 @@ class TiledCOOReadPlan:
                 pending_count += count
             else:
                 if pending_count:
-                    payload_ranges.append(
+                    payload_append(
                         TiledCOOPayloadRange(
                             pending_source, pending_count, pending_destination
                         )
@@ -475,7 +521,7 @@ class TiledCOOReadPlan:
                 )
             compact_entry += count
         if pending_count:
-            payload_ranges.append(
+            payload_append(
                 TiledCOOPayloadRange(pending_source, pending_count, pending_destination)
             )
         return BoundTiledCOOReadPlan(
@@ -533,6 +579,32 @@ class _PackedRows(SequenceABC[_Row]):
         )
         return count // self.width
 
+    def __iter__(self) -> Iterator[_Row]:
+        raw = self.values
+        width = self.width
+        factory = self.factory
+        if isinstance(raw, bytes):
+            if width == 1:
+                view = cast(Iterable[int], memoryview(raw).cast("q"))
+                if factory is None:
+                    return cast(Iterator[_Row], iter(view))
+                return (factory(val) for val in view)
+            st = _STRUCT_BY_WIDTH.get(width) or struct.Struct(f"={width}q")
+            unpacked = cast(Iterable[tuple[int, ...]], st.iter_unpack(raw))
+            if factory is None:
+                return cast(Iterator[_Row], iter(unpacked))
+            return (factory(*row) for row in unpacked)
+        if width == 1:
+            if factory is None:
+                return cast(Iterator[_Row], iter(raw))
+            return (factory(val) for val in raw)
+        if factory is None:
+            return cast(
+                Iterator[_Row],
+                (raw[i : i + width] for i in range(0, len(raw), width)),
+            )
+        return (factory(*raw[i : i + width]) for i in range(0, len(raw), width))
+
     @overload
     def __getitem__(self, index: int) -> _Row: ...
 
@@ -540,29 +612,36 @@ class _PackedRows(SequenceABC[_Row]):
     def __getitem__(self, index: slice) -> tuple[_Row, ...]: ...
 
     def __getitem__(self, index: int | slice) -> _Row | tuple[_Row, ...]:
+        raw = self.values
+        width = self.width
+        factory = self.factory
+        if isinstance(raw, bytes):
+            length = (len(raw) // 8) // width
+            if isinstance(index, slice):
+                return tuple(self[i] for i in range(*index.indices(length)))
+            if index < 0:
+                index += length
+            if not 0 <= index < length:
+                raise IndexError(index)
+            if width == 1:
+                val = _UNPACK_Q(raw, index * 8)[0]
+                return cast(_Row, factory(val) if factory is not None else val)
+            st = _STRUCT_BY_WIDTH.get(width) or struct.Struct(f"={width}q")
+            row = cast(tuple[int, ...], st.unpack_from(raw, index * width * 8))
+            return cast(_Row, factory(*row) if factory is not None else row)
+        length = len(raw) // width
         if isinstance(index, slice):
-            return tuple(self[i] for i in range(*index.indices(len(self))))
+            return tuple(self[i] for i in range(*index.indices(length)))
         if index < 0:
-            index += len(self)
-        if not 0 <= index < len(self):
+            index += length
+        if not 0 <= index < length:
             raise IndexError(index)
-        values = (
-            memoryview(self.values).cast("q")
-            if isinstance(self.values, bytes)
-            else self.values
-        )
-        start = index * self.width
-        row = tuple(values[start : start + self.width])
-        return cast(
-            _Row,
-            (
-                self.factory(*row)
-                if self.factory
-                else row[0]
-                if self.width == 1
-                else row
-            ),
-        )
+        if width == 1:
+            val = raw[index]
+            return cast(_Row, factory(val) if factory is not None else val)
+        start = index * width
+        row = raw[start : start + width]
+        return cast(_Row, factory(*row) if factory is not None else row)
 
 
 @dataclass(frozen=True)
@@ -616,7 +695,120 @@ class CompactTiledCOOReadPlan:
     def compact(self) -> CompactTiledCOOReadPlan:
         return self
 
-    bind_dense = TiledCOOReadPlan.bind_dense
+    def bind_dense(
+        self, records: Sequence[int] | None, itemsize: int
+    ) -> tuple[TiledCOODenseFragment, ...]:
+        if type(itemsize) is not int or itemsize <= 0:
+            raise ValueError("dense itemsize must be a positive integer")
+        dense_geom = self._dense_geometry
+        raw_rows = dense_geom.rows.values
+        target_ids = dense_geom.target_ids
+        if not isinstance(raw_rows, bytes) or (
+            len(target_ids) > 1
+            and any(a >= b for a, b in zip(target_ids, target_ids[1:]))
+        ):
+            return TiledCOOReadPlan.bind_dense(
+                cast(TiledCOOReadPlan, self), records, itemsize
+            )
+        raw_numels = self.record_numels.values
+        numels: Sequence[int] = (
+            cast(Sequence[int], memoryview(raw_numels).cast("q"))
+            if isinstance(raw_numels, bytes)
+            else raw_numels
+        )
+        num_records = len(numels)
+        raw_starts = dense_geom.starts.values
+        starts: Sequence[int] = (
+            cast(Sequence[int], memoryview(raw_starts).cast("q"))
+            if isinstance(raw_starts, bytes)
+            else raw_starts
+        )
+        check_index = records is not None
+        record_iter: Iterable[int] = range(num_records) if records is None else records
+
+        raw_fragments: list[tuple[int, int, int, int, int, int, int, int, int]] = []
+        append_frag = raw_fragments.append
+        unpack_8q = _UNPACK_8Q
+        base = 0
+        seq = 0
+        for record_index in record_iter:
+            if check_index and (
+                type(record_index) is not int or not 0 <= record_index < num_records
+            ):
+                raise ValueError("dense record index is outside the source directory")
+            s0 = starts[record_index]
+            s1 = starts[record_index + 1]
+            for row_index in range(s0, s1):
+                sro, rc, sre, tidx, tro, tco, sco, cc = unpack_8q(
+                    raw_rows, row_index * 64
+                )
+                append_frag(
+                    (tidx, (base + sro) * itemsize, seq, rc, sre, tro, tco, sco, cc)
+                )
+                seq += 1
+            base += numels[record_index]
+
+        if not raw_fragments:
+            return ()
+        raw_fragments.sort()
+        merged: list[TiledCOODenseFragment] = []
+        merged_append = merged.append
+        it = iter(raw_fragments)
+        p_tidx, p_sbo, _, p_rc, p_sre, p_tro, p_tco, p_sco, p_cc = next(it)
+        p_sbc = p_rc * p_sre * itemsize
+        for tidx, sbo, _, rc, sre, tro, tco, sco, cc in it:
+            sbc = rc * sre * itemsize
+            if (
+                p_tidx == tidx
+                and p_sbo + p_sbc == sbo
+                and p_tro + p_rc == tro
+                and p_sre == sre
+                and p_tco == tco
+                and p_sco == sco
+                and p_cc == cc
+            ):
+                p_sbc += sbc
+                p_rc += rc
+            else:
+                merged_append(
+                    TiledCOODenseFragment(
+                        p_sbo,
+                        p_sbc,
+                        p_rc,
+                        p_sre,
+                        target_ids[p_tidx],
+                        p_tro,
+                        p_tco,
+                        p_sco,
+                        p_cc,
+                    )
+                )
+                p_tidx, p_sbo, p_sbc, p_rc, p_sre, p_tro, p_tco, p_sco, p_cc = (
+                    tidx,
+                    sbo,
+                    sbc,
+                    rc,
+                    sre,
+                    tro,
+                    tco,
+                    sco,
+                    cc,
+                )
+        merged_append(
+            TiledCOODenseFragment(
+                p_sbo,
+                p_sbc,
+                p_rc,
+                p_sre,
+                target_ids[p_tidx],
+                p_tro,
+                p_tco,
+                p_sco,
+                p_cc,
+            )
+        )
+        return tuple(merged)
+
     bind_offsets = TiledCOOReadPlan.bind_offsets
 
 

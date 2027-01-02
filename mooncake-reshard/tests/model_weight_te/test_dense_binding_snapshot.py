@@ -290,3 +290,107 @@ def test_nested_sequence_contract_is_not_widened(column, value):
     owner = ctypes.create_string_buffer(16)
     with pytest.raises(ValueError):
         snapshot(binding(owner), **{column: (value,)})
+
+
+@pytest.mark.parametrize(
+    "snap_override,frag_override",
+    [
+        ({"addresses": (True,)}, {"address": True}),
+        ({"nbytes": (False,)}, {"nbytes": False}),
+        ({"itemsizes": (True,)}, {"itemsize": True}),
+        ({"storage_offsets": (True,)}, {"storage_offset_bytes": True}),
+        ({"local_shapes": ((2, True),)}, {"local_shape": (2, True)}),
+        ({"strides_bytes": ((3, False),)}, {"strides_bytes": (3, False)}),
+        ({"strides_bytes": ((0, 1),)}, {"strides_bytes": (0, 1)}),
+        ({"devices": ("",)}, {"device": ""}),
+        ({"addresses": (123456,)}, {"address": 123456}),
+        ({"nbytes": (17,)}, {"nbytes": 17}),
+    ],
+)
+def test_snapshot_exact_value_error_parity_with_runtime_binding_fragment(
+    snap_override, frag_override
+):
+    owner = ctypes.create_string_buffer(16)
+    view = binding(owner)
+    with pytest.raises(ValueError) as frag_exc:
+        replace(view, **frag_override)
+    with pytest.raises(ValueError) as snap_exc:
+        snapshot(view, **snap_override)
+    assert str(snap_exc.value) == str(frag_exc.value)
+
+
+@pytest.mark.parametrize(
+    "changes,expected_message",
+    [
+        (
+            {"local_shapes": ((6,),), "strides_bytes": ((1,),)},
+            "Canonical target views must be rank two",
+        ),
+        (
+            {"local_shapes": ((1, 2, 3),), "strides_bytes": ((6, 3, 1),)},
+            "Canonical target views must be rank two",
+        ),
+        (
+            {"strides_bytes": ((6, 2),)},
+            "Target innermost dimension must have unit stride",
+        ),
+        ({"strides_bytes": ((16, 1),)}, "Target view exceeds its allocation"),
+        ({"allocation_indices": (True,)}, "Invalid allocation index"),
+        ({"allocation_indices": (1,)}, "Invalid allocation index"),
+    ],
+)
+def test_snapshot_rank2_and_index_exact_error_messages(changes, expected_message):
+    owner = ctypes.create_string_buffer(16)
+    with pytest.raises(ValueError) as exc:
+        snapshot(binding(owner), **changes)
+    assert str(exc.value) == expected_message
+
+
+@pytest.mark.parametrize(
+    "shape,raw_stride,itemsize,expected_stride,cap",
+    [
+        ((1, 1), (0, 0), 2, (2, 2), 16),
+        ((1, 1), (2, 2), 2, (2, 2), 16),
+        ((4, 1), (8, 0), 2, (8, 2), 32),
+        ((4, 1), (8, 2), 2, (8, 2), 32),
+        ((1, 6), (0, 2), 2, (12, 2), 16),
+        ((1, 6), (12, 2), 2, (12, 2), 16),
+    ],
+)
+def test_singleton_stride_normalization_tuple_and_mutable_list_freezing(
+    shape, raw_stride, itemsize, expected_stride, cap
+):
+    owner = ctypes.create_string_buffer(cap)
+    base = ctypes.addressof(owner)
+    view = RuntimeBindingFragment(
+        "v",
+        "r",
+        base,
+        shape[0] * shape[1] * itemsize,
+        "w",
+        "e",
+        "cpu",
+        itemsize,
+        shape,
+        raw_stride,
+        base,
+        cap,
+        0,
+        owner,
+    )
+    assert view.strides_bytes == expected_stride
+    snap_tuple = snapshot(view, local_shapes=(shape,), strides_bytes=(raw_stride,))
+    assert (snap_tuple.local_shapes, snap_tuple.strides_bytes) == (
+        (shape,),
+        (expected_stride,),
+    )
+
+    shape_list, stride_list = [list(shape)], [list(raw_stride)]
+    snap_list = snapshot(view, local_shapes=shape_list, strides_bytes=stride_list)
+    shape_list[0][0] = stride_list[0][0] = 999
+    assert (snap_list.local_shapes, snap_list.strides_bytes) == (
+        (shape,),
+        (expected_stride,),
+    )
+    assert type(snap_list.local_shapes[0]) is tuple
+    assert type(snap_list.strides_bytes[0]) is tuple
