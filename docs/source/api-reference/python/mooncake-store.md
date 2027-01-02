@@ -668,6 +668,11 @@ staging because the caller can reuse them as soon as the read returns. The
 reader shares up to 64 MiB of idle staging across peers. Active operations and
 quarantined buffers are outside this limit.
 
+For each owner, `BatchGet` groups up to 1,024 targets and 8 GiB per WRITE
+request. If a single target exceeds 8 GiB, the reader issues a separate READ
+for that target and keeps the other targets on the WRITE path. In strict mode
+the reader rejects that owner's batch before submitting any of its WRITEs.
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `MC_STORE_READ_VIA_WRITE` | `0` | Enable owner-push for eligible GETs |
@@ -688,17 +693,20 @@ Invalid timeouts and nonpositive sizes or counts use their defaults.
 Positive sizes and counts are clamped to the listed bounds.
 
 **Reader-side aggregate budget:** a reader can bound owner-push fan-in when
-many owners push into one reader. Each active owner reserves
-`min(owner window, its in-flight request bytes)`, where the owner window is the
-owner's gather pipeline capacity (`workers × chunk_bytes × pipeline_depth`);
-concurrent requests to the same owner share that account. Configure the reader
-process with:
+many owners push into one reader. Requests to the same owner share a reservation
+of `min(owner window, in-flight bytes + unexpired charges)`. The owner window
+is its gather pipeline capacity (`workers × chunk_bytes × pipeline_depth`).
+If a fence cannot confirm completion, the reader keeps the request's byte
+charge for one second to account for residual traffic. Expiry frees the owner's
+slot if it has no other charges or active requests. The destination buffer
+remains quarantined.
+
+The reader process accepts the following settings.
 
 - `MC_STORE_OWNER_PUSH_READER_BUDGET_BYTES` — maximum reserved bytes across all
-  active owners (0 disables this cap). This is the actual admitted in-flight
-  byte budget and may be smaller than one owner window; a request whose
-  reservation alone exceeds the budget is rejected immediately in enforce
-  mode.
+  active owners (0 disables this cap). The budget may be smaller than one
+  owner window. Enforce mode immediately rejects any request whose reservation
+  alone exceeds the budget.
 - `MC_STORE_OWNER_PUSH_READER_MAX_INFLIGHT_OPS` — maximum concurrent
   owner-push operations across all owners (0 disables this cap).
 - `MC_STORE_OWNER_PUSH_READER_MAX_INFLIGHT_PER_OWNER` — maximum concurrent
@@ -710,10 +718,10 @@ process with:
 - `MC_STORE_OWNER_PUSH_BUDGET_OBSERVE=1` — count over-budget admissions without
   blocking or rejecting them.
 
-The budget is per reader `Client` instance, not per host or cluster. Admissions
-wait in arrival order while skipping owners blocked by their per-owner limit,
-so one owner does not stall requests for other owners; each granted waiter is
-woken directly instead of broadcasting to the whole queue. In enforce mode,
+Each reader `Client` has its own budget. Requests wait in arrival order.
+Only a per-owner concurrency limit allows other owners to proceed first.
+When a request hits a reader-wide limit, later requests wait for capacity
+to drain or for that request to time out. In enforce mode,
 owners that predate the gather info RPC are rejected. Rejected admissions
 follow the normal no-fallback rules, so strict owner-push mode returns
 `TRANSFER_FAIL` instead of reader-initiated READs.

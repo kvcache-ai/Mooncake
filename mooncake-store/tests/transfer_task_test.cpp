@@ -902,6 +902,47 @@ TEST_F(TransferTaskTest, OwnerPushBatchBoundsBytesBeforeSubmittingWrites) {
     EXPECT_EQ(bytes, (std::vector<uint64_t>{limit, limit}));
 }
 
+TEST_F(TransferTaskTest, NonStrictBatchIsolatesOversizedTargetsForFallback) {
+    ScopedEnvVar enabled("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar strict("MC_STORE_READ_VIA_WRITE_STRICT", "0");
+    ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+    ScopedGatherConfigReset reset;
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort());
+    std::vector<std::vector<uint64_t>> chunks;
+    submitter.setWriteReadBatchSubmitter(
+        [&](const auto&, const auto& targets, const auto& fallback) {
+            EXPECT_TRUE(fallback);
+            chunks.emplace_back();
+            for (const auto& target : targets)
+                chunks.back().push_back(target.length);
+            // Record the fallback scope without allocating an 8 GiB buffer.
+            return store::MakeFailedReadFuture(ErrorCode::OK);
+        });
+    constexpr auto big = store::kMaxGatherBatchBytes + 1;
+    const std::vector<uint64_t> sizes{1, 2, big, big, 3};
+    std::vector<Replica::Descriptor> replicas(sizes.size());
+    std::vector<std::vector<Slice>> batch(sizes.size());
+    std::vector<char> destinations(sizes.size());
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        replicas[i].status = ReplicaStatus::COMPLETE;
+        auto& handle = replicas[i].get_memory_descriptor().buffer_descriptor;
+        handle.transport_endpoint_ = "owner";
+        handle.protocol_ = "rdma";
+        handle.buffer_address_ = 4096;
+        handle.size_ = sizes[i];
+        batch[i].push_back({&destinations[i], sizes[i]});
+    }
+    auto future =
+        submitter.submit_batch(replicas, batch, TransferRequest::READ);
+    ASSERT_TRUE(future);
+    EXPECT_EQ(future->get(), ErrorCode::OK);
+    EXPECT_EQ(chunks,
+              (std::vector<std::vector<uint64_t>>{{1, 2}, {big}, {big}, {3}}));
+}
+
 TEST_F(TransferTaskTest, StrictRangeValidationPrecedesRouting) {
     ScopedEnvVar enabled("MC_STORE_READ_VIA_WRITE", "1");
     ScopedEnvVar mode("MC_STORE_READ_VIA_WRITE_STRICT", "1");

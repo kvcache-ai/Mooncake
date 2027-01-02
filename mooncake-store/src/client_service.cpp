@@ -1390,6 +1390,9 @@ void Client::InitTransferSubmitter() {
                 std::vector<store::GatherReadTarget> gather_targets;
                 gather_targets.reserve(targets.size());
                 for (const auto& target : targets) {
+                    // Skip session and budget admission for a READ-only target.
+                    if (target.length > store::kMaxGatherBatchBytes)
+                        return std::nullopt;
                     gather_targets.push_back(
                         {reinterpret_cast<uint64_t>(target.destination),
                          target.length,

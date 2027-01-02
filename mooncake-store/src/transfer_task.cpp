@@ -1319,8 +1319,8 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         }
         if (same_endpoint && !write_targets.empty()) {
             const bool strict = store::ForceReadViaWriteNoFallback();
-            // Reject an indivisible target before any sibling can write.
-            if (oversized_target)
+            // Strict reads cannot fall back. Fail before any sibling writes.
+            if (strict && oversized_target)
                 return store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
             std::vector<TransferFuture> chunks;
             for (size_t i = 0; i < write_targets.size();) {
@@ -1332,6 +1332,8 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
                            store::kMaxGatherBatchBytes - bytes) {
                     bytes += write_targets[end++].length;
                 }
+                // Isolate an oversized target so only it falls back to READ.
+                if (end == i) ++end;
                 std::vector<WriteReadBatchTarget> part(
                     write_targets.begin() + i, write_targets.begin() + end);
                 WriteReadFallback fallback;

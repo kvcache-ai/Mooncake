@@ -37,9 +37,9 @@ struct OwnerPushBudgetConfig {
 
 struct OwnerPushBudgetState;
 
-// A reader-side reservation for one in-flight owner-push operation. The
-// reservation remains accounted while the owner may still be writing:
-// Quarantine() keeps it charged after an Unknown result or fence timeout.
+// A reader-side reservation for one in-flight owner-push operation.
+// Quarantine() retains the load estimate briefly after a lost completion.
+// Expiry has no effect on the lifetime of the quarantined destination.
 class OwnerPushBudgetLease {
    public:
     OwnerPushBudgetLease();
@@ -68,9 +68,8 @@ class OwnerPushBudgetLease {
     std::atomic<bool> active_{true};
 };
 
-// Per-reader admission control for owner-push data. It reserves an owner's
-// max in-flight window at admission time, so a successful reservation bounds
-// the aggregate bytes all active owners can have outstanding at this reader.
+// Per-reader admission control for owner-push data. Each owner reserves its
+// active and recently quarantined request bytes, capped at its pipeline window.
 class OwnerPushBudget {
    public:
     struct Snapshot {
@@ -90,12 +89,9 @@ class OwnerPushBudget {
     explicit OwnerPushBudget(OwnerPushBudgetConfig config);
     static std::shared_ptr<OwnerPushBudget> FromEnvironment();
 
-    // Reserves min(owner_window_bytes, current active requested bytes +
-    // request_bytes) for |owner|. max_bytes limits the actual admitted bytes
-    // across owners and may be smaller than owner_window_bytes; the check is
-    // based on the bytes that can actually be in flight. Returns null when the
-    // budget is disabled, the owner window is invalid, the admission is
-    // rejected, or the admission wait times out.
+    // Charge request_bytes to |owner|. The aggregate max_bytes limit can
+    // be smaller than one owner window. Returns null for a disabled budget,
+    // invalid input, rejection or timeout.
     std::shared_ptr<OwnerPushBudgetLease> Acquire(const std::string& owner,
                                                   uint64_t owner_window_bytes,
                                                   uint64_t request_bytes);

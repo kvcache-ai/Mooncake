@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <deque>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -32,6 +33,17 @@ uint64_t SaturatingSub(uint64_t lhs, uint64_t rhs) {
 
 struct OwnerPushBudgetState
     : std::enable_shared_from_this<OwnerPushBudgetState> {
+    using Clock = std::chrono::steady_clock;
+
+    // This grace period estimates residual NIC load. It never authorizes
+    // reuse of a destination whose write outcome is unknown.
+    static constexpr auto kChargeGrace = std::chrono::seconds(1);
+    struct Charge {
+        Clock::time_point expires;
+        std::string owner;
+        uint64_t bytes;
+    };
+
     struct Account {
         uint32_t active_ops = 0;
         uint64_t window_bytes = 0;
@@ -42,6 +54,7 @@ struct OwnerPushBudgetState
 
     struct Waiter {
         std::condition_variable cv;
+        Clock::time_point wake_at;
         bool granted = false;
         std::string owner;
         uint64_t owner_window_bytes = 0;
@@ -77,9 +90,12 @@ struct OwnerPushBudgetState
         bool owner_inflight_full = false;
         bool bytes_full = false;
 
+        bool globallyBlocked() const {
+            return owners_full || inflight_full || bytes_full;
+        }
+
         bool blocked() const {
-            return owners_full || inflight_full || owner_inflight_full ||
-                   bytes_full;
+            return globallyBlocked() || owner_inflight_full;
         }
     };
 
@@ -141,16 +157,33 @@ struct OwnerPushBudgetState
             shared_from_this(), owner, request_bytes, new_reserved));
     }
 
-    // Grant as many queued waiters as currently fit. Scanning in FIFO order
-    // skips a waiter blocked by its per-owner limit instead of blocking a
-    // different owner behind it. Each granted waiter is notified directly so a
-    // release does not wake the whole queue at once.
+    void ExpireChargesLocked() {
+        if (charges.empty()) return;
+        const auto now = Clock::now();
+        while (!charges.empty() && charges.front().expires <= now) {
+            const auto& charge = charges.front();
+            auto& account = accounts.at(charge.owner);
+            account.quarantined_bytes =
+                SaturatingSub(account.quarantined_bytes, charge.bytes);
+            ApplyReservedDelta(account, account.reserved_bytes,
+                               ReservedFor(account, account.window_bytes));
+            if (!account.active_ops && !account.quarantined_bytes)
+                accounts.erase(charge.owner);
+            charges.pop_front();
+        }
+    }
+
+    // A global limit needs capacity to drain. Only a per-owner limit
+    // allows requests for other owners to pass an older waiter.
     void DispatchLocked() {
+        ExpireChargesLocked();
         for (auto it = waiters.begin(); it != waiters.end();) {
             Waiter* waiter = *it;
-            if (Evaluate(waiter->owner, waiter->owner_window_bytes,
-                         waiter->request_bytes)
-                    .blocked()) {
+            const auto admission =
+                Evaluate(waiter->owner, waiter->owner_window_bytes,
+                         waiter->request_bytes);
+            if (admission.globallyBlocked()) break;
+            if (admission.owner_inflight_full) {
                 ++it;
                 continue;
             }
@@ -162,6 +195,14 @@ struct OwnerPushBudgetState
             it = waiters.erase(it);
             cv->notify_one();
         }
+        // The oldest remaining waiter handles the next expiry, even when
+        // the charge was added after it went to sleep. No timer thread or
+        // further release is needed to restart the queue.
+        if (!waiters.empty() && !charges.empty() &&
+            waiters.front()->wake_at > charges.front().expires) {
+            waiters.front()->wake_at = charges.front().expires;
+            waiters.front()->cv.notify_one();
+        }
     }
 
     std::shared_ptr<OwnerPushBudgetLease> Acquire(const std::string& owner,
@@ -171,6 +212,7 @@ struct OwnerPushBudgetState
             return nullptr;
 
         std::unique_lock lock(mutex);
+        ExpireChargesLocked();
         if (!config.observe_only && config.max_bytes > 0) {
             const auto it = accounts.find(owner);
             const uint64_t window =
@@ -207,10 +249,9 @@ struct OwnerPushBudgetState
         waiter.owner = owner;
         waiter.owner_window_bytes = owner_window_bytes;
         waiter.request_bytes = request_bytes;
+        const auto deadline = Clock::now() + config.wait_timeout;
+        waiter.wake_at = deadline;
         waiters.push_back(&waiter);
-
-        const auto deadline =
-            std::chrono::steady_clock::now() + config.wait_timeout;
         bool waited = false;
         DispatchLocked();
         while (!waiter.granted) {
@@ -228,9 +269,16 @@ struct OwnerPushBudgetState
                 ++wait_calls;
                 waited = true;
             }
-            const auto status = waiter.cv.wait_until(lock, deadline);
+            // DispatchLocked may shorten wake_at while the lock is released.
+            const auto wake_at = waiter.wake_at;
+            const auto status = waiter.cv.wait_until(lock, wake_at);
             if (waiter.granted) break;
             if (status == std::cv_status::timeout) {
+                if (wake_at < deadline && Clock::now() < deadline) {
+                    waiter.wake_at = deadline;
+                    DispatchLocked();
+                    continue;
+                }
                 ++wait_timeouts;
                 LOG_FIRST_N(WARNING, 8)
                     << "Owner-push reader budget wait timed out for " << owner
@@ -245,12 +293,15 @@ struct OwnerPushBudgetState
         }
         if (!waiter.granted) {
             waiters.remove(&waiter);
+            // A timed-out head may have been holding back a smaller request.
+            DispatchLocked();
             return nullptr;
         }
         return std::move(waiter.lease);
     }
 
-    void Release(const std::string& owner, uint64_t request_bytes) {
+    void Finish(const std::string& owner, uint64_t request_bytes,
+                bool quarantine) {
         std::unique_lock lock(mutex);
         const auto it = accounts.find(owner);
         if (it == accounts.end()) return;
@@ -262,6 +313,14 @@ struct OwnerPushBudgetState
         }
         account.active_requested =
             SaturatingSub(account.active_requested, request_bytes);
+        if (quarantine) {
+            // Each charge expires independently, including repeated losses
+            // on a still-active endpoint. The fixed grace keeps FIFO order.
+            charges.push_back(
+                {Clock::now() + kChargeGrace, owner, request_bytes});
+            account.quarantined_bytes =
+                SaturatingAdd(account.quarantined_bytes, request_bytes);
+        }
         const uint64_t new_reserved =
             ReservedFor(account, account.window_bytes);
         ApplyReservedDelta(account, old_reserved, new_reserved);
@@ -270,30 +329,9 @@ struct OwnerPushBudgetState
         DispatchLocked();
     }
 
-    void Quarantine(const std::string& owner, uint64_t request_bytes) {
-        std::unique_lock lock(mutex);
-        const auto it = accounts.find(owner);
-        if (it == accounts.end()) return;
-        Account& account = it->second;
-        const uint64_t old_reserved = account.reserved_bytes;
-        if (account.active_ops > 0) {
-            --account.active_ops;
-            total_active_ops = SaturatingSub(total_active_ops, 1);
-        }
-        account.active_requested =
-            SaturatingSub(account.active_requested, request_bytes);
-        account.quarantined_bytes =
-            SaturatingAdd(account.quarantined_bytes, request_bytes);
-        const uint64_t new_reserved =
-            ReservedFor(account, account.window_bytes);
-        ApplyReservedDelta(account, old_reserved, new_reserved);
-        // Keep the account and its reservation charged: fence timeout means
-        // the owner may still have writes in flight.
-        DispatchLocked();
-    }
-
-    OwnerPushBudget::Snapshot GetSnapshot() const {
+    OwnerPushBudget::Snapshot GetSnapshot() {
         std::lock_guard lock(mutex);
+        ExpireChargesLocked();
         OwnerPushBudget::Snapshot snapshot;
         snapshot.limit_bytes = config.max_bytes;
         snapshot.limit_active_owners = config.max_active_owners;
@@ -312,9 +350,10 @@ struct OwnerPushBudgetState
         return snapshot;
     }
 
-    mutable std::mutex mutex;
+    std::mutex mutex;
     OwnerPushBudgetConfig config;
     std::unordered_map<std::string, Account> accounts;
+    std::deque<Charge> charges;
     std::list<Waiter*> waiters;
     uint64_t total_reserved = 0;
     uint64_t total_active_ops = 0;
@@ -389,12 +428,12 @@ OwnerPushBudgetLease::~OwnerPushBudgetLease() { Release(); }
 
 void OwnerPushBudgetLease::Release() {
     if (!state_ || !active_.exchange(false)) return;
-    state_->Release(owner_, request_bytes_);
+    state_->Finish(owner_, request_bytes_, /*quarantine=*/false);
 }
 
 void OwnerPushBudgetLease::Quarantine() {
     if (!state_ || !active_.exchange(false)) return;
-    state_->Quarantine(owner_, request_bytes_);
+    state_->Finish(owner_, request_bytes_, /*quarantine=*/true);
 }
 
 bool OwnerPushBudgetLease::active() const { return active_.load(); }

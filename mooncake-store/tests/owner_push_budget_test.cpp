@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <optional>
 #include <string>
 #include <thread>
@@ -337,6 +338,42 @@ TEST(OwnerPushBudgetTest, FairFifoWaiterOrdering) {
     EXPECT_EQ(budget.GetSnapshot().inflight_ops, 0u);
 }
 
+TEST(OwnerPushBudgetTest, GlobalLimitsDoNotLetNewRequestsBypassWaiters) {
+    for (bool limit_owners : {true, false}) {
+        SCOPED_TRACE(limit_owners);
+        auto config =
+            limit_owners ? Config(0, 1, 3000) : Config(2 * kMiB, 0, 3000);
+        OwnerPushBudget budget(config);
+        auto held = budget.Acquire("busy", kWindow, kMiB);
+        ASSERT_NE(held, nullptr);
+        auto first = std::async(std::launch::async, [&] {
+            return budget.Acquire("new", kWindow, 2 * kMiB);
+        });
+        ASSERT_TRUE(
+            WaitUntil([&] { return budget.GetSnapshot().wait_calls == 1; }));
+
+        // Another request for the busy owner fits right now, but granting
+        // it would keep the older waiter from ever getting enough capacity.
+        auto later = std::async(std::launch::async, [&] {
+            return budget.Acquire("busy", kWindow, kMiB);
+        });
+        ASSERT_TRUE(WaitUntil([&] {
+            return budget.GetSnapshot().wait_calls == 2 ||
+                   later.wait_for(std::chrono::seconds(0)) ==
+                       std::future_status::ready;
+        }));
+        ASSERT_EQ(budget.GetSnapshot().wait_calls, 2u);
+        held->Release();
+        auto granted = first.get();
+        ASSERT_NE(granted, nullptr);
+        EXPECT_EQ(later.wait_for(std::chrono::seconds(0)),
+                  std::future_status::timeout);
+        granted->Release();
+        EXPECT_NE(later.get(), nullptr);
+        EXPECT_EQ(budget.GetSnapshot().wait_timeouts, 0u);
+    }
+}
+
 TEST(OwnerPushBudgetTest, FairDispatchSkipsBlockedOwner) {
     auto budget =
         OwnerPushBudget(Config(2 * kMiB, 0, 5000, false, /*max_inflight_ops=*/0,
@@ -491,6 +528,49 @@ TEST(OwnerPushBudgetTest, QuarantineKeepsReservationCharged) {
     other->Release();
     EXPECT_EQ(budget.GetSnapshot().reserved_bytes, kMiB);
     EXPECT_EQ(budget.GetSnapshot().quarantined_owners, 1u);
+}
+
+TEST(OwnerPushBudgetTest, ExpiredChargeWakesWaiterForRestartedOwner) {
+    OwnerPushBudget budget(Config(kMiB, 1, 3000));
+    auto lost = budget.Acquire("host:1000", kWindow, kMiB);
+    ASSERT_NE(lost, nullptr);
+    auto restarted = std::async(std::launch::async, [&] {
+        return budget.Acquire("host:2000", kWindow, kMiB);
+    });
+    ASSERT_TRUE(
+        WaitUntil([&] { return budget.GetSnapshot().wait_calls == 1; }));
+    lost->Quarantine();
+    EXPECT_EQ(budget.GetSnapshot().quarantined_owners, 1u);
+
+    // No subsequent release or admission can wake the waiter.
+    auto lease = restarted.get();
+    ASSERT_NE(lease, nullptr);
+    auto snapshot = budget.GetSnapshot();
+    EXPECT_EQ(snapshot.quarantined_owners, 0u);
+    EXPECT_EQ(snapshot.active_owners, 1u);
+    EXPECT_EQ(snapshot.reserved_bytes, kMiB);
+    EXPECT_EQ(snapshot.wait_timeouts, 0u);
+    lease->Release();
+    EXPECT_EQ(budget.GetSnapshot().reserved_bytes, 0u);
+}
+
+TEST(OwnerPushBudgetTest, ExpiryPreservesLiveBytesOnTheSameOwner) {
+    OwnerPushBudget budget(Config(2 * kMiB));
+    auto live = budget.Acquire("owner", kWindow, kMiB);
+    auto lost = budget.Acquire("owner", kWindow, kMiB);
+    ASSERT_NE(live, nullptr);
+    ASSERT_NE(lost, nullptr);
+    lost->Quarantine();
+    EXPECT_EQ(budget.GetSnapshot().reserved_bytes, 2 * kMiB);
+    ASSERT_TRUE(
+        WaitUntil([&] { return budget.GetSnapshot().quarantined_owners == 0; },
+                  std::chrono::seconds(3)));
+    auto snapshot = budget.GetSnapshot();
+    EXPECT_EQ(snapshot.reserved_bytes, kMiB);
+    EXPECT_EQ(snapshot.active_owners, 1u);
+    EXPECT_EQ(snapshot.inflight_ops, 1u);
+    live->Release();
+    EXPECT_EQ(budget.GetSnapshot().active_owners, 0u);
 }
 
 TEST(OwnerPushBudgetTest, SnapshotReportsLimits) {
