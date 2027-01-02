@@ -949,11 +949,6 @@ fn range_size_class_floor(len: usize) -> usize {
     }
 }
 
-fn range_size_class_width(class: u16) -> usize {
-    let k = (class / 8) as usize;
-    1usize << k.saturating_sub(3)
-}
-
 fn range_size_class_upper_bound(class: u16) -> usize {
     let k = (class / 8) as usize;
     let sub = (class % 8) as usize;
@@ -1189,10 +1184,8 @@ impl ScratchFreeRangeTree {
                 let mut best_offset: Option<usize> = None;
                 let mut upper_bound = usize::MAX;
 
-                for (&class, offsets) in by_class.range((target_class + 1)..) {
-                    let check_first_only =
-                        aligned_fast || range_size_class_width(class) >= alignment;
-                    if check_first_only {
+                for (_, offsets) in by_class.range((target_class + 1)..) {
+                    if aligned_fast {
                         if let Some(&first_off) = offsets.first() {
                             if first_off < upper_bound {
                                 let &len =
@@ -4139,6 +4132,65 @@ mod tests {
         drop(full);
         drop(state);
         let _ = transport;
+    }
+
+    #[test]
+    fn scratch_indexed_unaligned_class_head_does_not_skip_aligned_fit() {
+        let alignment = 64;
+        // Sub-case 1: larger tail exists at 68,672 -> must pick exact first-fit 2,112, not 68,672.
+        // Sub-case 2: no larger tail -> must still find 2,112 instead of failing with exhaustion.
+        for has_tail in [true, false] {
+            let capacity = if has_tail { 256 * 1024 } else { 68_672 };
+            let region = RegisteredRegion {
+                base_addr: 0x30_0000,
+                capacity,
+                alignment,
+                target_chunks: Vec::new(),
+                owner: RegionOwner::Transport,
+            };
+            let mut state = super::ScratchRegionState::with_alignment(capacity, alignment);
+
+            // Carve an isolated [64, 1024) gap guarded by aligned [0, 64) and [1024, 2048).
+            let (_, guard_lo) = state.reserve(&region, 0, 64).unwrap();
+            assert_eq!(guard_lo.offset, 0);
+            let (_, gap_slot) = state.reserve(&region, 0, 960).unwrap();
+            assert_eq!(gap_slot.offset, 64);
+            let (_, guard_hi) = state.reserve(&region, 0, 1024).unwrap();
+            assert_eq!(guard_hi.offset, 1024);
+
+            // Carve 65 aligned 960B free ranges in class 79 (floor=960, width=64 == alignment),
+            // each separated by a 64B guard, starting at offset 2112 (so [2048, 2112) is guard).
+            let (_, first_guard) = state.reserve(&region, 0, 64).unwrap();
+            assert_eq!(first_guard.offset, 2048);
+            let mut blocks = Vec::with_capacity(130);
+            for _ in 0..65 {
+                let (_, slot) = state.reserve(&region, 0, 960).unwrap();
+                blocks.push(slot);
+                let (_, sep) = state.reserve(&region, 0, 64).unwrap();
+                blocks.push(sep);
+            }
+            assert_eq!(blocks[0].offset, 2112);
+            for idx in (0..blocks.len()).step_by(2) {
+                let res = blocks[idx];
+                state.release(res);
+            }
+
+            // Release an unaligned 959B span at offset 65 (fills [65, 1024), class 79, width 64 == alignment).
+            // Aligning 65 up to 128 needs 1088 > 1024, so (65, 959) does not fit 960 bytes.
+            state.release(super::ScratchRegionReservation {
+                region_index: 0,
+                offset: 65,
+                len: 959,
+            });
+
+            // Exact first-fit-by-offset must scan past the unaligned class head at 65 and pick 2112.
+            let (alloc, res) = state
+                .reserve(&region, 0, 960)
+                .expect("aligned 960B range at offset 2112 should be selected");
+            assert_eq!(alloc.addr as usize, region.base_addr + 2112);
+            assert_eq!((res.offset, res.len), (2112, 960));
+            let _ = (guard_lo, gap_slot, guard_hi, first_guard);
+        }
     }
 
     #[test]
