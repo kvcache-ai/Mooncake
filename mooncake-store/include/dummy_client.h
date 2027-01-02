@@ -5,9 +5,11 @@
 
 #include <atomic>
 #include <csignal>
+#include <deque>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 
 #include "client_metric.h"
@@ -380,6 +382,29 @@ class DummyClient : public PyClient {
     int hot_cache_fd_ = -1;
 
     int request_hot_cache_fd();
+
+    // Deferred release tracking for allocator-backed dummy BufferHandles.
+    // Failed releases (e.g. during a short disconnect) are retained and
+    // replayed after reconnect, while generation tokens prevent stale releases
+    // from freeing a remounted context's live allocation.
+    struct PendingBufferRelease {
+        uint64_t dummy_addr = 0;
+        uint64_t generation = 0;
+    };
+    static constexpr size_t kMaxPendingBufferReleases = 65536;
+    static bool is_retryable_buffer_release_error(ErrorCode err);
+    void release_dummy_buffer(uint64_t dummy_addr, uint64_t generation);
+    void enqueue_pending_buffer_release(uint64_t dummy_addr,
+                                        uint64_t generation);
+    void flush_pending_buffer_releases();
+    void clear_pending_buffer_releases();
+
+    mutable std::mutex pending_buffer_releases_mutex_;
+    std::mutex flush_buffer_releases_mutex_;
+    std::deque<PendingBufferRelease> pending_buffer_releases_;
+    std::unordered_set<uint64_t> pending_buffer_release_generations_;
+    std::atomic<size_t> pending_or_flushing_releases_{0};
+    std::atomic<bool> torn_down_{false};
 
     // For high availability
     TimerScheduler ping_scheduler_{1};

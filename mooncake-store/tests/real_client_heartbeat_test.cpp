@@ -24,6 +24,13 @@ class RealClientHeartbeatTestPeer {
     static bool TryExpire(RealClient& c, const UUID& id) {
         return c.try_expire_dummy_client(id);
     }
+    static size_t ActiveHandleCount(RealClient& c, const UUID& id) {
+        std::shared_lock lock(c.dummy_client_mutex_);
+        auto it = c.shm_contexts_.find(id);
+        if (it == c.shm_contexts_.end()) return 0;
+        std::lock_guard handles_lock(it->second.handles_mutex);
+        return it->second.active_handles.size();
+    }
 };
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -254,6 +261,175 @@ TEST(RealClientHeartbeatTest, DummyAutomaticallyReregistersAfterExpiry) {
     ASSERT_TRUE(Eventually([&] { return dummy.health_check() == HC_HEALTHY; }));
     EXPECT_EQ(dummy.tearDownAll(), 0);
     EXPECT_EQ(ShmHelper::getInstance()->free(payload), 0);
+    server.stop();
+    EXPECT_EQ(real->tearDownAll(), 0);
+    master.Stop();
+}
+
+TEST(RealClientHeartbeatTest, StaleReleaseDoesNotEraseRemountedAllocation) {
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    auto client = RealClient::create();
+    ASSERT_EQ(
+        client->setup_real("127.0.0.1:" + std::to_string(getFreeTcpPort()),
+                           "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                           "tcp", "", master.master_address(), nullptr, ""),
+        0);
+
+    auto* helper = ShmHelper::getInstance();
+    constexpr size_t kSegmentSize = 4096;
+    constexpr size_t kAllocationSize = 64;
+
+    const UUID client_id{9, 1};
+    void* buffer = helper->allocate(kSegmentSize);
+    ASSERT_NE(buffer, nullptr);
+    auto shm = helper->get_shm(buffer);
+    ASSERT_TRUE(shm);
+    const auto base = reinterpret_cast<uint64_t>(buffer);
+    ASSERT_TRUE(client->map_shm_internal(dup(shm->fd), base, shm->size, true,
+                                         client_id));
+
+    auto old = client->allocate_buffer_dummy(kAllocationSize, client_id);
+    ASSERT_TRUE(old);
+    const auto [old_addr, old_size, old_gen] = *old;
+    EXPECT_GE(old_size, kAllocationSize);
+    EXPECT_NE(old_gen, 0u);
+
+    // Expire and remount under the same UUID: allocator resets to offset 0 and
+    // reuses old_addr with a new generation.
+    Expire(*client, client_id);
+    ASSERT_TRUE(RealClientHeartbeatTestPeer::TryExpire(*client, client_id));
+    ASSERT_TRUE(client->map_shm_internal(dup(shm->fd), base, shm->size, true,
+                                         client_id));
+
+    auto fresh = client->allocate_buffer_dummy(kAllocationSize, client_id);
+    ASSERT_TRUE(fresh);
+    const auto [fresh_addr, fresh_size, fresh_gen] = *fresh;
+    ASSERT_EQ(fresh_addr, old_addr);
+    EXPECT_NE(fresh_gen, old_gen);
+
+    // Releasing with the expired generation must be rejected and leave fresh
+    // live in active_handles.
+    auto stale_release =
+        client->release_buffer_dummy(old_addr, client_id, old_gen);
+    ASSERT_FALSE(stale_release.has_value());
+    EXPECT_EQ(stale_release.error(), ErrorCode::INVALID_PARAMS);
+
+    auto third = client->allocate_buffer_dummy(kAllocationSize, client_id);
+    ASSERT_TRUE(third);
+    const auto [third_addr, third_size, third_gen] = *third;
+    EXPECT_NE(third_addr, fresh_addr);
+    EXPECT_NE(third_gen, fresh_gen);
+    EXPECT_EQ(
+        RealClientHeartbeatTestPeer::ActiveHandleCount(*client, client_id), 2u);
+
+    // Releasing with the current generation frees the handle; repeating the
+    // same release after it is already gone is a harmless no-op.
+    ASSERT_TRUE(client->release_buffer_dummy(fresh_addr, client_id, fresh_gen));
+    EXPECT_TRUE(client->release_buffer_dummy(fresh_addr, client_id, fresh_gen));
+
+    // Same-generation address reuse (e.g. a delayed retry after an ambiguous
+    // RPC timeout): stale fresh_gen must not release the reallocated owner.
+    auto reused = client->allocate_buffer_dummy(kAllocationSize, client_id);
+    ASSERT_TRUE(reused);
+    const auto [reused_addr, reused_size, reused_gen] = *reused;
+    EXPECT_EQ(reused_addr, fresh_addr);
+    EXPECT_NE(reused_gen, fresh_gen);
+    auto delayed_retry =
+        client->release_buffer_dummy(fresh_addr, client_id, fresh_gen);
+    ASSERT_FALSE(delayed_retry.has_value());
+    EXPECT_EQ(delayed_retry.error(), ErrorCode::INVALID_PARAMS);
+
+    auto fourth = client->allocate_buffer_dummy(kAllocationSize, client_id);
+    ASSERT_TRUE(fourth);
+    const auto [fourth_addr, fourth_size, fourth_gen] = *fourth;
+    EXPECT_NE(fourth_addr, reused_addr);
+    EXPECT_NE(fourth_addr, third_addr);
+
+    ASSERT_TRUE(client->release_buffer_dummy(third_addr, client_id, third_gen));
+    ASSERT_TRUE(
+        client->release_buffer_dummy(reused_addr, client_id, reused_gen));
+    ASSERT_TRUE(
+        client->release_buffer_dummy(fourth_addr, client_id, fourth_gen));
+    EXPECT_EQ(
+        RealClientHeartbeatTestPeer::ActiveHandleCount(*client, client_id), 0u);
+    ASSERT_TRUE(client->unmap_shm_internal(client_id));
+    EXPECT_EQ(helper->free(buffer), 0);
+    EXPECT_EQ(client->tearDownAll(), 0);
+    master.Stop();
+}
+
+TEST(RealClientHeartbeatTest,
+     DummyStaleHandleAfterExpiryRemountDoesNotFreeFreshAllocation) {
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    auto real = RealClient::create();
+    const auto port = getFreeTcpPort();
+    const auto endpoint = "127.0.0.1:" + std::to_string(port);
+    const auto ipc = "@heartbeat_stale_release_" + std::to_string(port);
+    ASSERT_EQ(
+        real->setup_real("127.0.0.1:" + std::to_string(getFreeTcpPort()),
+                         "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                         "tcp", "", master.master_address(), nullptr, ipc),
+        0);
+    coro_rpc::coro_rpc_server server(2, port, "127.0.0.1");
+    server.register_handler<&RealClient::service_ready_internal>(real.get());
+    server.register_handler<&RealClient::ping>(real.get());
+    server.register_handler<&RealClient::unmap_shm_internal>(real.get());
+    server.register_handler<&RealClient::allocate_buffer_dummy>(real.get());
+    server.register_handler<&RealClient::release_buffer_dummy>(real.get());
+    auto running = server.async_start();
+    ASSERT_FALSE(running.hasResult());
+
+    DummyClient dummy;
+    ASSERT_EQ(dummy.setup_dummy(16 * 1024 * 1024, 4096, endpoint, ipc), 0);
+    ASSERT_TRUE(Eventually([&] { return dummy.health_check() == HC_HEALTHY; }));
+
+    UUID id;
+    {
+        std::shared_lock lock(real->dummy_client_mutex_);
+        ASSERT_EQ(real->shm_contexts_.size(), 1u);
+        id = real->shm_contexts_.begin()->first;
+    }
+
+    auto old_handle = dummy.allocate_client_buffer(64);
+    ASSERT_TRUE(old_handle.has_value());
+    void* const old_ptr = old_handle->ptr();
+    ASSERT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real, id), 1u);
+
+    // Expire the RealClient context and let DummyClient automatically remount.
+    ASSERT_TRUE(Eventually([&] {
+        Expire(*real, id);
+        return RealClientHeartbeatTestPeer::TryExpire(*real, id);
+    }));
+    ASSERT_TRUE(Eventually([&] {
+        std::shared_lock lock(real->dummy_client_mutex_);
+        auto it = real->shm_contexts_.find(id);
+        return it != real->shm_contexts_.end() &&
+               it->second.client_buffer_allocator != nullptr;
+    }));
+    ASSERT_TRUE(Eventually([&] { return dummy.health_check() == HC_HEALTHY; }));
+
+    auto fresh_handle = dummy.allocate_client_buffer(64);
+    ASSERT_TRUE(fresh_handle.has_value());
+    ASSERT_EQ(fresh_handle->ptr(), old_ptr);
+    ASSERT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real, id), 1u);
+
+    // Destroying the stale view from the expired generation must not free the
+    // remounted live allocation.
+    old_handle.reset();
+    EXPECT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real, id), 1u);
+
+    auto third_handle = dummy.allocate_client_buffer(64);
+    ASSERT_TRUE(third_handle.has_value());
+    EXPECT_NE(third_handle->ptr(), fresh_handle->ptr());
+    EXPECT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real, id), 2u);
+
+    fresh_handle.reset();
+    third_handle.reset();
+    EXPECT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real, id), 0u);
+
+    EXPECT_EQ(dummy.tearDownAll(), 0);
     server.stop();
     EXPECT_EQ(real->tearDownAll(), 0);
     master.Stop();
