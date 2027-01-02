@@ -511,6 +511,14 @@ struct SsdMetric {
           ssd_read_latency_us("mooncake_ssd_read_latency_us",
                               "SSD BatchLoad latency per batch (us)",
                               kSsdLatencyBucket, labels),
+          ssd_read_dispatch_pending(
+              "mooncake_ssd_read_dispatch_pending",
+              "Offload read RPCs submitted but not yet started by a worker",
+              labels, 1),
+          ssd_read_dispatch_delay_us(
+              "mooncake_ssd_read_dispatch_delay_us",
+              "Offload read RPC submission to worker start (us)",
+              kSsdLatencyBucket, labels),
           ssd_write_latency_us("mooncake_ssd_write_latency_us",
                                "SSD BatchOffload latency per batch (us)",
                                kSsdLatencyBucket, labels),
@@ -539,6 +547,10 @@ struct SsdMetric {
     ylt::metric::counter_t ssd_read_ops;
     ylt::metric::counter_t ssd_write_ops;
     ylt::metric::histogram_t ssd_read_latency_us;
+    // Submission and start run on different threads. Use one gauge shard
+    // so a scrape cannot mix increments and decrements from different times.
+    ylt::metric::gauge_t ssd_read_dispatch_pending;
+    ylt::metric::histogram_t ssd_read_dispatch_delay_us;
     ylt::metric::histogram_t ssd_write_latency_us;
     ylt::metric::counter_t ssd_total_bytes;
     ylt::metric::counter_t ssd_total_ops;
@@ -561,6 +573,8 @@ struct SsdMetric {
         ssd_read_ops.serialize(str);
         ssd_write_ops.serialize(str);
         ssd_read_latency_us.serialize(str);
+        ssd_read_dispatch_pending.serialize(str);
+        ssd_read_dispatch_delay_us.serialize(str);
         ssd_write_latency_us.serialize(str);
         ssd_total_bytes.serialize(str);
         ssd_total_ops.serialize(str);
