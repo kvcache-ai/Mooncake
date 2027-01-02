@@ -68,6 +68,19 @@ NofRuntime CreateNofRuntime() {
 #endif
 }
 
+std::shared_ptr<DmaBufferAllocator> CreateNofReadAllocator(
+    const NVMeoFInitiator& initiator) {
+#ifdef USE_NOF
+    if (dynamic_cast<const SpdkInitiator*>(&initiator)) {
+        return std::make_shared<SpdkDmaAllocator>();
+    }
+#endif
+    if (initiator.GetCapabilities().requires_memory_registration) {
+        return nullptr;
+    }
+    return std::make_shared<SystemDmaAllocator>();
+}
+
 std::shared_ptr<DmaBufferAllocator> CreateDefaultDmaAllocator() {
 #ifdef USE_NOF
     if (ResolveNofBackend() == NofBackend::kNone) {

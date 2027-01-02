@@ -454,6 +454,7 @@ class MemcpyWorkerPool {
 
 struct NofQos;
 struct NofMetric;
+struct NofScatterRead;
 
 /**
  * @brief NoF operation descriptor (byte-oriented, opaque handle)
@@ -481,6 +482,8 @@ struct NofTask {
     // Optional metrics sink; wired by TransferSubmitter, nullptr when the
     // client has no metrics.
     NofMetric* metric = nullptr;
+    // Only for reads whose host slices split a disk block.
+    std::shared_ptr<NofScatterRead> scatter;
 
     NofTask(NofSegmentHandle* handle, void* buf, uint64_t byte_off,
             uint64_t byte_len, NofIOOp op_code,

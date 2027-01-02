@@ -300,6 +300,14 @@ extra_config:
   that cannot be registered at all (for example plain 4 KiB-page or device
   memory) keeps working for non-NoF transfers: the failure is logged as a
   warning instead of failing `register_buffer`.
+- For `batch_get_into_multi_buffers`, an object made of whole namespace blocks
+  can be read into disjoint host buffers even when a block spans two buffers.
+  For example, a 4 KiB block can be split across a 1 KiB buffer and a 3 KiB
+  buffer. Each such read needs a temporary DMA buffer as large as the object.
+  The worker copies to the destinations in order only after the entire read
+  succeeds. This fallback does not pad objects or change write alignment
+  requirements. Block-aligned runs still use direct DMA and require
+  registered, aligned buffers.
 - The parameters in `extra_config` should use the same Mooncake master,
   metadata server, protocol, and RDMA device as the store service.
 - Each Mooncake process component (store client, embedded-master probe) keeps

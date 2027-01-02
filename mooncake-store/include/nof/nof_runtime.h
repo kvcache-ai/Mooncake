@@ -24,6 +24,10 @@ struct NofRuntime {
 // here.
 NofRuntime CreateNofRuntime();
 
+// Match the live initiator, not a possibly changed MC_NOF_BACKEND.
+std::shared_ptr<DmaBufferAllocator> CreateNofReadAllocator(
+    const NVMeoFInitiator& initiator);
+
 // For the Python-ABI exception site (hugepage_memory_alloc/free) only:
 // creates just the DMA allocator, without constructing an initiator the
 // caller would throw away. Returns nullptr when NoF is unavailable, which
