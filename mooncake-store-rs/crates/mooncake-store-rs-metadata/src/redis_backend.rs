@@ -182,6 +182,7 @@ local ttl_ms = tonumber(ARGV[3])
 local expires_at_ms = tonumber(ARGV[4])
 local runtime_key = ARGV[5]
 local lease_field = ARGV[6]
+local current_now_ms = tonumber(ARGV[7]) or 0
 
 local function refresh_auxiliary_ttl(key)
     local current_ttl = redis.call('PTTL', key)
@@ -202,12 +203,72 @@ local function publish_hwm(candidate_epoch)
     refresh_auxiliary_ttl(hwm_key)
 end
 
-local function update_stable_runtime_index()
+local function parse_runtime_epoch(runtime_value)
+    if not runtime_value then
+        return nil
+    end
+    local epoch_str = string.match(runtime_value, ':(%d+)$')
+    if not epoch_str then
+        return nil
+    end
+    return tonumber(epoch_str)
+end
+
+local function is_lease_live_at(lease_payload, now_value)
+    if not lease_payload then
+        return false
+    end
+    local decoded = cjson.decode(lease_payload)
+    local expires_at = tonumber(decoded['expires_at_ms'] or 0)
+    return expires_at >= now_value
+end
+
+local function compute_live_max_epoch(now_value)
+    local live_max = 0
+    local index_members = redis.call('SMEMBERS', by_stable_index)
+    for _, member in ipairs(index_members) do
+        local member_epoch = tonumber(member)
+        local candidate_key = lease_key_prefix .. tostring(member)
+        local member_payload = redis.call('HGET', candidate_key, lease_field)
+        if member_payload then
+            if member_epoch and member_epoch > live_max and is_lease_live_at(member_payload, now_value) then
+                live_max = member_epoch
+            end
+        else
+            redis.call('SREM', by_stable_index, tostring(member))
+            redis.call('SREM', global_index, candidate_key)
+            redis.call('ZREM', expiry_index, candidate_key)
+        end
+    end
+    return live_max
+end
+
+local function update_stable_runtime_index(live_max_epoch, now_value)
     local lease = cjson.decode(payload)
-    if lease['state'] == 'Active' then
+    if lease['state'] ~= 'Active' then
+        if redis.call('GET', stable_key) == runtime_key then
+            redis.call('DEL', stable_key)
+        end
+        return
+    end
+
+    local current_owner = redis.call('GET', stable_key)
+    if current_owner == runtime_key then
         redis.call('SET', stable_key, runtime_key, 'PX', ttl_ms)
-    elseif redis.call('GET', stable_key) == runtime_key then
-        redis.call('DEL', stable_key)
+        return
+    end
+
+    local owner_epoch = parse_runtime_epoch(current_owner)
+    if owner_epoch and owner_epoch > new_epoch then
+        local owner_lease_key = lease_key_prefix .. tostring(owner_epoch)
+        local owner_payload = redis.call('HGET', owner_lease_key, lease_field)
+        if is_lease_live_at(owner_payload, now_value) then
+            return
+        end
+    end
+
+    if live_max_epoch <= new_epoch then
+        redis.call('SET', stable_key, runtime_key, 'PX', ttl_ms)
     end
 end
 
@@ -219,18 +280,24 @@ if redis.call('HGET', lease_key, lease_field) then
     refresh_auxiliary_ttl(by_stable_index)
     publish_hwm(new_epoch)
     redis.call('ZADD', expiry_index, expires_at_ms, lease_key)
-    update_stable_runtime_index()
+    local live_max_epoch = compute_live_max_epoch(current_now_ms)
+    update_stable_runtime_index(live_max_epoch, current_now_ms)
     return {1, ''}
 end
 
 local active_max = 0
+local live_max_epoch = 0
 local members = redis.call('SMEMBERS', by_stable_index)
 for _, member in ipairs(members) do
     local candidate_key = lease_key_prefix .. tostring(member)
-    if redis.call('HGET', candidate_key, lease_field) then
+    local candidate_payload = redis.call('HGET', candidate_key, lease_field)
+    if candidate_payload then
         local candidate = tonumber(member)
         if candidate and candidate > active_max then
             active_max = candidate
+        end
+        if candidate and candidate > live_max_epoch and is_lease_live_at(candidate_payload, current_now_ms) then
+            live_max_epoch = candidate
         end
     else
         redis.call('SREM', by_stable_index, tostring(member))
@@ -262,16 +329,18 @@ redis.call('SADD', by_stable_index, tostring(new_epoch))
 refresh_auxiliary_ttl(by_stable_index)
 publish_hwm(math.max(new_epoch, hwm_value))
 redis.call('ZADD', expiry_index, expires_at_ms, lease_key)
-update_stable_runtime_index()
+update_stable_runtime_index(live_max_epoch, current_now_ms)
 return {1, ''}
 "#;
 
 const UPDATE_CLIENT_STATE_SCRIPT: &str = r#"
 local lease_key = KEYS[1]
 local stable_key = KEYS[2]
+local lease_key_prefix = KEYS[3]
+local by_stable_index = KEYS[4]
 local next_state = ARGV[1]
 local runtime_key = ARGV[2]
-local now_ms = tonumber(ARGV[3])
+local now_ms = tonumber(ARGV[3]) or 0
 local lease_field = ARGV[4]
 
 local payload = redis.call('HGET', lease_key, lease_field)
@@ -281,21 +350,76 @@ end
 
 local ttl_ms = redis.call('PTTL', lease_key)
 local lease = cjson.decode(payload)
+local runtime_table = lease['runtime']
+local candidate_epoch = 0
+if runtime_table then
+    candidate_epoch = tonumber(runtime_table['epoch'] or 0) or 0
+end
+local candidate_expires_at_ms = tonumber(lease['expires_at_ms'] or 0)
 lease['state'] = next_state
 local next_payload = cjson.encode(lease)
-local stable_ttl_ms = tonumber(lease['expires_at_ms'] or 0) - now_ms
-if stable_ttl_ms < 1 then
-    stable_ttl_ms = 1
-end
 
 redis.call('HSET', lease_key, lease_field, next_payload)
 if ttl_ms > 0 then
     redis.call('PEXPIRE', lease_key, ttl_ms)
 end
-if next_state == 'Active' then
+
+if next_state ~= 'Active' then
+    if redis.call('GET', stable_key) == runtime_key then
+        redis.call('DEL', stable_key)
+    end
+    return {1, next_payload}
+end
+
+local current_owner = redis.call('GET', stable_key)
+local should_publish = false
+if current_owner == runtime_key then
+    should_publish = true
+else
+    local blocked_by_owner = false
+    if current_owner then
+        local owner_epoch_str = string.match(current_owner, ':(%d+)$')
+        local owner_epoch = owner_epoch_str and tonumber(owner_epoch_str) or nil
+        if owner_epoch and owner_epoch > candidate_epoch then
+            local owner_lease_key = lease_key_prefix .. tostring(owner_epoch)
+            local owner_payload = redis.call('HGET', owner_lease_key, lease_field)
+            if owner_payload then
+                local owner_lease = cjson.decode(owner_payload)
+                if tonumber(owner_lease['expires_at_ms'] or 0) >= now_ms then
+                    blocked_by_owner = true
+                end
+            end
+        end
+    end
+
+    if not blocked_by_owner then
+        local live_max_epoch = 0
+        local members = redis.call('SMEMBERS', by_stable_index)
+        for _, member in ipairs(members) do
+            local member_epoch = tonumber(member)
+            if member_epoch and member_epoch > live_max_epoch then
+                local member_key = lease_key_prefix .. tostring(member)
+                local member_payload = redis.call('HGET', member_key, lease_field)
+                if member_payload then
+                    local member_lease = cjson.decode(member_payload)
+                    if tonumber(member_lease['expires_at_ms'] or 0) >= now_ms then
+                        live_max_epoch = member_epoch
+                    end
+                end
+            end
+        end
+        if live_max_epoch <= candidate_epoch then
+            should_publish = true
+        end
+    end
+end
+
+if should_publish then
+    local stable_ttl_ms = candidate_expires_at_ms - now_ms
+    if stable_ttl_ms < 1 then
+        stable_ttl_ms = 1
+    end
     redis.call('SET', stable_key, runtime_key, 'PX', stable_ttl_ms)
-elseif redis.call('GET', stable_key) == runtime_key then
-    redis.call('DEL', stable_key)
 end
 return {1, next_payload}
 "#;
@@ -1503,7 +1627,8 @@ impl MetadataBackend for RedisMetadataBackend {
         let stable_key = self.keyspace.stable_runtime(&lease.runtime.stable_id);
         let payload = serde_json::to_string(lease).map_err(json_error)?;
         let result = self.query_idempotent_write("redis upsert client lease", |connection| {
-            let ttl_ms = lease.expires_at_ms.saturating_sub(now_ms()).max(1);
+            let current_now_ms = now_ms();
+            let ttl_ms = lease.expires_at_ms.saturating_sub(current_now_ms).max(1);
             let result = Script::new(UPSERT_CLIENT_LEASE_STRICT_GREATER_SCRIPT)
                 .key(&lease_key)
                 .key(&lease_key_prefix)
@@ -1518,6 +1643,7 @@ impl MetadataBackend for RedisMetadataBackend {
                 .arg(lease.expires_at_ms.to_string())
                 .arg(lease.runtime.storage_key())
                 .arg(self.keyspace.client_lease_field())
+                .arg(current_now_ms.to_string())
                 .invoke::<(i32, String)>(connection)?;
             Ok(result)
         })?;
@@ -1582,11 +1708,15 @@ impl MetadataBackend for RedisMetadataBackend {
             ClientLifecycleState::Offline => "Offline",
         };
         let stable_key = self.keyspace.stable_runtime(&runtime.stable_id);
+        let lease_key_prefix = self.keyspace.client_prefix_for_stable(&runtime.stable_id);
+        let by_stable_key = self.keyspace.client_by_stable_index(&runtime.stable_id);
         let result: (i32, String) =
             self.query_idempotent_write("redis update client state", |connection| {
                 let result: (i32, String) = Script::new(UPDATE_CLIENT_STATE_SCRIPT)
                     .key(&key)
                     .key(&stable_key)
+                    .key(&lease_key_prefix)
+                    .key(&by_stable_key)
                     .arg(next_state)
                     .arg(runtime.storage_key())
                     .arg(now_ms().to_string())
@@ -7193,5 +7323,904 @@ mod tests {
             .unwrap()
             .expect("segment should exist");
         assert_eq!(updated.state, SegmentLifecycleState::Draining);
+    }
+
+    #[derive(Default)]
+    struct MockRedisState {
+        strings: std::collections::BTreeMap<String, String>,
+        hashes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+        sets: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+        zsets: std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>>,
+        scripts: std::collections::BTreeMap<String, String>,
+        pending_sha: Option<String>,
+        eval_calls: Vec<(String, Vec<String>, Vec<String>)>,
+    }
+
+    fn mock_script_tag(script: &str) -> String {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        script.hash(&mut hasher);
+        format!(
+            "{:016x}{:016x}{:08x}",
+            hasher.finish(),
+            script.len(),
+            0x4d43_5348
+        )
+    }
+
+    struct MockRedisLeaseServer {
+        url: String,
+        port: u16,
+        state: Arc<std::sync::Mutex<MockRedisState>>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockRedisLeaseServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("mock redis bind");
+            let port = listener.local_addr().expect("mock redis local addr").port();
+            listener
+                .set_nonblocking(true)
+                .expect("mock redis set_nonblocking");
+            let state = Arc::new(std::sync::Mutex::new(MockRedisState::default()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_state = Arc::clone(&state);
+            let thread_shutdown = Arc::clone(&shutdown);
+            let handle = std::thread::spawn(move || {
+                while !thread_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let conn_state = Arc::clone(&thread_state);
+                            let conn_shutdown = Arc::clone(&thread_shutdown);
+                            std::thread::spawn(move || {
+                                Self::serve_connection(stream, conn_state, conn_shutdown);
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url: format!("redis://127.0.0.1:{port}/0"),
+                port,
+                state,
+                shutdown,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self) -> &str {
+            &self.url
+        }
+
+        fn read_resp_command<R: std::io::BufRead>(
+            reader: &mut R,
+        ) -> std::io::Result<Option<Vec<String>>> {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            let Some(count_str) = trimmed.strip_prefix('*') else {
+                return Ok(None);
+            };
+            let count: usize = count_str.parse().unwrap_or(0);
+            let mut parts = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut len_line = String::new();
+                if reader.read_line(&mut len_line)? == 0 {
+                    return Ok(None);
+                }
+                let len: usize = len_line
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .strip_prefix('$')
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let mut buf = vec![0u8; len];
+                reader.read_exact(&mut buf)?;
+                let mut crlf = [0u8; 2];
+                reader.read_exact(&mut crlf)?;
+                parts.push(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(Some(parts))
+        }
+
+        fn write_simple(writer: &mut impl std::io::Write, msg: &str) -> std::io::Result<()> {
+            write!(writer, "+{msg}\r\n")?;
+            writer.flush()
+        }
+
+        fn write_error(writer: &mut impl std::io::Write, msg: &str) -> std::io::Result<()> {
+            write!(writer, "-{msg}\r\n")?;
+            writer.flush()
+        }
+
+        fn write_bulk(
+            writer: &mut impl std::io::Write,
+            value: Option<&str>,
+        ) -> std::io::Result<()> {
+            match value {
+                Some(v) => {
+                    write!(writer, "${}\r\n{}\r\n", v.len(), v)?;
+                }
+                None => {
+                    writer.write_all(b"$-1\r\n")?;
+                }
+            }
+            writer.flush()
+        }
+
+        fn write_int(writer: &mut impl std::io::Write, value: i64) -> std::io::Result<()> {
+            write!(writer, ":{value}\r\n")?;
+            writer.flush()
+        }
+
+        fn write_array(
+            writer: &mut impl std::io::Write,
+            items: &[Option<&str>],
+        ) -> std::io::Result<()> {
+            write!(writer, "*{}\r\n", items.len())?;
+            for item in items {
+                match item {
+                    Some(v) => write!(writer, "${}\r\n{}\r\n", v.len(), v)?,
+                    None => writer.write_all(b"$-1\r\n")?,
+                }
+            }
+            writer.flush()
+        }
+
+        fn serve_connection(
+            stream: std::net::TcpStream,
+            state: Arc<std::sync::Mutex<MockRedisState>>,
+            shutdown: Arc<std::sync::atomic::AtomicBool>,
+        ) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut writer = stream;
+            while !shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                let parts = match Self::read_resp_command(&mut reader) {
+                    Ok(Some(parts)) => parts,
+                    Ok(None) => break,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if parts.is_empty() {
+                    continue;
+                }
+                let cmd = parts[0].to_ascii_uppercase();
+                let mut store = state.lock().expect("mock redis lock");
+                let io_res = match cmd.as_str() {
+                    "PING" => Self::write_simple(&mut writer, "PONG"),
+                    "AUTH" | "SELECT" => Self::write_simple(&mut writer, "OK"),
+                    "HELLO" | "CLIENT" => Self::write_error(&mut writer, "ERR unknown command"),
+                    "EVALSHA" => {
+                        let sha = parts.get(1).map(String::as_str).unwrap_or("");
+                        let numkeys: usize = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let keys = parts
+                            .iter()
+                            .skip(3)
+                            .take(numkeys)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let args = parts.iter().skip(3 + numkeys).cloned().collect::<Vec<_>>();
+                        if let Some(script) = store.scripts.get(sha).cloned() {
+                            store
+                                .eval_calls
+                                .push((script.clone(), keys.clone(), args.clone()));
+                            if script == super::ALLOCATE_CLIENT_LEASE_SCRIPT {
+                                Self::exec_allocate(&mut store, &keys, &args, &mut writer)
+                            } else if script == super::UPSERT_CLIENT_LEASE_STRICT_GREATER_SCRIPT {
+                                Self::exec_upsert(&mut store, &keys, &args, &mut writer)
+                            } else if script == super::UPDATE_CLIENT_STATE_SCRIPT {
+                                Self::exec_update_state(&mut store, &keys, &args, &mut writer)
+                            } else {
+                                Self::write_error(&mut writer, "ERR unsupported script in mock")
+                            }
+                        } else {
+                            store.pending_sha = Some(sha.to_string());
+                            Self::write_error(
+                                &mut writer,
+                                "NOSCRIPT No matching script. Please use EVAL.",
+                            )
+                        }
+                    }
+                    "SCRIPT" => {
+                        let script = parts.get(2).map(String::as_str).unwrap_or("");
+                        let sha = store
+                            .pending_sha
+                            .take()
+                            .unwrap_or_else(|| mock_script_tag(script));
+                        store.scripts.insert(sha.clone(), script.to_string());
+                        Self::write_bulk(&mut writer, Some(&sha))
+                    }
+                    "GET" => {
+                        let key = parts.get(1).map(String::as_str).unwrap_or("");
+                        Self::write_bulk(&mut writer, store.strings.get(key).map(String::as_str))
+                    }
+                    "HGET" => {
+                        let key = parts.get(1).map(String::as_str).unwrap_or("");
+                        let field = parts.get(2).map(String::as_str).unwrap_or("");
+                        let val = store
+                            .hashes
+                            .get(key)
+                            .and_then(|h| h.get(field))
+                            .map(String::as_str);
+                        Self::write_bulk(&mut writer, val)
+                    }
+                    "DEL" => {
+                        let mut removed = 0i64;
+                        for key in parts.iter().skip(1) {
+                            let mut hit = store.strings.remove(key).is_some();
+                            hit |= store.hashes.remove(key).is_some();
+                            hit |= store.sets.remove(key).is_some();
+                            hit |= store.zsets.remove(key).is_some();
+                            if hit {
+                                removed += 1;
+                            }
+                        }
+                        Self::write_int(&mut writer, removed)
+                    }
+                    "EVAL" => {
+                        let script = parts.get(1).cloned().unwrap_or_default();
+                        let numkeys: usize = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let keys = parts
+                            .iter()
+                            .skip(3)
+                            .take(numkeys)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let args = parts.iter().skip(3 + numkeys).cloned().collect::<Vec<_>>();
+                        store
+                            .eval_calls
+                            .push((script.clone(), keys.clone(), args.clone()));
+                        if script == super::ALLOCATE_CLIENT_LEASE_SCRIPT {
+                            Self::exec_allocate(&mut store, &keys, &args, &mut writer)
+                        } else if script == super::UPSERT_CLIENT_LEASE_STRICT_GREATER_SCRIPT {
+                            Self::exec_upsert(&mut store, &keys, &args, &mut writer)
+                        } else if script == super::UPDATE_CLIENT_STATE_SCRIPT {
+                            Self::exec_update_state(&mut store, &keys, &args, &mut writer)
+                        } else {
+                            Self::write_error(&mut writer, "ERR unsupported script in mock")
+                        }
+                    }
+                    _ => Self::write_error(&mut writer, "ERR unsupported command in mock"),
+                };
+                if io_res.is_err() {
+                    break;
+                }
+            }
+        }
+
+        fn is_live_hash_lease(
+            store: &MockRedisState,
+            lease_key: &str,
+            lease_field: &str,
+            now_ms: u64,
+        ) -> Option<serde_json::Value> {
+            let raw = store.hashes.get(lease_key)?.get(lease_field)?;
+            let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+            let expires = parsed
+                .get("expires_at_ms")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            (expires >= now_ms).then_some(parsed)
+        }
+
+        fn parse_epoch_from_runtime(runtime_key: &str) -> Option<u64> {
+            runtime_key
+                .rsplit_once(':')
+                .and_then(|(_, epoch)| epoch.parse::<u64>().ok())
+        }
+
+        fn exec_allocate(
+            store: &mut MockRedisState,
+            keys: &[String],
+            args: &[String],
+            writer: &mut impl std::io::Write,
+        ) -> std::io::Result<()> {
+            let lease_prefix = &keys[0];
+            let by_stable = &keys[1];
+            let hwm_key = &keys[2];
+            let global_index = &keys[3];
+            let expiry_index = &keys[4];
+            let stable_key = &keys[5];
+            let payload_template = &args[0];
+            let expires_at_ms: i64 = args[2].parse().unwrap_or(0);
+            let stable_id = &args[3];
+            let lease_field = &args[4];
+            let now_ms = args
+                .get(5)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or_else(super::now_ms);
+
+            let members: Vec<String> = store
+                .sets
+                .get(by_stable)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            let mut active_max = 0u64;
+            for member in members {
+                let candidate_key = format!("{lease_prefix}{member}");
+                if store
+                    .hashes
+                    .get(&candidate_key)
+                    .is_some_and(|h| h.contains_key(lease_field))
+                {
+                    if let Ok(epoch) = member.parse::<u64>() {
+                        active_max = active_max.max(epoch);
+                    }
+                } else {
+                    if let Some(set) = store.sets.get_mut(by_stable) {
+                        set.remove(&member);
+                    }
+                    if let Some(set) = store.sets.get_mut(global_index) {
+                        set.remove(&candidate_key);
+                    }
+                    if let Some(zset) = store.zsets.get_mut(expiry_index) {
+                        zset.remove(&candidate_key);
+                    }
+                }
+            }
+            let hwm_value: u64 = store
+                .strings
+                .get(hwm_key)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let new_epoch = active_max.max(hwm_value) + 1;
+            let mut lease: serde_json::Value =
+                serde_json::from_str(payload_template).expect("decode lease template");
+            lease["runtime"]["epoch"] = serde_json::json!(new_epoch);
+            let payload = serde_json::to_string(&lease).expect("encode lease");
+            let lease_key = format!("{lease_prefix}{new_epoch}");
+            store
+                .hashes
+                .entry(lease_key.clone())
+                .or_default()
+                .insert(lease_field.clone(), payload);
+            store
+                .sets
+                .entry(global_index.clone())
+                .or_default()
+                .insert(lease_key.clone());
+            store
+                .sets
+                .entry(by_stable.clone())
+                .or_default()
+                .insert(new_epoch.to_string());
+            store.strings.insert(hwm_key.clone(), new_epoch.to_string());
+            store
+                .zsets
+                .entry(expiry_index.clone())
+                .or_default()
+                .insert(lease_key, expires_at_ms);
+            let runtime_key = format!("{stable_id}:{new_epoch}");
+            if lease["state"].as_str() == Some("Active") {
+                store.strings.insert(stable_key.clone(), runtime_key);
+            } else if store.strings.get(stable_key).map(String::as_str) == Some(&runtime_key) {
+                store.strings.remove(stable_key);
+            }
+            let _ = now_ms;
+            Self::write_bulk(writer, Some(&new_epoch.to_string()))
+        }
+
+        fn exec_upsert(
+            store: &mut MockRedisState,
+            keys: &[String],
+            args: &[String],
+            writer: &mut impl std::io::Write,
+        ) -> std::io::Result<()> {
+            let lease_key = &keys[0];
+            let lease_prefix = &keys[1];
+            let by_stable = &keys[2];
+            let hwm_key = &keys[3];
+            let global_index = &keys[4];
+            let expiry_index = &keys[5];
+            let stable_key = &keys[6];
+            let new_epoch: u64 = args[0].parse().unwrap_or(0);
+            let payload = &args[1];
+            let expires_at_ms: i64 = args[3].parse().unwrap_or(0);
+            let runtime_key = &args[4];
+            let lease_field = &args[5];
+            let now_ms: u64 = args.get(6).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let lease_state = serde_json::from_str::<serde_json::Value>(payload)
+                .ok()
+                .and_then(|v| v["state"].as_str().map(str::to_string))
+                .unwrap_or_default();
+
+            let is_refresh = store
+                .hashes
+                .get(lease_key)
+                .is_some_and(|h| h.contains_key(lease_field));
+            if !is_refresh {
+                let members: Vec<String> = store
+                    .sets
+                    .get(by_stable)
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default();
+                let mut active_max = 0u64;
+                for member in members {
+                    let candidate_key = format!("{lease_prefix}{member}");
+                    if store
+                        .hashes
+                        .get(&candidate_key)
+                        .is_some_and(|h| h.contains_key(lease_field))
+                    {
+                        if let Ok(epoch) = member.parse::<u64>() {
+                            active_max = active_max.max(epoch);
+                        }
+                    } else {
+                        if let Some(set) = store.sets.get_mut(by_stable) {
+                            set.remove(&member);
+                        }
+                        if let Some(set) = store.sets.get_mut(global_index) {
+                            set.remove(&candidate_key);
+                        }
+                        if let Some(zset) = store.zsets.get_mut(expiry_index) {
+                            zset.remove(&candidate_key);
+                        }
+                    }
+                }
+                let hwm_value: u64 = store
+                    .strings
+                    .get(hwm_key)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let floor = active_max.max(hwm_value);
+                let allow_reclaim = new_epoch == hwm_value && new_epoch > active_max;
+                if new_epoch <= floor && !allow_reclaim {
+                    return Self::write_array(writer, &[Some("0"), Some(&floor.to_string())]);
+                }
+            }
+
+            store
+                .hashes
+                .entry(lease_key.clone())
+                .or_default()
+                .insert(lease_field.clone(), payload.clone());
+            store
+                .sets
+                .entry(global_index.clone())
+                .or_default()
+                .insert(lease_key.clone());
+            store
+                .sets
+                .entry(by_stable.clone())
+                .or_default()
+                .insert(new_epoch.to_string());
+            let hwm_value: u64 = store
+                .strings
+                .get(hwm_key)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            if new_epoch > hwm_value {
+                store.strings.insert(hwm_key.clone(), new_epoch.to_string());
+            }
+            store
+                .zsets
+                .entry(expiry_index.clone())
+                .or_default()
+                .insert(lease_key.clone(), expires_at_ms);
+
+            // Mirror the Lua script's stable_key update: only enforce higher-epoch protection
+            // when the script itself receives `now_ms` and enforces the guard.
+            let script_guards_higher_epoch = args.len() >= 7
+                && store
+                    .eval_calls
+                    .last()
+                    .is_some_and(|(script, _, _)| script.contains("parse_runtime_epoch"));
+            if lease_state == "Active" {
+                let mut should_publish = true;
+                if script_guards_higher_epoch {
+                    if let Some(current_owner) = store.strings.get(stable_key).cloned() {
+                        if current_owner == *runtime_key {
+                            should_publish = true;
+                        } else if let Some(owner_epoch) =
+                            Self::parse_epoch_from_runtime(&current_owner)
+                        {
+                            if owner_epoch > new_epoch {
+                                let owner_key = format!("{lease_prefix}{owner_epoch}");
+                                if Self::is_live_hash_lease(store, &owner_key, lease_field, now_ms)
+                                    .is_some()
+                                {
+                                    should_publish = false;
+                                }
+                            }
+                        }
+                    }
+                    if should_publish {
+                        let members: Vec<String> = store
+                            .sets
+                            .get(by_stable)
+                            .map(|s| s.iter().cloned().collect())
+                            .unwrap_or_default();
+                        let mut live_max = 0u64;
+                        for member in members {
+                            if let Ok(epoch) = member.parse::<u64>() {
+                                let member_key = format!("{lease_prefix}{member}");
+                                if Self::is_live_hash_lease(store, &member_key, lease_field, now_ms)
+                                    .is_some()
+                                {
+                                    live_max = live_max.max(epoch);
+                                }
+                            }
+                        }
+                        if live_max > new_epoch {
+                            should_publish = false;
+                        }
+                    }
+                }
+                if should_publish {
+                    store
+                        .strings
+                        .insert(stable_key.clone(), runtime_key.clone());
+                }
+            } else if store.strings.get(stable_key).map(String::as_str)
+                == Some(runtime_key.as_str())
+            {
+                store.strings.remove(stable_key);
+            }
+
+            Self::write_array(writer, &[Some("1"), Some("")])
+        }
+
+        fn exec_update_state(
+            store: &mut MockRedisState,
+            keys: &[String],
+            args: &[String],
+            writer: &mut impl std::io::Write,
+        ) -> std::io::Result<()> {
+            let lease_key = &keys[0];
+            let stable_key = &keys[1];
+            let next_state = &args[0];
+            let runtime_key = &args[1];
+            let now_ms: u64 = args[2].parse().unwrap_or(0);
+            let lease_field = &args[3];
+            let Some(payload) = store
+                .hashes
+                .get(lease_key)
+                .and_then(|h| h.get(lease_field))
+                .cloned()
+            else {
+                return Self::write_array(writer, &[Some("0"), Some("")]);
+            };
+            let mut lease: serde_json::Value =
+                serde_json::from_str(&payload).expect("decode lease");
+            let candidate_epoch = lease["runtime"]["epoch"].as_u64().unwrap_or(0);
+            lease["state"] = serde_json::json!(next_state);
+            let next_payload = serde_json::to_string(&lease).expect("encode next lease");
+            store
+                .hashes
+                .entry(lease_key.clone())
+                .or_default()
+                .insert(lease_field.clone(), next_payload.clone());
+
+            let script_guards_higher_epoch = keys.len() >= 4
+                && store
+                    .eval_calls
+                    .last()
+                    .is_some_and(|(script, _, _)| script.contains("blocked_by_owner"));
+            if next_state == "Active" {
+                let mut should_publish = true;
+                if script_guards_higher_epoch {
+                    let lease_prefix = &keys[2];
+                    let by_stable = &keys[3];
+                    if let Some(current_owner) = store.strings.get(stable_key).cloned() {
+                        if current_owner == *runtime_key {
+                            should_publish = true;
+                        } else if let Some(owner_epoch) =
+                            Self::parse_epoch_from_runtime(&current_owner)
+                        {
+                            if owner_epoch > candidate_epoch {
+                                let owner_key = format!("{lease_prefix}{owner_epoch}");
+                                if Self::is_live_hash_lease(store, &owner_key, lease_field, now_ms)
+                                    .is_some()
+                                {
+                                    should_publish = false;
+                                }
+                            }
+                        }
+                    }
+                    if should_publish {
+                        let members: Vec<String> = store
+                            .sets
+                            .get(by_stable)
+                            .map(|s| s.iter().cloned().collect())
+                            .unwrap_or_default();
+                        let mut live_max = 0u64;
+                        for member in members {
+                            if let Ok(epoch) = member.parse::<u64>() {
+                                let member_key = format!("{lease_prefix}{member}");
+                                if Self::is_live_hash_lease(store, &member_key, lease_field, now_ms)
+                                    .is_some()
+                                {
+                                    live_max = live_max.max(epoch);
+                                }
+                            }
+                        }
+                        if live_max > candidate_epoch {
+                            should_publish = false;
+                        }
+                    }
+                }
+                if should_publish {
+                    store
+                        .strings
+                        .insert(stable_key.clone(), runtime_key.clone());
+                }
+            } else if store.strings.get(stable_key).map(String::as_str)
+                == Some(runtime_key.as_str())
+            {
+                store.strings.remove(stable_key);
+            }
+
+            Self::write_array(writer, &[Some("1"), Some(&next_payload)])
+        }
+    }
+
+    impl Drop for MockRedisLeaseServer {
+        fn drop(&mut self) {
+            self.shutdown
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn redis_offline_stale_active_refresh_and_activation_preserve_successor_stable_runtime() {
+        let server = MockRedisLeaseServer::start();
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url()).keyspace(
+            MetadataKeyspace::new("test/redis-offline-stable-precedence"),
+        ))
+        .expect("redis backend should initialize");
+
+        let stable_id = ClientStableId::new("tenant:writer:alpha");
+        let predecessor = ClientLease {
+            runtime: ClientRuntimeId::new(stable_id.0.as_str(), ClientEpoch(5)),
+            state: ClientLifecycleState::Active,
+            compatibility: CompatibilityDescriptor::default(),
+            endpoints: ClientEndpointSet::default(),
+            expires_at_ms: super::now_ms() + 60_000,
+        };
+        let mut successor = predecessor.clone();
+        successor.runtime = ClientRuntimeId::new(stable_id.0.as_str(), ClientEpoch(6));
+        successor.expires_at_ms = super::now_ms() + 120_000;
+
+        backend
+            .upsert_client_lease(&predecessor)
+            .expect("predecessor upsert should succeed");
+        backend
+            .upsert_client_lease(&successor)
+            .expect("successor upsert should succeed");
+        assert_eq!(
+            backend
+                .get_live_runtime_by_stable_id(&stable_id)
+                .expect("stable lookup should succeed"),
+            Some(successor.clone())
+        );
+
+        // Predecessor refreshes with Active state -> must NOT overwrite successor.
+        let mut refreshed_predecessor = predecessor.clone();
+        refreshed_predecessor.expires_at_ms = super::now_ms() + 180_000;
+        backend
+            .upsert_client_lease(&refreshed_predecessor)
+            .expect("predecessor refresh should succeed");
+        assert_eq!(
+            backend
+                .get_live_runtime_by_stable_id(&stable_id)
+                .expect("stable lookup after predecessor refresh should succeed"),
+            Some(successor.clone()),
+            "stale active predecessor refresh must preserve higher-epoch successor"
+        );
+
+        // Predecessor drains, then attempts to reactivate -> must NOT overwrite successor.
+        backend
+            .update_client_state(&predecessor.runtime, ClientLifecycleState::Draining)
+            .expect("predecessor drain should succeed");
+        backend
+            .update_client_state(&predecessor.runtime, ClientLifecycleState::Active)
+            .expect("predecessor reactivate should succeed");
+        assert_eq!(
+            backend
+                .get_live_runtime_by_stable_id(&stable_id)
+                .expect("stable lookup after predecessor reactivation should succeed"),
+            Some(successor.clone()),
+            "stale predecessor activation must preserve higher-epoch successor"
+        );
+
+        // Successor drains (deleting stable_key) -> stale predecessor must NOT resurrect.
+        backend
+            .update_client_state(&successor.runtime, ClientLifecycleState::Draining)
+            .expect("successor drain should succeed");
+        assert!(backend
+            .get_live_runtime_by_stable_id(&stable_id)
+            .expect("stable lookup after successor drain should succeed")
+            .is_none());
+        backend
+            .upsert_client_lease(&refreshed_predecessor)
+            .expect("predecessor refresh after successor drain should succeed");
+        assert!(
+            backend
+                .get_live_runtime_by_stable_id(&stable_id)
+                .expect("stable lookup after stale refresh should succeed")
+                .is_none(),
+            "stale predecessor refresh must not resurrect into absent stable index while higher epoch is live"
+        );
+        backend
+            .update_client_state(&predecessor.runtime, ClientLifecycleState::Active)
+            .expect("predecessor activation after successor drain should succeed");
+        assert!(
+            backend
+                .get_live_runtime_by_stable_id(&stable_id)
+                .expect("stable lookup after stale activation should succeed")
+                .is_none(),
+            "stale predecessor activation must not resurrect into absent stable index while higher epoch is live"
+        );
+
+        // Successor reactivates cleanly -> stable index points back to successor.
+        backend
+            .update_client_state(&successor.runtime, ClientLifecycleState::Active)
+            .expect("successor reactivation should succeed");
+        let mut expected_successor = successor.clone();
+        expected_successor.state = ClientLifecycleState::Active;
+        assert_eq!(
+            backend
+                .get_live_runtime_by_stable_id(&stable_id)
+                .expect("stable lookup after successor reactivation should succeed"),
+            Some(expected_successor)
+        );
+    }
+
+    #[test]
+    fn redis_offline_active_owner_retains_stable_index_during_standby_and_reclaims_after_expiry() {
+        let server = MockRedisLeaseServer::start();
+        let backend = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url())
+                .keyspace(MetadataKeyspace::new("test/redis-offline-standby-reclaim")),
+        )
+        .expect("redis backend should initialize");
+
+        let stable_id = ClientStableId::new("tenant:writer:beta");
+        let active = ClientLease {
+            runtime: ClientRuntimeId::new(stable_id.0.as_str(), ClientEpoch(5)),
+            state: ClientLifecycleState::Active,
+            compatibility: CompatibilityDescriptor::default(),
+            endpoints: ClientEndpointSet::default(),
+            expires_at_ms: super::now_ms() + 60_000,
+        };
+        let mut standby_template = active.clone();
+        standby_template.state = ClientLifecycleState::Standby;
+
+        backend
+            .upsert_client_lease(&active)
+            .expect("active upsert should succeed");
+        let standby = backend
+            .allocate_client_lease(&standby_template)
+            .expect("standby allocation should succeed");
+        assert_eq!(standby.epoch, ClientEpoch(6));
+
+        let mut refreshed_active = active.clone();
+        refreshed_active.expires_at_ms = super::now_ms() + 120_000;
+        backend
+            .upsert_client_lease(&refreshed_active)
+            .expect("active refresh during standby warmup should succeed");
+        assert_eq!(
+            backend
+                .get_live_runtime_by_stable_id(&stable_id)
+                .expect("active lookup should succeed"),
+            Some(refreshed_active.clone()),
+            "active owner must retain stable index while higher epoch is still Standby"
+        );
+
+        backend
+            .update_client_state(&standby, ClientLifecycleState::Active)
+            .expect("standby promotion should succeed");
+        let mut expected_standby = active.clone();
+        expected_standby.runtime = standby.clone();
+        assert_eq!(
+            backend
+                .get_live_runtime_by_stable_id(&stable_id)
+                .expect("promoted standby lookup should succeed"),
+            Some(expected_standby)
+        );
+
+        // Simulate higher epoch expiring while active epoch 5 is still live.
+        {
+            let mut store = server.state.lock().expect("mock redis lock");
+            let lease_key = backend.keyspace.client(&standby);
+            store.hashes.remove(&lease_key);
+        }
+        let mut reclaim = refreshed_active.clone();
+        reclaim.expires_at_ms = super::now_ms() + 180_000;
+        backend
+            .upsert_client_lease(&reclaim)
+            .expect("live active owner reclaim should succeed");
+        assert_eq!(
+            backend
+                .get_live_runtime_by_stable_id(&stable_id)
+                .expect("reclaimed stable lookup should succeed"),
+            Some(reclaim)
+        );
+    }
+
+    #[test]
+    fn redis_offline_lease_lua_scripts_enforce_wire_contract_and_return_arities() {
+        let server = MockRedisLeaseServer::start();
+        let backend = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url())
+                .keyspace(MetadataKeyspace::new("test/redis-offline-wire-contract")),
+        )
+        .expect("redis backend should initialize");
+
+        let lease = ClientLease {
+            runtime: ClientRuntimeId::new("writer-wire", ClientEpoch(5)),
+            state: ClientLifecycleState::Active,
+            compatibility: CompatibilityDescriptor::default(),
+            endpoints: ClientEndpointSet::default(),
+            expires_at_ms: super::now_ms() + 60_000,
+        };
+        backend
+            .upsert_client_lease(&lease)
+            .expect("upsert should succeed");
+        backend
+            .update_client_state(&lease.runtime, ClientLifecycleState::Draining)
+            .expect("update state should succeed");
+
+        let calls = server
+            .state
+            .lock()
+            .expect("mock redis lock")
+            .eval_calls
+            .clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1.len(), 7, "upsert script must pass 7 KEYS");
+        assert_eq!(calls[0].2.len(), 7, "upsert script must pass 7 ARGV");
+        assert_eq!(calls[1].1.len(), 4, "update script must pass 4 KEYS");
+        assert_eq!(calls[1].2.len(), 4, "update script must pass 4 ARGV");
+
+        for (name, script, expected_returns) in [
+            (
+                "UPSERT_CLIENT_LEASE_STRICT_GREATER_SCRIPT",
+                super::UPSERT_CLIENT_LEASE_STRICT_GREATER_SCRIPT,
+                3usize,
+            ),
+            (
+                "UPDATE_CLIENT_STATE_SCRIPT",
+                super::UPDATE_CLIENT_STATE_SCRIPT,
+                3usize,
+            ),
+        ] {
+            let return_count = script
+                .lines()
+                .filter(|line| {
+                    let trimmed = line.trim();
+                    trimmed.starts_with("return {") && trimmed.ends_with('}')
+                })
+                .count();
+            assert_eq!(
+                return_count, expected_returns,
+                "{name} return statement count mismatch"
+            );
+            assert!(
+                script.contains("string.match("),
+                "{name} must parse owner epoch from stable runtime index"
+            );
+        }
     }
 }
