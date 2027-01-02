@@ -261,6 +261,26 @@ The staging buffer is registered with the NIC so that remote readers can fetch S
 - Without `MC_STORE_USE_HUGEPAGE`, or with a protocol that must allocate the staging buffer itself (`ubshmem`, `sunrise_link`, or `ascend` with FabricMem enabled), the switch is ignored with a warning. `MC_STORE_USE_HUGEPAGE` alone does not change the staging buffer.
 - On Ascend (non-FabricMem, without HugeTLB), enabling `O_DIRECT` SSD offload (`MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=aligned` or `MOONCAKE_OFFLOAD_USE_URING=true`) automatically backs the Store host segment and SSD staging buffer with OS-pinnable private `mmap` + THP mappings instead of `aclrtMallocHost`, avoiding `EFAULT` on `O_DIRECT` reads/writes while preserving zero-copy writes.
 
+### Offload read dispatch metrics
+
+With client metrics enabled (`MC_STORE_CLIENT_METRIC=1`), scrape the owner's
+`/metrics` endpoint to check whether reads wait for an offload worker.
+
+- `mooncake_ssd_read_dispatch_pending` counts submitted whole-object and range
+  read RPCs whose worker has yet to start. A sustained backlog can be visible
+  even when no worker starts during the scrape interval.
+- `mooncake_ssd_read_dispatch_delay_us` records one histogram sample per worker
+  start, including reads that later fail. It measures the time from just before
+  posting to worker entry, including executor overhead. This captures bursts
+  that the gauge can miss between scrapes.
+
+These metrics exclude same-process reads that bypass the pool, replica checks
+and calls rejected before submission. They stop before staging allocation,
+backend I/O and data transfer. If dispatch delay rises, check worker load and
+CPU contention alongside `mooncake_ssd_read_latency_us`. That histogram covers
+successful backend loads and can include other paths, so the sample counts
+can differ.
+
 ### Read chunking
 
 These settings apply on the reading client (the process that calls `batch_get_into`, `batch_get_into_multi_buffers` or `batch_get_buffer`), not on the owner. They are read when the client is created. Chunking is off by default.

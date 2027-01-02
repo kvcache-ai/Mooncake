@@ -11471,6 +11471,42 @@ tl::expected<void, ErrorCode> RealClient::TransferColdRanges(
     return {};
 }
 
+namespace {
+// Owned by the posted call state. Its Client outlives this observation, even
+// if posting fails and the worker never runs.
+class OffloadReadDispatch {
+   public:
+    OffloadReadDispatch() = default;
+    OffloadReadDispatch(const OffloadReadDispatch &) = delete;
+    OffloadReadDispatch &operator=(const OffloadReadDispatch &) = delete;
+
+    void Submit(SsdMetric *metrics) {
+        if (!metrics) return;
+        submitted_ = Clock::now();
+        metrics->ssd_read_dispatch_pending.inc();
+        metrics_ = metrics;
+    }
+
+    void Start() {
+        auto *metrics = std::exchange(metrics_, nullptr);
+        if (!metrics) return;
+        auto delay = std::chrono::duration_cast<std::chrono::microseconds>(
+            Clock::now() - submitted_);
+        metrics->ssd_read_dispatch_pending.dec();
+        metrics->ssd_read_dispatch_delay_us.observe(delay.count());
+    }
+
+    ~OffloadReadDispatch() {
+        if (metrics_) metrics_->ssd_read_dispatch_pending.dec();
+    }
+
+   private:
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point submitted_;
+    SsdMetric *metrics_ = nullptr;
+};
+}  // namespace
+
 async_simple::coro::Lazy<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
 RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
                                      const std::vector<int64_t> &sizes) {
@@ -11495,6 +11531,7 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
         std::vector<int64_t> sizes;
         std::shared_ptr<FileStorage> file_storage;
         std::shared_ptr<Client> client;
+        OffloadReadDispatch dispatch;
     };
     auto state = std::make_unique<CallState>();
     state->keys = keys;
@@ -11503,8 +11540,12 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
     state->client = client_;
     auto *s = state.get();
     auto *rpc_exec = co_await async_simple::CurrentExecutor{};
+    s->dispatch.Submit(s->client->GetSsdMetricPtr());
     auto try_result = co_await coro_io::post(
-        [s]() { return s->file_storage->BatchGet(s->keys, s->sizes); },
+        [s]() {
+            s->dispatch.Start();
+            return s->file_storage->BatchGet(s->keys, s->sizes);
+        },
         read_pool->executor());
     co_await RescheduleOnExecutor{rpc_exec};
     auto result = try_result.value();
@@ -11541,6 +11582,7 @@ RealClient::batch_get_offload_object_ranges(
         std::vector<int64_t> object_sizes;
         std::shared_ptr<FileStorage> file_storage;
         std::shared_ptr<Client> client;
+        OffloadReadDispatch dispatch;
     };
     auto state = std::make_unique<CallState>();
     state->keys = keys;
@@ -11551,8 +11593,10 @@ RealClient::batch_get_offload_object_ranges(
     state->client = client_;
     auto *s = state.get();
     auto *rpc_exec = co_await async_simple::CurrentExecutor{};
+    s->dispatch.Submit(s->client->GetSsdMetricPtr());
     auto try_result = co_await coro_io::post(
         [s]() {
+            s->dispatch.Start();
             return s->file_storage->BatchGetRanges(s->keys, s->offsets,
                                                    s->sizes, s->object_sizes);
         },

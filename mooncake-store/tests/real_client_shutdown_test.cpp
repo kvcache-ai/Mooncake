@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -380,6 +381,91 @@ class BlockedReadBackend : public BucketStorageBackend {
     int entered_count_{0};
     std::shared_future<void> release_;
 };
+
+class OffloadDispatchMetricTest : public RealClientShutdownTest {
+   private:
+    ScopedTestEnvVar metrics_{"MC_STORE_CLIENT_METRIC", "1"};
+    ScopedTestEnvVar threads_{"MOONCAKE_OFFLOAD_READ_IO_THREADS", "1"};
+};
+
+TEST_F(OffloadDispatchMetricTest, CountsWorkerStartsBeforeBackendCompletion) {
+    std::promise<void> release;
+    auto backend = std::make_shared<BlockedReadBackend>(
+        client->file_storage_->config_, release.get_future().share());
+    FileStorageShutdownTestPeer::SetBackend(*client->file_storage_, backend);
+
+    // Occupy the only worker. It must already have recorded its sample.
+    auto whole = std::async(std::launch::async, [&] {
+        return async_simple::coro::syncAwait(
+            client->batch_get_offload_object({"whole"}, {64}));
+    });
+    if (!backend->WaitForEnteredCount(1, 5s)) {
+        release.set_value();
+        FAIL() << "The first read did not enter the backend";
+    }
+    auto range = std::async(std::launch::async, [&] {
+        return async_simple::coro::syncAwait(
+            client->batch_get_offload_object_ranges({"range"}, {0}, {32},
+                                                    {64}));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    struct Sample {
+        int pending = -1;
+        int count = -1;
+        int64_t sum_us = -1;
+    };
+    const auto snapshot = [&]() {
+        std::istringstream in(client->client_->SerializeMetrics().value_or(""));
+        Sample sample;
+        for (std::string line; std::getline(in, line);) {
+            std::istringstream fields(line);
+            std::string name;
+            fields >> name;
+            if (name.starts_with("mooncake_ssd_read_dispatch_pending")) {
+                fields >> sample.pending;
+            } else if (name.starts_with(
+                           "mooncake_ssd_read_dispatch_delay_us_count")) {
+                fields >> sample.count;
+            } else if (name.starts_with(
+                           "mooncake_ssd_read_dispatch_delay_us_sum")) {
+                fields >> sample.sum_us;
+            }
+        }
+        return sample;
+    };
+    auto queued = snapshot();
+    while (queued.pending != 1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+        queued = snapshot();
+    }
+    // The range cannot start while the whole read holds the sole worker.
+    // Bound its dispatch delay from below without assuming when it will run.
+    const auto range_status = range.wait_for(1ms);
+    release.set_value();
+    auto whole_result = whole.get();
+    auto range_result = range.get();
+    ASSERT_FALSE(whole_result);
+    ASSERT_FALSE(range_result);
+    EXPECT_EQ(whole_result.error(), ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(range_result.error(), ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(range_status, std::future_status::timeout);
+    EXPECT_EQ(queued.pending, 1);
+    EXPECT_EQ(queued.count, 1);
+    EXPECT_GE(queued.sum_us, 0);
+    const auto done = snapshot();
+    EXPECT_EQ(done.pending, 0);
+    EXPECT_EQ(done.count, 2);
+    EXPECT_GE(done.sum_us - queued.sum_us, 1000);
+
+    RealClientShutdownTestPeer::DrainOffloadRpc(*client);
+    auto rejected = async_simple::coro::syncAwait(
+        client->batch_get_offload_object({"late"}, {16}));
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), ErrorCode::INTERNAL_ERROR);
+    const auto drained = snapshot();
+    EXPECT_EQ(drained.pending, 0);
+    EXPECT_EQ(drained.count, 2);
+}
 
 TEST_F(RealClientShutdownTest, CloseDrainsOffloadCallsBeforeStoppingExecutor) {
     EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
