@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 import copy
 import importlib.util
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 BENCH_DIR = Path(__file__).resolve().parent
 GATE_PATH = BENCH_DIR / "master_trace_gate.py"
@@ -419,6 +422,80 @@ class TestGate(unittest.TestCase):
 
 
 class TestRunnerHelpers(unittest.TestCase):
+    def test_mixed_rerun_leaves_no_previous_comparison(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = [
+                Path(td) / name
+                for name in ("baseline.json", "current.json", "gate.json")
+            ]
+            for path in paths:
+                path.write_text("{}", encoding="utf-8")
+            argv = [
+                str(RUNNER_PATH),
+                f"--base-master={sys.executable}",
+                f"--current-master={sys.executable}",
+                f"--bench={sys.executable}",
+                f"--result-dir={td}",
+                "--runs=3",
+            ]
+            rows = [sample_report() for _ in range(6)]
+            rows[-1]["seed"] += 1
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(RUNNER, "install_signal_handlers"),
+                patch.object(RUNNER, "port_free", return_value=True),
+                patch.object(RUNNER, "run_once", side_effect=rows),
+                patch.object(subprocess, "run", side_effect=AssertionError("gate ran")),
+                redirect_stderr(io.StringIO()) as stderr,
+                self.assertRaises(SystemExit) as exc,
+            ):
+                RUNNER.main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("current run 2: seed", stderr.getvalue())
+            for path in paths:
+                self.assertFalse(path.exists(), path)
+
+    def test_aggregate_rejects_profile_changes_in_either_direction(self):
+        a = sample_report()
+        b = sample_report(profile_hash="13a1e8de5ddd3c07")
+        # The first planned count can match the minimum attempted count in
+        # one direction only. Neither order makes the profiles comparable.
+        for field in ("planned_ops", "attempted_ops", "completed_ops", "put_ops"):
+            b[field] += 1
+        b["put_latency_us"]["count"] += 1
+
+        # A swap halfway through three interleaved rounds gives ABB / AAB
+        # or BAA / BBA on the base and current sides respectively.
+        for first, other in ((a, b), (b, a)):
+            for index in (1, 2):
+                with self.subTest(first=first["profile_hash"], index=index):
+                    rows = [first] * index + [other] * (3 - index)
+                    with self.assertRaisesRegex(
+                        ValueError, f"run {index}.*profile_hash"
+                    ):
+                        RUNNER.aggregate(rows)
+
+    def test_aggregate_rejects_changed_or_missing_plan_fields(self):
+        a = sample_report()
+        for field, value in (
+            ("profile_hash", "13a1e8de5ddd3c07"),
+            ("seed", 99),
+            ("read_hit_ratio", 0.7),
+            ("allow_eviction", False),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, f"run 1.*{field}"):
+                    RUNNER.aggregate([a, sample_report(**{field: value}), a])
+
+        missing = sample_report()
+        del missing["profile_hash"]
+        for index in (0, 2):
+            with self.subTest(missing=index):
+                with self.assertRaisesRegex(
+                    ValueError, f"run {index}.*missing.*profile_hash"
+                ):
+                    RUNNER.aggregate([a] * index + [missing])
+
     def test_aggregate_keeps_per_run_series_for_spread(self):
         results = [
             evicted_report(80, ops_per_second=1200.0),

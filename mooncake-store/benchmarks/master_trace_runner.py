@@ -363,6 +363,18 @@ def median(values):
 
 def aggregate(results):
     first = results[0]
+    # The gate sees only the first plan from each side, but every run
+    # contributes to the aggregate.
+    for index, result in enumerate(results):
+        for field in PLAN_FIELDS:
+            if field not in result:
+                raise ValueError(f"run {index}: missing workload plan field: {field}")
+            if result[field] != first[field]:
+                raise ValueError(
+                    f"run {index}: {field} differs from run 0 "
+                    f"(expected {first[field]!r}, got {result[field]!r})"
+                )
+
     out = {
         "benchmark": "master_trace",
         "runs": len(results),
@@ -614,10 +626,20 @@ def main():
                 run_once(args, side, master, rpc_port, metrics_port, bench, index)
             )
 
-    reports = {side: aggregate(values) for side, values in runs.items()}
     baseline_path = args.result_dir / "baseline.json"
     current_path = args.result_dir / "current.json"
     gate_path = args.result_dir / "gate.json"
+    gate_path.unlink(missing_ok=True)
+    reports = {}
+    for side, values in runs.items():
+        try:
+            reports[side] = aggregate(values)
+        except ValueError as error:
+            # A standalone gate must not be able to replay stale summaries.
+            baseline_path.unlink(missing_ok=True)
+            current_path.unlink(missing_ok=True)
+            fail(f"{side} {error}")
+
     baseline_path.write_text(
         json.dumps(reports["base"], indent=2) + "\n", encoding="utf-8"
     )
@@ -625,9 +647,6 @@ def main():
         json.dumps(reports["current"], indent=2) + "\n", encoding="utf-8"
     )
 
-    # A gate.json from an earlier attempt would outlive a gate that fails
-    # without printing a report, so the file is removed before the run.
-    gate_path.unlink(missing_ok=True)
     gate = subprocess.run(
         [
             sys.executable,
