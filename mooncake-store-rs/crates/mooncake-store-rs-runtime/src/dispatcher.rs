@@ -22,7 +22,7 @@ use tracing::warn;
 
 use crate::config::CompatTimeoutConfig;
 use crate::dummy_service::pb;
-use crate::hot_cache::{HotCacheHandle, HotCacheKey, LocalHotCache};
+use crate::hot_cache::{HotCacheHandle, LocalHotCache};
 use crate::shm::{DummyClientId, OwnedMappedRegion};
 
 type RegionKey = (u64, u64, u64);
@@ -63,6 +63,7 @@ pub struct CompatObjectScope {
     tenant: String,
     domain: String,
     object_set: String,
+    cache_namespace: String,
 }
 
 impl CompatObjectScope {
@@ -81,10 +82,16 @@ impl CompatObjectScope {
 
 impl CompatObjectScope {
     fn from_defaults(default_scope: &CompatNamespaceScope, tenant: Option<String>) -> Self {
+        let tenant = tenant.unwrap_or_else(|| default_scope.tenant.clone());
+        let domain = default_scope.domain.clone();
+        let object_set = default_scope.object_set.clone();
+        let cache_namespace =
+            ObjectKey::from_scope(&NamespaceScope::new(&tenant, &domain, &object_set), "").0;
         Self {
-            tenant: tenant.unwrap_or_else(|| default_scope.tenant.clone()),
-            domain: default_scope.domain.clone(),
-            object_set: default_scope.object_set.clone(),
+            tenant,
+            domain,
+            object_set,
+            cache_namespace,
         }
     }
 
@@ -92,8 +99,8 @@ impl CompatObjectScope {
         NamespaceScope::new(&self.tenant, &self.domain, &self.object_set)
     }
 
-    pub(crate) fn cache_namespace(&self) -> String {
-        ObjectKey::from_scope(&self.namespace(), "").0
+    pub(crate) fn cache_namespace(&self) -> &str {
+        &self.cache_namespace
     }
 }
 
@@ -196,11 +203,11 @@ impl HotCacheGroup {
         if caches.is_empty() {
             return;
         }
-        let namespace = CompatObjectScope::from_defaults(defaults, tenant).cache_namespace();
+        let scope = CompatObjectScope::from_defaults(defaults, tenant);
+        let namespace = scope.cache_namespace();
         for key in keys {
-            let key = HotCacheKey::new(namespace.clone(), key);
             for cache in &caches {
-                cache.invalidate(&key);
+                cache.invalidate_parts(namespace, &key);
             }
         }
     }
@@ -210,9 +217,9 @@ impl HotCacheGroup {
         if caches.is_empty() {
             return;
         }
-        let key = HotCacheKey::new(scope.cache_namespace(), key);
+        let namespace = scope.cache_namespace();
         for cache in caches {
-            cache.invalidate(&key);
+            cache.invalidate_parts(namespace, key);
         }
     }
 
@@ -856,7 +863,7 @@ impl StoreDispatcher {
         let scope = self.object_scope(Some(tenant.to_string()));
         self.hot_cache
             .as_ref()
-            .is_some_and(|cache| cache.contains(&HotCacheKey::new(scope.cache_namespace(), key)))
+            .is_some_and(|cache| cache.contains_parts(scope.cache_namespace(), key))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1268,15 +1275,17 @@ fn execute_get_value(
     scope: CompatObjectScope,
     key: String,
 ) -> Result<Vec<u8>, StoreError> {
-    let cache_key = HotCacheKey::new(scope.cache_namespace(), key.clone());
+    let cache_namespace = scope.cache_namespace();
     if let Some(cache) = hot_cache {
-        if let Some(value) = cache.get(&cache_key) {
+        if let Some(value) = cache.get_parts(cache_namespace, &key) {
             return Ok(value);
         }
     }
     let object = apply_scope_to_object_ref(ObjectRef::new(key.as_str()), &scope);
     let value = expect_exactly_one(client.batch_get(&[object])?, "batch_get")?;
-    insert_hot_cache(hot_cache, cache_key, &value);
+    if let Some(cache) = hot_cache {
+        let _ = cache.insert_parts(cache_namespace, &key, &value);
+    }
     Ok(value)
 }
 
@@ -1286,14 +1295,13 @@ fn execute_batch_get_values(
     scope: CompatObjectScope,
     keys: Vec<String>,
 ) -> Result<Vec<Vec<u8>>, StoreError> {
-    let cache_tenant = scope.cache_namespace();
+    let cache_namespace = scope.cache_namespace();
     let mut results = vec![Vec::new(); keys.len()];
-    let mut misses = Vec::new();
+    let mut miss_indices = Vec::new();
     let mut objects = Vec::new();
     for (index, key) in keys.iter().enumerate() {
-        let cache_key = HotCacheKey::new(cache_tenant.clone(), key.clone());
         if let Some(cache) = hot_cache {
-            if let Some(value) = cache.get(&cache_key) {
+            if let Some(value) = cache.get_parts(cache_namespace, key) {
                 results[index] = value;
                 continue;
             }
@@ -1302,15 +1310,14 @@ fn execute_batch_get_values(
             ObjectRef::new(key.as_str()),
             &scope,
         ));
-        misses.push((index, key.clone()));
+        miss_indices.push(index);
     }
     if !objects.is_empty() {
-        for ((index, key), value) in misses.into_iter().zip(client.batch_get(&objects)?) {
-            insert_hot_cache(
-                hot_cache,
-                HotCacheKey::new(cache_tenant.clone(), key.clone()),
-                &value,
-            );
+        let fetched = client.batch_get(&objects)?;
+        for (index, value) in miss_indices.into_iter().zip(fetched) {
+            if let Some(cache) = hot_cache {
+                let _ = cache.insert_parts(cache_namespace, &keys[index], &value);
+            }
             results[index] = value;
         }
     }
@@ -1336,15 +1343,17 @@ fn get_into_slice(
     key: &str,
     target: &mut [u8],
 ) -> Result<usize, StoreError> {
-    let cache_key = HotCacheKey::new(scope.cache_namespace(), key);
+    let cache_namespace = scope.cache_namespace();
     if let Some(cache) = hot_cache {
-        if let Some(hit) = cache.copy_into(&cache_key, target)? {
+        if let Some(hit) = cache.copy_into_parts(cache_namespace, key, target)? {
             return Ok(hit);
         }
     }
     let request = apply_scope_to_get_request(GetRequest::new(key, target), scope);
     let copied = client.get_into_request(request)?;
-    insert_hot_cache(hot_cache, cache_key, &target[..copied]);
+    if let Some(cache) = hot_cache {
+        let _ = cache.insert_parts(cache_namespace, key, &target[..copied]);
+    }
     Ok(copied)
 }
 
@@ -1373,9 +1382,9 @@ fn get_into_slices<'a>(
     key: &'a str,
     buffers: &'a mut [&'a mut [u8]],
 ) -> Result<usize, StoreError> {
-    let cache_key = HotCacheKey::new(scope.cache_namespace(), key);
+    let cache_namespace = scope.cache_namespace();
     if let Some(cache) = hot_cache {
-        if let Some(hit) = cache.copy_into_multi(&cache_key, buffers)? {
+        if let Some(hit) = cache.copy_into_multi_parts(cache_namespace, key, buffers)? {
             return Ok(hit);
         }
     }
@@ -1394,11 +1403,13 @@ fn get_into_slices<'a>(
             .next()
             .unwrap_or_default()
     };
-    let sources = source_ptrs
-        .iter()
-        .map(|(ptr, len)| unsafe { std::slice::from_raw_parts(*ptr as *const u8, *len) })
-        .collect::<Vec<_>>();
-    insert_hot_cache_from_slices(hot_cache, cache_key, &sources, copied);
+    if let Some(cache) = hot_cache {
+        let sources = source_ptrs
+            .iter()
+            .map(|(ptr, len)| unsafe { std::slice::from_raw_parts(*ptr as *const u8, *len) })
+            .collect::<Vec<_>>();
+        let _ = cache.insert_from_slices_parts(cache_namespace, key, &sources, copied);
+    }
     Ok(copied)
 }
 
@@ -1609,19 +1620,18 @@ fn execute_batch_get_values_into(
     scope: CompatObjectScope,
     items: Vec<(String, usize, usize)>,
 ) -> Result<Vec<i64>, StoreError> {
-    let cache_tenant = scope.cache_namespace();
+    let cache_namespace = scope.cache_namespace();
     let mut lengths = vec![-1; items.len()];
     let mut misses = Vec::new();
     for (index, (key, buffer_ptr, size)) in items.iter().enumerate() {
         let target = unsafe { std::slice::from_raw_parts_mut(*buffer_ptr as *mut u8, *size) };
-        let cache_key = HotCacheKey::new(cache_tenant.clone(), key.clone());
         if let Some(cache) = hot_cache {
-            if let Some(hit) = cache.copy_into(&cache_key, target)? {
+            if let Some(hit) = cache.copy_into_parts(cache_namespace, key, target)? {
                 lengths[index] = hit as i64;
                 continue;
             }
         }
-        misses.push((index, key.clone(), *buffer_ptr, *size));
+        misses.push((index, key.as_str(), *buffer_ptr, *size));
     }
     if misses.is_empty() {
         return Ok(lengths);
@@ -1636,7 +1646,7 @@ fn execute_batch_get_values_into(
         .iter()
         .zip(buffers.iter_mut())
         .map(|((_, key, _, _), buffer)| {
-            apply_scope_to_get_request(GetRequest::new(key.as_str(), buffer), &scope)
+            apply_scope_to_get_request(GetRequest::new(key, buffer), &scope)
         })
         .collect::<Vec<_>>();
     match client.batch_get_into(requests.as_mut_slice()) {
@@ -1647,11 +1657,9 @@ fn execute_batch_get_values_into(
                 if copied == 0 {
                     continue;
                 }
-                insert_hot_cache(
-                    hot_cache,
-                    HotCacheKey::new(cache_tenant.clone(), key),
-                    &buffer[..copied],
-                );
+                if let Some(cache) = hot_cache {
+                    let _ = cache.insert_parts(cache_namespace, key, &buffer[..copied]);
+                }
                 lengths[index] = copied as i64;
             }
         }
@@ -1663,18 +1671,15 @@ fn execute_batch_get_values_into(
                 "batch_get_into failed; falling back to per-key soft misses"
             );
             for ((index, key, _, _), target) in misses.into_iter().zip(buffers) {
-                let mut request =
-                    apply_scope_to_get_request(GetRequest::new(key.as_str(), target), &scope);
+                let mut request = apply_scope_to_get_request(GetRequest::new(key, target), &scope);
                 let result = client
                     .batch_get_into(std::slice::from_mut(&mut request))
                     .and_then(|sizes| expect_exactly_one(sizes, "batch_get_into"));
                 match result {
                     Ok(copied) => {
-                        insert_hot_cache(
-                            hot_cache,
-                            HotCacheKey::new(cache_tenant.clone(), key),
-                            &target[..copied],
-                        );
+                        if let Some(cache) = hot_cache {
+                            let _ = cache.insert_parts(cache_namespace, key, &target[..copied]);
+                        }
                         lengths[index] = copied as i64;
                     }
                     Err(error) => {
@@ -1823,8 +1828,7 @@ fn acquire_hot_cache_reply(
         return hot_cache_miss_reply();
     };
     let scope = defaults.rpc_scope(&request.tenant);
-    let key = HotCacheKey::new(scope.cache_namespace(), request.key);
-    match cache.acquire(&key) {
+    match cache.acquire_parts(scope.cache_namespace(), &request.key) {
         Some(handle) => pb::HotCacheAcquireReply {
             status: 0,
             offset: handle.offset as u64,
@@ -1840,23 +1844,6 @@ fn hot_cache_miss_reply() -> pb::HotCacheAcquireReply {
     pb::HotCacheAcquireReply {
         status: -1,
         ..Default::default()
-    }
-}
-
-fn insert_hot_cache(hot_cache: Option<&Arc<LocalHotCache>>, key: HotCacheKey, value: &[u8]) {
-    if let Some(cache) = hot_cache {
-        let _ = cache.insert(key, value);
-    }
-}
-
-fn insert_hot_cache_from_slices(
-    hot_cache: Option<&Arc<LocalHotCache>>,
-    key: HotCacheKey,
-    sources: &[&[u8]],
-    len: usize,
-) {
-    if let Some(cache) = hot_cache {
-        let _ = cache.insert_from_slices(key, sources, len);
     }
 }
 
