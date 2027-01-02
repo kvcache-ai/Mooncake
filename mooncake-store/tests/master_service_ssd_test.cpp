@@ -1366,6 +1366,26 @@ TEST_F(MasterServiceSSDTest,
     EXPECT_FALSE(service->ExistKey("k_off", tenant).value_or(true));
 }
 
+TEST_F(MasterServiceSSDTest, DirectSsdRespectsAllowedMemorySegments) {
+    auto service = MakeDirectSsdService();
+    const UUID writer = generate_uuid();
+    const auto tenant = TenantId::Default();
+    MountDirectSsd(*service, writer);
+
+    const auto ordinary =
+        service->PutStart(writer, "ordinary", tenant, 4096, KvConfig());
+    ASSERT_TRUE(ordinary && ordinary->at(0).is_local_disk_replica());
+    const auto used = SsdUsedBytes(*service, writer);
+
+    auto strict = KvConfig();
+    strict.allowed_memory_segments = std::vector<std::string>{"missing"};
+    const auto result =
+        service->PutStart(writer, "strict", tenant, 4096, strict);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(SsdUsedBytes(*service, writer), used);
+}
+
 TEST_F(MasterServiceSSDTest,
        DirectSsdFallbackWrongTypeGuardAndFastRemountOffloadRebind) {
     auto service = MakeDirectSsdService();

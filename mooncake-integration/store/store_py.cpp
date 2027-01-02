@@ -2968,7 +2968,8 @@ void bind_piece_put_store_api(py::module_ &m,
         "exist/probe/get until committed pieces cover [0, total_size). "
         "At most 128 disjoint spans are allowed per write_id. Unsupported "
         "modes (HA OpLog, CXL, rpc_only, TENT, KVCS, TCP v1, object checksum, "
-        "or non-MEMORY/same-node replicas) fail with NOT_SUPPORTED. "
+        "allowed_memory_segments, or non-MEMORY/same-node replicas) fail "
+        "with NOT_SUPPORTED. "
         "Semantic validation failures are isolated per item.");
 }
 
@@ -3205,6 +3206,16 @@ NB_MODULE(_store, m) {
                std::optional<std::vector<std::string>> ids) {
                 config.residency_affinity_ids.reset();
                 if (ids) config.residency_affinity_ids = std::move(*ids);
+            })
+        .def_prop_rw(
+            "allowed_memory_segments",
+            [](const ReplicateConfig &config)
+                -> std::optional<std::vector<std::string>> {
+                return config.allowed_memory_segments;
+            },
+            [](ReplicateConfig &config,
+               std::optional<std::vector<std::string>> value) {
+                config.allowed_memory_segments = std::move(value);
             })
         .def_prop_rw(
             "preferred_hca_names",

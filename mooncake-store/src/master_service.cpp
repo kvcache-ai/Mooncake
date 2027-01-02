@@ -107,8 +107,8 @@ bool IsDefaultStaleReplica(const Replica& replica) noexcept {
 bool IsDirectSsdPutEligible(const ReplicateConfig& config,
                             const std::string& group_id,
                             const std::string& residency_affinity_id) noexcept {
-    return config.replica_num == 1 && config.nof_replica_num == 0 &&
-           config.dfs_replica_num == 0 &&
+    return !config.allowed_memory_segments && config.replica_num == 1 &&
+           config.nof_replica_num == 0 && config.dfs_replica_num == 0 &&
            config.shared_nvme_kv_replica_num == 0 &&
            (config.data_type == ObjectDataType::KVCACHE ||
             config.data_type == ObjectDataType::UNKNOWN) &&
@@ -5532,8 +5532,8 @@ tl::expected<void, ErrorCode> MasterService::PopulateWriteSpecs(
     const ReplicateConfig& config, WeightResidencyState member_tier,
     WriteStartPlan& plan) const {
     if (member_tier == WeightResidencyState::COLD) {
-        if (config.replica_num != 1 || config.nof_replica_num != 0 ||
-            config.dfs_replica_num != 0 ||
+        if (config.allowed_memory_segments || config.replica_num != 1 ||
+            config.nof_replica_num != 0 || config.dfs_replica_num != 0 ||
             config.shared_nvme_kv_replica_num != 0) {
             return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
         }
@@ -5579,7 +5579,10 @@ auto MasterService::AllocateReplicas(const std::string& key,
         request.replicas.count = config.replica_num;
         request.replicas.type = ReplicaType::MEMORY;
         request.replicas.candidate_kind = AllocationCandidateKind::NATIVE;
-        if (!config.preferred_segment.empty()) {
+        if (config.allowed_memory_segments) {
+            request.placement.allowed_segment_names =
+                *config.allowed_memory_segments;
+        } else if (!config.preferred_segment.empty()) {
             request.placement.preferred_segment_name = config.preferred_segment;
         } else {
             request.placement.preferred_segment_names =
@@ -5590,15 +5593,19 @@ auto MasterService::AllocateReplicas(const std::string& key,
         }
         request.placement.fabric_domain = resolved->fabric_domain;
         request.placement.requester = std::move(resolved->requester);
-        if (!writer_host_id.empty() && !config.fabric_domain &&
-            !config.requester_placement && !config.requester_self_id) {
+        if (!config.allowed_memory_segments && !writer_host_id.empty() &&
+            !config.fabric_domain && !config.requester_placement &&
+            !config.requester_self_id) {
             request.host_affinity.writer_host_id = writer_host_id;
             request.host_affinity.object_key = key;
         }
 
         PlacementDiagnostics diagnostics;
         auto allocation_result = AllocateMemoryReplicas(request, &diagnostics);
+        // Exhausting a named subset does not imply pool-wide pressure.
+        // The global high watermark still drives eviction independently.
         should_request_memory_eviction =
+            !config.allowed_memory_segments &&
             diagnostics.has_sufficient_active_entry_count &&
             diagnostics.has_serving_capacity_for_size;
 
@@ -6480,6 +6487,15 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                              const uint64_t slice_length,
                              const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    if (config.allowed_memory_segments &&
+        (config.allowed_memory_segments->empty() || config.replica_num == 0 ||
+         config.nof_replica_num != 0 || config.dfs_replica_num != 0 ||
+         config.shared_nvme_kv_replica_num != 0 ||
+         std::any_of(config.allowed_memory_segments->begin(),
+                     config.allowed_memory_segments->end(),
+                     [](const auto& name) { return name.empty(); }))) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "put_start");
@@ -7338,7 +7354,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 const uint64_t slice_length,
                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-    if (config.shared_nvme_kv_replica_num > 0) {
+    if (config.allowed_memory_segments ||
+        config.shared_nvme_kv_replica_num > 0) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
 

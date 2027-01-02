@@ -258,6 +258,8 @@ struct ReplicateConfig {
     // Per-key token offset of the object within the prefix it caches, for
     // prefix KV pages whose later pages are useless without earlier ones.
     struct_pack::compatible<std::vector<uint64_t>, 7> prefix_positions;
+    struct_pack::compatible<std::vector<std::string>, 8>
+        allowed_memory_segments;
 
     bool ValidSessionIds(size_t key_count) const {
         return !session_ids ||

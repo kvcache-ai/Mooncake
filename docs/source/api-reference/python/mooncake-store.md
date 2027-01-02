@@ -709,12 +709,13 @@ config = ReplicateConfig()
 #### replica_num
 **Type:** `int`
 **Default:** `1`
-**Description:** Specifies the number of memory replicas to create for the
-stored object.
+**Description:** Requests this many memory replicas. For memory-only puts,
+allocation is best effort. A put can succeed with fewer replicas if at least
+one can be allocated.
 
 ```python
 config = ReplicateConfig()
-config.replica_num = 3  # Store 3 memory replicas
+config.replica_num = 3  # Request 3 memory replicas
 ```
 
 #### nof_replica_num
@@ -874,6 +875,56 @@ Restored objects also use zero because snapshots and the HA OpLog omit this
 hint. The field uses version 7 of the compatible RPC extensions. Older Masters
 ignore it and older clients omit it. Upgrade both ends to enable the hint and
 rebuild native clients against matching headers and libraries.
+
+#### allowed_memory_segments
+
+On the native Store client, set `config.allowed_memory_segments = ["home-a", "home-b"]`
+to restrict **new memory allocations** for a put to these logical segment names.
+Use the mounted names, not transfer endpoints or host IDs. `None` (the default)
+keeps existing best-effort placement.
+
+The allocator tries eligible segments in list order. With `replica_num = 1`,
+each put tries `home-a` first and uses `home-b` only if `home-a` cannot
+serve that allocation. The fabric domain still filters eligible segments.
+Neither `requester_placement` nor `requester_self_id` reorders the list
+to favor segments on the same GPU or in the same rack as the requester.
+
+`PutStart` returns `INVALID_PARAMS` for an empty list, an empty name, or a
+list where no name resolves to a mounted segment of the requested memory
+kind. Check the names and mounts before retrying. If at least one name
+resolves, unknown names are ignored. If none of the known segments can
+serve the allocation (for example, all are full or temporarily unavailable),
+`PutStart` returns `NO_AVAILABLE_HANDLE` even when an unlisted segment has room.
+
+`BatchPutStart` decides independently for each key. An earlier success is
+not rolled back and later keys are still tried. Strict names take precedence
+over soft segment and writer-locality hints.
+When using `batch_put_from`, leave `prefer_alloc_in_same_node` unset (or `False`):
+that API rejects `True` even when an allowlist is set. In the native C++
+`Client::BatchPut` API, enabling that hint still requires `replica_num == 1`.
+This option does not migrate existing keys, pin objects against eviction,
+or disable a globally configured disk mirror.
+
+The list restricts where replicas can go. For example, with `replica_num = 2`,
+if only `home-a` has room, the put can succeed with one replica on `home-a`.
+It never uses an unlisted segment for the second replica.
+
+A failed allocation on the allowed segments does not trigger pool-wide
+eviction. Below the global memory high watermark, retries can keep returning
+`NO_AVAILABLE_HANDLE` until space becomes available on a listed segment,
+for example after the caller removes an object. Normal high-watermark
+eviction still applies.
+
+The field uses version 8 of the compatible RPC extensions.
+Use it with memory-only put requests. NoF, DFS and shared NVMe KV replicas
+do not support this option. A KVCS client automatically adds a DFS replica
+even when the caller leaves `dfs_replica_num` at zero, so it returns
+`NOT_SUPPORTED` for puts with an allowlist. The dummy-client proxy also
+returns `NOT_SUPPORTED` before sending the request.
+Single and batch upserts and `batch_piece_put` return `NOT_SUPPORTED` when
+`allowed_memory_segments` is set, including when joining an existing piece write.
+A master without strict-placement RPC support returns an RPC error instead
+of silently placing the key elsewhere.
 
 #### residency_affinity_ids
 **Type:** `Optional[List[str]]`
